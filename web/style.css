@@ -54,10 +54,22 @@ select, input[type=number] { background:var(--bg-raised); border:1px solid var(-
 #source:hover { color:var(--text-primary); text-decoration:underline; }
 #seconds { width:64px; }
 main { flex:1; min-width:0; display:flex; flex-direction:column; padding:16px; }
-#start { margin:auto; width:min(520px,100%); display:flex; flex-direction:column; gap:14px; align-items:center; }
-#dropzone { width:100%; padding:56px 0; text-align:center; color:var(--text-secondary);
-  border:2px dashed var(--border-strong); border-radius:12px; background:var(--bg-surface); }
+#start { margin:auto; width:min(620px,100%); display:flex; flex-direction:column; gap:16px; align-items:center;
+  max-height:100%; overflow:auto; padding:8px 0; }
+#dropzone { width:100%; padding:52px 0; text-align:center; color:var(--text-secondary);
+  border:2px dashed var(--border-strong); border-radius:12px; background:var(--bg-surface); flex-shrink:0; }
 #dropzone.over { border-color:var(--accent); color:var(--accent); }
+.seo-card { width:100%; background:var(--bg-surface); border:1px solid var(--border-subtle); border-radius:12px;
+  padding:14px 16px; color:var(--text-secondary); font-size:12.5px; line-height:1.5; }
+.seo-card h2 { margin:0 0 6px; font-size:13.5px; color:var(--text-primary); font-weight:600; }
+.seo-card p { margin:0 0 10px; }
+.seo-card a { color:var(--accent); text-decoration:none; }
+.seo-card a:hover { text-decoration:underline; }
+.seo-card code { font-family:ui-monospace, Consolas, monospace; font-size:11.5px; color:var(--text-primary); }
+.seo-faq { display:flex; flex-direction:column; gap:6px; }
+.seo-faq details { border-top:1px solid var(--border-subtle); padding-top:6px; }
+.seo-faq summary { cursor:pointer; color:var(--text-primary); font-weight:500; font-size:12.5px; }
+.seo-faq details p { margin:6px 0 2px; color:var(--text-secondary); }
 .buttons { display:flex; gap:10px; }
 .error { color:var(--danger); background:var(--danger-bg); border:1px solid var(--danger);
   border-radius:8px; padding:6px 10px; margin:0; }

@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://frayskosher.github.io/flac-verifier/sitemap.xml

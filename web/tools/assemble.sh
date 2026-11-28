@@ -9,7 +9,7 @@ site="$web/_site"
 rm -rf "$site"
 mkdir -p "$site"
 shopt -s nullglob
-for f in "$web"/*.html "$web"/*.js "$web"/*.css "$web"/*.py; do
+for f in "$web"/*.html "$web"/*.js "$web"/*.css "$web"/*.py "$web"/*.txt "$web"/*.xml "$web"/*.png; do
   case "$(basename "$f")" in
     playwright.config.js) continue ;;
   esac

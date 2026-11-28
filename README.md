@@ -9,10 +9,12 @@
 [![License: AGPL v3+](https://img.shields.io/badge/license-AGPL_v3%2B-blue)](LICENSE)
 [![Tests: 501](https://img.shields.io/badge/tests-501-brightgreen)](#tests--building)
 
-A forensic audio verifier and persistent desktop library manager for deciding
-whether a FLAC file is **genuinely lossless** or a fake: a lossy transcode
-(MP3, AAC, Vorbis, Opus, WMA…), an AI/neural bandwidth-extended file, or an
-inflated bit-depth/sample-rate container (16-in-24/32 padding, dithered
+**FLAC VERIFIER** is a free, open-source **fake FLAC detector** and lossless
+audio verifier (Windows desktop studio + [local browser web app](https://frayskosher.github.io/flac-verifier/)
++ CLI) for checking whether a FLAC file is **genuinely lossless** or a fake:
+a lossy transcode (MP3 128–320 kbps fullband, AAC, Vorbis, Opus, WMA, AC-3,
+Musepack, HE-AAC SBR), an AI/neural bandwidth-extended file, or an inflated
+bit-depth/sample-rate container (16-in-24/32 zero-padding, dithered/gain-scaled
 16-in-24, or 44.1/48 kHz upscaled to 96/192 kHz).
 
 <p align="center">
@@ -278,6 +280,19 @@ python build.py --release-assets
 | `test_gui_v3.py`, `test_updater.py` | WebView2 WSGI server, JS API bridge, native drag-and-drop path validation, settings persistence, strict HTTPS/SHA-256 auto-updater & release metadata |
 | `test_gui.py`, `test_theme.py`, `test_informe_pdf.py` | Legacy GUI lifecycle, WCAG contrast tokens, PDF layout & spectrogram embedding |
 | `test_estructura.py`, `test_empaquetado.py`, `test_idioma.py` | Architectural boundaries, PyInstaller spec invariants & English-only repository enforcement |
+
+---
+
+## How FLAC VERIFIER compares
+
+| Tool | License & cost | Fullband 320k MP3 / AAC / Opus / WMA | AI / neural upscales | Fake 24-bit (dither / gain-comb) | Hi-Res / DSD & album coherence | Library DB, PDF & Browser |
+|---|---|---|---|---|---|---|
+| **FLAC VERIFIER (`v3.0.0`)** | Open-source (`AGPLv3+`), free | **Yes** (`PQMF-576`, `MDCT-1024/2048/512`, `CELT-960`, `PQMF-32`, `SBR`) | **Yes** (`97.7%` blind holdout) | **Yes** (zero-pad, comb, micro-dither, noise-shaped) | **Yes** (analogue/DSD + album coherence + MD5/AccurateRip) | **Yes** (SQLite studio, PDF, offline WebAssembly web app) |
+| **Spek** | Open-source (`GPLv3`), free | Manual visual reading only | Manual only | No | Manual only | Single-track viewer |
+| **Fakin' The Funk** | Closed-source, paid | Cutoff + heuristic checks | No | Basic | Limited | Desktop batch |
+| **Lossless Audio Checker (LAC)** | Closed-source, free | Cutoff / legacy heuristics | No | Basic | No | Desktop / CLI |
+| **auCDtect / Task Manager** | Closed-source, free | CD `16/44.1` only (legacy) | No | No (`16/44.1` only) | No | Desktop batch |
+| **FLAC Detective** | Open-source (`GPLv3`), free | Cutoff + ML CNN (see [`docs/COMPARISON.md`](docs/COMPARISON.md)) | Partial | Zero-pad only | Partial | CLI |
 
 ---
 
