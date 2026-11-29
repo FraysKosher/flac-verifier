@@ -330,9 +330,33 @@ class TestSpecification(unittest.TestCase):
 
     def test_includes_assets_logo(self):
         for asset in ("LICENSE", "logo_flac_verifier.png", "logo_flac_verifier_128.png",
-                      "icono_app.ico", "Logo/icons", "ui_v3"):
+                      "icono_app.ico", "Logo/icons", "ui_v3", "FLAC_Verifier.exe.config"):
             with self.subTest(asset=asset):
                 self.assertIn(asset, self.source)
+
+    def test_remote_sources_config_present_valid_xml_and_wired_in_spec_and_build(self):
+        import tempfile
+        import xml.etree.ElementTree as ET
+        import build
+
+        cfg_path = os.path.join(ROOT, "FLAC_Verifier.exe.config")
+        self.assertTrue(os.path.isfile(cfg_path))
+        tree = ET.parse(cfg_path)
+        node = tree.getroot().find("./runtime/loadFromRemoteSources")
+        self.assertIsNotNone(node)
+        self.assertEqual(node.attrib.get("enabled"), "true")
+
+        # Spec header matches current app version and removes duplicate webview/lib trim.
+        self.assertIn(f"FLAC VERIFIER {main.VERSION}", self.source)
+        conservar_block = self.source.split("def _conservar(", 1)[1].split("datas", 1)[0]
+        self.assertNotIn("webview/lib/", conservar_block)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            written = build.ensure_remote_sources_config(tmp_dir)
+            self.assertEqual(written, os.path.join(tmp_dir, "FLAC_Verifier.exe.config"))
+            self.assertTrue(os.path.isfile(written))
+            with open(written, encoding="utf-8") as cfg_fh:
+                self.assertIn("loadFromRemoteSources", cfg_fh.read())
 
     def test_no_uses_upx(self):
         """UPX compresses more, but multiplies antivirus false positives."""

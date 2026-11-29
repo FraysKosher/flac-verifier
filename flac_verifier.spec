@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller specification for FLAC VERIFIER 2.3.0 (Windows 10/11 x64).
+"""PyInstaller specification for FLAC VERIFIER 3.0.1 (Windows 10/11 x64).
 
 The build uses FOLDER mode (`--onedir`): this is the recommended choice for
 applications with NumPy/SciPy/Pillow because it starts instantly and does not
@@ -24,6 +24,7 @@ Build:
 import glob
 import importlib.util
 import os
+import shutil
 
 from PyInstaller.utils.hooks import (collect_all, collect_dynamic_libs,
                                      collect_submodules)
@@ -70,16 +71,12 @@ if _scipy_spec and _scipy_spec.submodule_search_locations:
 # ─── Trim what the app never loads ───────────────────────────────────────────
 # Sources of dead weight that `collect_all` above pulls in:
 #   * Pillow keeps WebP (for cached 320x320 album covers) while dropping AVIF.
-#   * pywebview 6.x checks `webview/lib/runtimes/{win-arm64,win-x64,win-x86}`
-#     unconditionally at import time in `webview/platforms/edgechromium.py`, so
-#     the three tiny WebView2Loader.dll folders must stay; only the Android JAR
-#     and x86 WebBrowserInterop DLL are safe to trim.
+#   * Non-x64 WebView2 loaders (`win-x86`, `win-arm64`), `pywebview-android.jar`,
+#     and `WebBrowserInterop.x86.dll` are trimmed in `_keep_toc_entry()` below;
+#     `gui_v3._patch_frozen_pywebview_runtimes()` falls back safely to `win-x64`
+#     for pywebview 6.x's import-time loader checks.
 def _conservar(origen):
-    ruta = str(origen).replace("\\", "/").lower()
-    if "webview/lib/" in ruta:
-        if ruta.endswith("pywebview-android.jar") or ruta.endswith("webbrowserinterop.x86.dll"):
-            return False
-    base = os.path.basename(ruta)
+    base = os.path.basename(str(origen).replace("\\", "/").lower())
     return "_avif" not in base
 
 datas    = [(s, d) for (s, d) in datas if _conservar(s)]
@@ -139,6 +136,8 @@ datas += [
     ("Logo/icons", "Logo/icons"),
     # Modern v3 WebView2 frontend assets (HTML5, CSS3, Vanilla modules).
     ("ui_v3", "ui_v3"),
+    # .NET loadFromRemoteSources config so pythonnet runs from SMB/NAS shares.
+    ("FLAC_Verifier.exe.config", "."),
 ]
 
 ICONO = "Logo/icono_app.ico"
@@ -268,3 +267,12 @@ coll = COLLECT(
     upx_exclude=[],
     name="FLAC_Verifier",      # -> dist/FLAC_Verifier/
 )
+
+# .NET CLR reads `<exe>.config` strictly beside `FLAC_Verifier.exe` (not inside
+# `_internal/`), so mirror `FLAC_Verifier.exe.config` to the bundle root too.
+_dist_root = os.path.join(globals().get("DISTPATH", "dist"), "FLAC_Verifier")
+if os.path.isfile("FLAC_Verifier.exe.config") and os.path.isdir(_dist_root):
+    shutil.copy2(
+        "FLAC_Verifier.exe.config",
+        os.path.join(_dist_root, "FLAC_Verifier.exe.config"),
+    )

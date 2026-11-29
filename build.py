@@ -35,6 +35,17 @@ BUILD = os.path.join(HERE, "build")
 FOLDER = os.path.join(DIST, "FLAC_Verifier")
 EXE_GUI = os.path.join(FOLDER, "FLAC_Verifier.exe")
 EXE_ENGINE = os.path.join(FOLDER, "flac_motor.exe")
+REMOTE_SOURCES_CONFIG_NAME = "FLAC_Verifier.exe.config"
+REMOTE_SOURCES_CONFIG_SRC = os.path.join(HERE, REMOTE_SOURCES_CONFIG_NAME)
+REMOTE_SOURCES_CONFIG_DST = os.path.join(FOLDER, REMOTE_SOURCES_CONFIG_NAME)
+REMOTE_SOURCES_CONFIG_XML = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    "<configuration>\n"
+    "  <runtime>\n"
+    '    <loadFromRemoteSources enabled="true"/>\n'
+    "  </runtime>\n"
+    "</configuration>\n"
+)
 MINIMUM_PYTHON = (3, 10)
 
 
@@ -158,6 +169,23 @@ def normalize_integrity_windows(folder: str) -> None:
     print(f"  ✓ {os.path.basename(folder)}/ now carries the Medium integrity label")
 
 
+def ensure_remote_sources_config(folder: str = FOLDER) -> str:
+    """Places `FLAC_Verifier.exe.config` beside `FLAC_Verifier.exe` for SMB/NAS launches.
+
+    .NET Framework (`pythonnet` / `clr_loader`) blocks loading assemblies from
+    mapped network drives (`Z:\\`) or UNC shares (`\\\\NAS\\...`) unless the host
+    executable sits next to an application config enabling `loadFromRemoteSources`.
+    """
+    os.makedirs(folder, exist_ok=True)
+    dst = os.path.join(folder, REMOTE_SOURCES_CONFIG_NAME)
+    if os.path.isfile(REMOTE_SOURCES_CONFIG_SRC):
+        shutil.copy2(REMOTE_SOURCES_CONFIG_SRC, dst)
+    else:
+        with open(dst, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(REMOTE_SOURCES_CONFIG_XML)
+    return dst
+
+
 def compile_binary() -> float:
     if not os.path.exists(SPEC):
         raise SystemExit(f"Cannot find {os.path.basename(SPEC)}")
@@ -168,6 +196,8 @@ def compile_binary() -> float:
     result = subprocess.run(command, cwd=HERE)
     if result.returncode != 0:
         raise SystemExit("The build failed. Check the PyInstaller message above.")
+    cfg_dst = ensure_remote_sources_config(FOLDER)
+    print(f"  ✓ {os.path.basename(cfg_dst)} placed beside FLAC_Verifier.exe (SMB/NAS support)")
     normalize_integrity_windows(FOLDER)
     return time.perf_counter() - start
 
@@ -195,6 +225,14 @@ def verify() -> None:
             failed.append(f"{os.path.basename(path)} (exit code {process.returncode})")
     if failed:
         raise SystemExit("  ✗ executable check failed: " + "; ".join(failed))
+
+    if not os.path.isfile(REMOTE_SOURCES_CONFIG_DST):
+        raise SystemExit(f"  ✗ missing {REMOTE_SOURCES_CONFIG_NAME} beside FLAC_Verifier.exe")
+    with open(REMOTE_SOURCES_CONFIG_DST, encoding="utf-8") as fh:
+        cfg_text = fh.read()
+    if "loadFromRemoteSources" not in cfg_text:
+        raise SystemExit(f"  ✗ {REMOTE_SOURCES_CONFIG_NAME} does not enable loadFromRemoteSources")
+    print(f"  ✓ {REMOTE_SOURCES_CONFIG_NAME:20s} SMB/NAS remote-sources config OK")
 
     total = sum(os.path.getsize(os.path.join(root, name))
                 for root, _, files in os.walk(FOLDER)
