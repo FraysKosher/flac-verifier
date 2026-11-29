@@ -50,6 +50,31 @@ function formatClock(seconds) {
   return `${mm}:${ss}`;
 }
 
+function buildOffscreenMagmaCanvas(grid, gw, gh) {
+  const off = document.createElement("canvas");
+  off.width = gw;
+  off.height = gh;
+  const octx = off.getContext("2d");
+  if (!octx) return null;
+  const img = octx.createImageData(gw, gh);
+  const pixels = img.data;
+  // Flip vertically so high frequencies sit at image y=0 (matching PDF PNG).
+  for (let y = 0; y < gh; y++) {
+    const srcRow = (gh - 1 - y) * gw;
+    const dstRow = y * gw * 4;
+    for (let x = 0; x < gw; x++) {
+      const u8 = grid[srcRow + x];
+      const pIdx = dstRow + x * 4;
+      pixels[pIdx] = MAGMA_LUT[u8 * 3];
+      pixels[pIdx + 1] = MAGMA_LUT[u8 * 3 + 1];
+      pixels[pIdx + 2] = MAGMA_LUT[u8 * 3 + 2];
+      pixels[pIdx + 3] = 255;
+    }
+  }
+  octx.putImageData(img, 0, 0);
+  return off;
+}
+
 export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specData, options = {}) {
   if (!canvas || !specData || !specData.ok || !specData.grid_b64) return;
   const ctx = canvas.getContext("2d");
@@ -57,8 +82,8 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
 
   const W = canvas.width;
   const H = canvas.height;
-  const gw = Number(specData.width) || 256;
-  const gh = Number(specData.height) || 160;
+  const gw = Number(specData.width) || 720;
+  const gh = Number(specData.height) || 320;
   const nyq = Number(specData.nyquist_hz) || 22050;
   const durationS = Number(specData.duration_s) || 0;
   const minDb = Number(specData.min_db ?? -130);
@@ -68,7 +93,7 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
   const showAxes = Boolean(options.axes);
   const markers = Array.isArray(specData.markers) ? specData.markers : [];
 
-  const dpr = showAxes ? Math.min(2, window.devicePixelRatio || 1) : 1;
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
   const padL = showAxes ? Math.round(64 * dpr) : 0;
   const padR = showAxes ? Math.round(82 * dpr) : 0;
   const padT = showAxes ? Math.round(14 * dpr) : 0;
@@ -85,40 +110,22 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
   const grid = specData._decodedGrid || decodeBase64Bytes(specData.grid_b64);
   specData._decodedGrid = grid;
 
-  // Render raster strictly for [plotW, plotH] from [gh, gw] uint8 dBFS matrix.
-  const img = ctx.createImageData(plotW, plotH);
-  const pixels = img.data;
+  // Build and cache native [gw x gh] Magma offscreen raster once per track, then
+  // scale crisply onto the HiDPI canvas with high-quality native smoothing.
+  if (
+    !specData._offscreenCanvas ||
+    specData._offscreenCanvas.width !== gw ||
+    specData._offscreenCanvas.height !== gh
+  ) {
+    specData._offscreenCanvas = buildOffscreenMagmaCanvas(grid, gw, gh);
+  }
+  const offCanvas = specData._offscreenCanvas;
   const minRowF = (minF / nyq) * (gh - 1);
   const maxRowF = (maxF / nyq) * (gh - 1);
-
-  for (let y = 0; y < plotH; y++) {
-    const fracFromTop = y / Math.max(1, plotH - 1);
-    const rf = maxRowF - fracFromTop * (maxRowF - minRowF);
-    const r0 = Math.max(0, Math.min(gh - 1, Math.floor(rf)));
-    const r1 = Math.min(gh - 1, r0 + 1);
-    const rt = rf - r0;
-
-    for (let x = 0; x < plotW; x++) {
-      const cf = (x / Math.max(1, plotW - 1)) * (gw - 1);
-      const c0 = Math.max(0, Math.min(gw - 1, Math.floor(cf)));
-      const c1 = Math.min(gw - 1, c0 + 1);
-      const ct = cf - c0;
-
-      const v00 = grid[r0 * gw + c0];
-      const v10 = grid[r0 * gw + c1];
-      const v01 = grid[r1 * gw + c0];
-      const v11 = grid[r1 * gw + c1];
-      const top = v00 + (v10 - v00) * ct;
-      const bot = v01 + (v11 - v01) * ct;
-      const u8 = Math.max(0, Math.min(255, Math.round(top + (bot - top) * rt)));
-
-      const pIdx = (y * plotW + x) * 4;
-      pixels[pIdx] = MAGMA_LUT[u8 * 3];
-      pixels[pIdx + 1] = MAGMA_LUT[u8 * 3 + 1];
-      pixels[pIdx + 2] = MAGMA_LUT[u8 * 3 + 2];
-      pixels[pIdx + 3] = 255;
-    }
-  }
+  // Offscreen canvas y=0 is maxF (nyq) and y=gh-1 is 0 Hz.
+  const srcY = Math.max(0, (1 - maxF / nyq) * gh);
+  const srcBottom = Math.min(gh, (1 - minF / nyq) * gh);
+  const srcH = Math.max(1, srcBottom - srcY);
 
   // Pre-render vertical Magma dBFS color legend bar for Lightbox mode.
   let legendImg = null;
@@ -155,12 +162,18 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
       ctx.fillStyle = "#0b0d11";
       ctx.fillRect(0, 0, W, H);
     }
-    ctx.putImageData(img, padL, padT);
+    if (offCanvas) {
+      ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(offCanvas, 0, srcY, gw, srcH, padL, padT, plotW, plotH);
+      ctx.restore();
+    }
 
     // Frequency gridlines & Y axis
     const freqSpan = maxF - minF;
     const step = freqSpan > 60000 ? 16000 : (freqSpan > 30000 ? 10000 : (freqSpan > 16000 ? 4000 : 2000));
-    const fontSize = showAxes ? Math.round(11.5 * dpr) : 18;
+    const fontSize = showAxes ? Math.round(11.5 * dpr) : Math.max(10, Math.round(9.5 * dpr));
     ctx.font = `500 ${fontSize}px ui-monospace, Consolas, monospace`;
 
     if (showAxes) {
@@ -282,15 +295,15 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
 
       // Pass 2: place non-overlapping label pills; omit subtle reference pill when a
       // forensic marker sits within 24 px vertically (keeping the dashed line intact).
-      const padX = showAxes ? Math.round(9 * dpr) : 11;
-      const badgeH = showAxes ? Math.round(22 * dpr) : 26;
-      const minGap = showAxes ? Math.round(5 * dpr) : 6;
+      const padX = showAxes ? Math.round(9 * dpr) : Math.max(6, Math.round(6 * dpr));
+      const badgeH = showAxes ? Math.round(22 * dpr) : Math.max(14, Math.round(14 * dpr));
+      const minGap = showAxes ? Math.round(5 * dpr) : Math.max(3, Math.round(3 * dpr));
       const refClearance = Math.round(24 * dpr);
       const forensicYs = visible.filter((v) => !v.subtle).map((v) => v.my);
 
       const minY = padT + 6;
       const maxY = Math.max(minY, padT + plotH - badgeH - 6);
-      const fontSpec = `500 ${showAxes ? Math.round(11.5 * dpr) : 17}px ui-monospace, Consolas, monospace`;
+      const fontSpec = `500 ${showAxes ? Math.round(11.5 * dpr) : Math.max(9, Math.round(9 * dpr))}px ui-monospace, Consolas, monospace`;
 
       const pills = [];
       for (const item of visible) {

@@ -216,10 +216,13 @@ class TestGuiV3Headless(unittest.TestCase):
         self.assertEqual(len(detail["tracks"]), 2)
         flagged_id = detail["tracks"][1]["id"]
 
-        # Real interactive Canvas spectrogram payload on demand
+        # Real interactive Canvas spectrogram payload on demand (720x320)
         spec = self.api.get_spectrogram(flac2, track_id=flagged_id)
         self.assertTrue(spec["ok"])
-        self.assertEqual(len(base64.b64decode(spec["grid_b64"])), 256 * 160)
+        self.assertEqual(
+            len(base64.b64decode(spec["grid_b64"])),
+            gui_v3.sb.GRID_WIDTH * gui_v3.sb.GRID_HEIGHT,
+        )
         self.assertTrue(any(m["kind"] == "lattice" for m in spec["markers"]))
 
         # Mark reviewed updates counts

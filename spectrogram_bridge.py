@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 FLAC VERIFIER Contributors
-"""Compact interactive spectrogram grid builder and disk cache for v3 Canvas UI.
+"""High-resolution interactive spectrogram grid builder and disk cache for v3 Canvas UI.
 
-Produces a lightweight `256 x 160` uint8 dBFS grid (`[-130, 0]` dBFS) on demand
-when a track is inspected, reusing `_motor_espectral._rfft_f32` (compiled C++
-`pypocketfft`, zero `scipy` Python imports) with bounded memory and zlib disk
-caching (~15-30 KB per track under `<data_dir>/specs/`).
+Produces a `720 x 320` uint8 dBFS grid (`[-130, 0]` dBFS) on demand when a track
+is inspected — matching `PNG_FULLTRACK_COLS x PNG_FULLTRACK_ROWS` pixel-for-pixel
+with the PDF/CLI PNG renderer — reusing `_motor_espectral._FullTrackSpectrogramAccumulator`
+and `_rfft_f32` (compiled C++ `pypocketfft`, zero `scipy` Python imports) with
+bounded streaming memory and fast zlib (`level=1`) disk caching under `<data_dir>/specs/`.
 
 Design invariants:
   - Presentation-only: computes zero forensic verdicts, cut-offs, or scores.
@@ -32,14 +33,16 @@ import _motor_espectral as spectral_mod
 from library_db import normalize_path, path_key, resolve_data_dir
 
 SPECS_SUBDIR = "specs"
-GRID_WIDTH = 256
-GRID_HEIGHT = 160
-MIN_DB = -130.0
-MAX_DB = 0.0
-_CACHE_MAGIC = b"FVSP01"
+GRID_WIDTH = int(spectral_mod.PNG_FULLTRACK_COLS)
+GRID_HEIGHT = int(spectral_mod.PNG_FULLTRACK_ROWS)
+MIN_DB = float(spectral_mod.SPECTRO_DB_MIN)
+MAX_DB = float(spectral_mod.SPECTRO_DB_MAX)
+_CACHE_MAGIC = b"FVSP02"
+_LEGACY_CACHE_MAGIC = b"FVSP01"
 _HEADER_FMT = "<6sHHIdff"  # magic, width, height, sample_rate, duration_s, min_db, max_db
 _HEADER_SIZE = struct.calcsize(_HEADER_FMT)
 _STREAM_BLOCK = 262144
+_ZLIB_LEVEL = 1
 
 
 def default_specs_dir(
@@ -61,7 +64,7 @@ def _grid_cache_key(
     width: int,
     height: int,
 ) -> str:
-    token = f"{path_key(file_path)}|{file_size}|{file_mtime_ns}|{width}x{height}|v1"
+    token = f"{path_key(file_path)}|{file_size}|{file_mtime_ns}|{width}x{height}|v2"
     return hashlib.sha256(token.encode("utf-8")).hexdigest()[:20]
 
 
@@ -137,13 +140,19 @@ def _resolve_offline_cached_grid(
             _add(os.path.join(cache_root, f"{key}.specz"))
 
     for cand in candidates:
-        cached = _read_cached_grid(cand)
+        cached = _read_cached_grid(cand, allow_legacy=True)
         if cached is not None:
             return cached
     return None
 
 
-def _read_cached_grid(cache_path: str) -> dict[str, Any] | None:
+def _read_cached_grid(
+    cache_path: str,
+    *,
+    expected_width: int | None = None,
+    expected_height: int | None = None,
+    allow_legacy: bool = False,
+) -> dict[str, Any] | None:
     if not os.path.isfile(cache_path):
         return None
     try:
@@ -154,7 +163,12 @@ def _read_cached_grid(cache_path: str) -> dict[str, Any] | None:
         magic, width, height, sr, duration_s, min_db, max_db = struct.unpack(
             _HEADER_FMT, raw[:_HEADER_SIZE]
         )
-        if magic != _CACHE_MAGIC or width <= 0 or height <= 0 or sr <= 0:
+        valid_magics = (_CACHE_MAGIC, _LEGACY_CACHE_MAGIC) if allow_legacy else (_CACHE_MAGIC,)
+        if magic not in valid_magics or width <= 0 or height <= 0 or sr <= 0:
+            return None
+        if expected_width is not None and int(width) != int(expected_width):
+            return None
+        if expected_height is not None and int(height) != int(expected_height):
             return None
         grid_bytes = zlib.decompress(raw[_HEADER_SIZE:])
         if len(grid_bytes) != width * height:
@@ -200,13 +214,11 @@ def _write_cached_grid(
             float(min_db),
             float(max_db),
         )
-        compressed = zlib.compress(grid_bytes, level=6)
+        compressed = zlib.compress(grid_bytes, level=_ZLIB_LEVEL)
         fd, tmp_path = tempfile.mkstemp(prefix=".spec-", suffix=".specz", dir=folder)
         with os.fdopen(fd, "wb") as fh:
             fh.write(header)
             fh.write(compressed)
-            fh.flush()
-            os.fsync(fh.fileno())
         os.replace(tmp_path, cache_path)
         tmp_path = ""
         return True
@@ -482,7 +494,11 @@ def get_interactive_spectrogram(
             st = os.stat(norm)
             key = _grid_cache_key(norm, int(st.st_size), int(st.st_mtime_ns), width, height)
             cache_path = os.path.join(root, f"{key}.specz")
-            cached = _read_cached_grid(cache_path)
+            cached = _read_cached_grid(
+                cache_path,
+                expected_width=width,
+                expected_height=height,
+            )
             if cached is not None:
                 grid_bytes = cached.pop("grid_bytes")
                 cached["ok"] = True

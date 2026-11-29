@@ -565,16 +565,18 @@ class TestSpectrogramBridge(unittest.TestCase):
         self.assertEqual(first["height"], sb.GRID_HEIGHT)
         self.assertAlmostEqual(first["nyquist_hz"], 22050.0, places=1)
         self.assertTrue(first["cache_path"] and os.path.isfile(first["cache_path"]))
-        # Compressed cache file must stay compact (< 40 KB).
-        self.assertLess(os.path.getsize(first["cache_path"]), 40_000)
+        # Compressed 720x320 cache file must stay compact (< 220 KB).
+        self.assertLess(os.path.getsize(first["cache_path"]), 220_000)
 
         raw = base64.b64decode(first["grid_b64"])
         self.assertEqual(len(raw), sb.GRID_WIDTH * sb.GRID_HEIGHT)
         grid = np.frombuffer(raw, dtype=np.uint8).reshape(sb.GRID_HEIGHT, sb.GRID_WIDTH)
 
-        # Row 0 = 0 Hz, Row 159 = 22.05 kHz. Check energy below 14 kHz vs above 18 kHz.
-        low_band = float(np.mean(grid[20:95, :]))
-        dead_band = float(np.mean(grid[135:158, :]))
+        # Row 0 = 0 Hz, last row = 22.05 kHz. Check energy below 14 kHz vs above 18 kHz.
+        lo_r0, lo_r1 = int(sb.GRID_HEIGHT * 0.12), int(sb.GRID_HEIGHT * 0.60)
+        hi_r0, hi_r1 = int(sb.GRID_HEIGHT * 0.84), sb.GRID_HEIGHT - 2
+        low_band = float(np.mean(grid[lo_r0:lo_r1, :]))
+        dead_band = float(np.mean(grid[hi_r0:hi_r1, :]))
         self.assertGreater(low_band - dead_band, 40.0)
 
         # Second call hits disk cache with identical grid bytes.
@@ -675,13 +677,16 @@ class TestSpectrogramBridge(unittest.TestCase):
 
         raw = base64.b64decode(res["grid_b64"])
         grid = np.frombuffer(raw, dtype=np.uint8).reshape(sb.GRID_HEIGHT, sb.GRID_WIDTH)
-        # Verify spectral parity across the full timeline (columns 0..255).
-        low_band = float(np.mean(grid[20:95, :]))
-        dead_band = float(np.mean(grid[135:158, :]))
+        # Verify spectral parity across the full timeline (all 720 columns).
+        lo_r0, lo_r1 = int(sb.GRID_HEIGHT * 0.12), int(sb.GRID_HEIGHT * 0.60)
+        hi_r0, hi_r1 = int(sb.GRID_HEIGHT * 0.84), sb.GRID_HEIGHT - 2
+        q_cols = sb.GRID_WIDTH // 4
+        low_band = float(np.mean(grid[lo_r0:lo_r1, :]))
+        dead_band = float(np.mean(grid[hi_r0:hi_r1, :]))
         self.assertGreater(low_band - dead_band, 40.0)
         # Ensure first and last quarters both carry real passband energy (no truncated tail).
-        self.assertGreater(float(np.mean(grid[20:95, :64])), 80.0)
-        self.assertGreater(float(np.mean(grid[20:95, 192:])), 80.0)
+        self.assertGreater(float(np.mean(grid[lo_r0:lo_r1, :q_cols])), 80.0)
+        self.assertGreater(float(np.mean(grid[lo_r0:lo_r1, 3 * q_cols :])), 80.0)
 
         # Pre-set cancellation event must abort immediately without writing a grid.
         cancel = threading.Event()
@@ -755,6 +760,52 @@ class TestSpectrogramBridge(unittest.TestCase):
         if os.name == "nt":
             self.assertEqual(sb._expected_root_hint(r"Z:\Music\Album\01.flac"), "Z:\\")
             self.assertEqual(sb._expected_root_hint(r"\\NAS\Music\Album\01.flac"), r"\\NAS\Music")
+
+    def test_high_res_720x320_specz_v2_and_legacy_v1_offline_fallback(self) -> None:
+        """Interactive spectrogram matches PDF 720x320 resolution with FVSP02 magic,
+        rejects stale FVSP01 256x160 caches when online, and still reads legacy
+        FVSP01 caches gracefully when offline."""
+        import struct
+        import zlib
+        import _motor_espectral as spectral
+
+        self.assertEqual(sb.GRID_WIDTH, spectral.PNG_FULLTRACK_COLS)
+        self.assertEqual(sb.GRID_HEIGHT, spectral.PNG_FULLTRACK_ROWS)
+        self.assertEqual((sb.GRID_WIDTH, sb.GRID_HEIGHT), (720, 320))
+        self.assertEqual(sb._CACHE_MAGIC, b"FVSP02")
+
+        audio_path = _write_test_flac(
+            os.path.join(self.tmp, "hires_spec.flac"),
+            sr=44100,
+            dur=1.5,
+            cutoff_hz=16000,
+            seed=23,
+        )
+        res = sb.get_interactive_spectrogram(audio_path, cache_dir=self.specs_dir)
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["width"], res["height"]), (720, 320))
+        with open(res["cache_path"], "rb") as fh:
+            self.assertEqual(fh.read(6), b"FVSP02")
+
+        # Write a synthetic legacy FVSP01 256x160 cache file.
+        legacy_path = os.path.join(self.specs_dir, "legacy_v1.specz")
+        legacy_hdr = struct.pack(sb._HEADER_FMT, b"FVSP01", 256, 160, 44100, 1.5, -130.0, 0.0)
+        legacy_body = zlib.compress(bytes([42] * (256 * 160)), level=1)
+        with open(legacy_path, "wb") as fh:
+            fh.write(legacy_hdr + legacy_body)
+
+        # Online reader rejects legacy FVSP01 so stale 256x160 files regenerate to 720x320.
+        self.assertIsNone(sb._read_cached_grid(legacy_path, expected_width=720, expected_height=320))
+        # Offline fallback still serves legacy FVSP01 gracefully until the drive reconnects.
+        os.unlink(audio_path)
+        offline_legacy = sb.get_interactive_spectrogram(
+            audio_path,
+            cache_dir=self.specs_dir,
+            cached_spec_path=legacy_path,
+        )
+        self.assertTrue(offline_legacy["ok"], offline_legacy)
+        self.assertTrue(offline_legacy.get("offline_cache"))
+        self.assertEqual((offline_legacy["width"], offline_legacy["height"]), (256, 160))
 
 
 if __name__ == "__main__":

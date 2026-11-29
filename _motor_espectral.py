@@ -733,6 +733,9 @@ class _FullTrackSpectrogramAccumulator:
         scale = np.float32(1.0 / max(1e-12, float(win.sum())))
         # Compensate single-sided real FFT energy so 0 dBFS sine aligns near 0 dBFS.
         self._scaled_win = (win * scale * np.float32(2.0)).astype(np.float32)
+        n_bins = self.n_fft // 2 + 1
+        self._bin_edges = np.linspace(0, n_bins, self.height + 1, dtype=np.int64)
+        self._use_reduceat = n_bins >= self.height
 
         self._offset = 0
         self._remainder = np.zeros(0, dtype=np.float32)
@@ -776,6 +779,34 @@ class _FullTrackSpectrogramAccumulator:
             out = out * np.float32(int_scale)
         return np.ascontiguousarray(out, dtype=np.float32)
 
+    def _bin_power_batch(self, power_batch):
+        if self._use_reduceat:
+            return np.maximum.reduceat(power_batch, self._bin_edges[:-1], axis=1).T.astype(np.float32, copy=False)
+        return _bin_spectra_batch_to_rows(power_batch, self.height)
+
+    def _slice_mono_f32(self, block, start, end, *, mono=None, int_scale=None):
+        """Extracts `[start:end]` as contiguous float32 mono without copying the full block."""
+        if mono is not None:
+            return np.ascontiguousarray(mono[start:end], dtype=np.float32)
+        sub = block[start:end]
+        return self._to_mono_f32(sub, mono=None, int_scale=int_scale)
+
+    def _update_remainder_tail(self, block, *, mono=None, int_scale=None):
+        """Keeps only the trailing `read_len` mono samples needed for boundary overlap."""
+        n_block = len(block)
+        if n_block >= self.read_len:
+            self._remainder = self._slice_mono_f32(
+                block, n_block - self.read_len, n_block, mono=mono, int_scale=int_scale
+            ).copy()
+            return
+        tail_mono = self._slice_mono_f32(block, 0, n_block, mono=mono, int_scale=int_scale)
+        if self._remainder.shape[0] > 0:
+            merged = np.concatenate((self._remainder, tail_mono))
+            keep = min(self.read_len, merged.shape[0])
+            self._remainder = merged[-keep:].copy()
+        else:
+            self._remainder = tail_mono.copy()
+
     def _eval_batch(self, work, base_offset, target_list):
         count = len(target_list)
         n_avail = int(work.shape[0])
@@ -800,11 +831,117 @@ class _FullTrackSpectrogramAccumulator:
             z_b = _rfft_f32(fb, axis=1)
             p_b = _power_from_fft(z_b)
             np.maximum(power[idx_b], p_b, out=power[idx_b])
-        return _bin_spectra_batch_to_rows(power, self.height)
+        return self._bin_power_batch(power)
+
+    def _eval_batch_direct(self, block, block_start, target_list, *, mono=None, int_scale=None):
+        """Evaluates fixed-mode targets directly from `block` + `_remainder` into
+        the FFT input buffers without converting unused regions of large blocks."""
+        count = len(target_list)
+        n_block = len(block)
+        rem = self._remainder
+        rem_len = int(rem.shape[0])
+        base_offset = block_start - rem_len
+        n_avail = rem_len + n_block
+        n_fft = self.n_fft
+        hop = self.hop
+        read_len = self.read_len
+
+        frames_a = np.empty((count, n_fft), dtype=np.float32)
+        frames_b = np.empty((count, n_fft), dtype=np.float32)
+        has_b = False
+        b_mask = np.zeros(count, dtype=bool)
+
+        # Fast path when block is already float32 stereo/mono (soundfile streaming).
+        fast_stereo = (
+            mono is None
+            and int_scale is None
+            and isinstance(block, np.ndarray)
+            and block.dtype == np.float32
+            and block.ndim == 2
+            and block.shape[1] >= 2
+        )
+        half = np.float32(0.5)
+
+        for i in range(count):
+            target = int(target_list[i])
+            rel = max(0, min(n_avail - n_fft, target - base_offset))
+            need_b = (rel + read_len) <= n_avail
+            span = read_len if need_b else n_fft
+            if rel >= rem_len:
+                b_lo = rel - rem_len
+                if fast_stereo:
+                    np.add(
+                        block[b_lo : b_lo + n_fft, 0],
+                        block[b_lo : b_lo + n_fft, 1],
+                        out=frames_a[i],
+                    )
+                    frames_a[i] *= half
+                    if need_b:
+                        b_h = b_lo + hop
+                        np.add(
+                            block[b_h : b_h + n_fft, 0],
+                            block[b_h : b_h + n_fft, 1],
+                            out=frames_b[i],
+                        )
+                        frames_b[i] *= half
+                        b_mask[i] = True
+                        has_b = True
+                    continue
+                seg = self._slice_mono_f32(
+                    block, b_lo, b_lo + span, mono=mono, int_scale=int_scale
+                )
+            elif rel + span <= rem_len:
+                seg = rem[rel : rel + span]
+            else:
+                from_rem = rem[rel:rem_len]
+                from_blk = self._slice_mono_f32(
+                    block, 0, rel + span - rem_len, mono=mono, int_scale=int_scale
+                )
+                seg = np.concatenate((from_rem, from_blk))
+            frames_a[i] = seg[:n_fft]
+            if need_b:
+                frames_b[i] = seg[hop:read_len]
+                b_mask[i] = True
+                has_b = True
+
+        frames_a *= self._scaled_win
+        z_a = _rfft_f32(frames_a, axis=1)
+        power = _power_from_fft(z_a)
+        if has_b:
+            idx_b = np.flatnonzero(b_mask)
+            fb = frames_b[idx_b] * self._scaled_win
+            z_b = _rfft_f32(fb, axis=1)
+            p_b = _power_from_fft(z_b)
+            np.maximum(power[idx_b], p_b, out=power[idx_b])
+        return self._bin_power_batch(power)
 
     def add_block(self, block, *, mono=None, int_scale=None):
         if block is None or len(block) == 0:
             return
+        n_block = len(block)
+        if self._fixed_mode:
+            block_start = self._offset
+            base_offset = block_start - int(self._remainder.shape[0])
+            self._offset = block_start + n_block
+            n_avail = int(self._remainder.shape[0]) + n_block
+            if n_avail >= self.n_fft and self._next_col < self.width:
+                max_target_in_buf = base_offset + n_avail - self.n_fft
+                col_start = self._next_col
+                col_end = int(np.searchsorted(self._targets, max_target_in_buf, side="right"))
+                if col_end > col_start:
+                    self._next_col = col_end
+                    batch_rows = self._eval_batch_direct(
+                        block,
+                        block_start,
+                        self._targets[col_start:col_end],
+                        mono=mono,
+                        int_scale=int_scale,
+                    )
+                    self._grid[:, col_start:col_end] = batch_rows
+                    self._filled[col_start:col_end] = True
+            self._update_remainder_tail(block, mono=mono, int_scale=int_scale)
+            return
+
         mono_block = self._to_mono_f32(block, mono=mono, int_scale=int_scale)
         if mono_block.shape[0] == 0:
             return
@@ -819,35 +956,22 @@ class _FullTrackSpectrogramAccumulator:
         n_avail = int(work.shape[0])
         if n_avail >= self.n_fft:
             max_target_in_buf = base_offset + n_avail - self.n_fft
-            if self._fixed_mode:
-                if self._next_col < self.width:
-                    col_start = self._next_col
-                    while self._next_col < self.width and int(self._targets[self._next_col]) <= max_target_in_buf:
-                        self._next_col += 1
-                    count = self._next_col - col_start
-                    if count > 0:
-                        batch_rows = self._eval_batch(
-                            work, base_offset, self._targets[col_start:self._next_col]
-                        )
-                        self._grid[:, col_start:self._next_col] = batch_rows
-                        self._filled[col_start:self._next_col] = True
-            else:
-                batch_targets = []
-                while self._dyn_next_target <= max_target_in_buf:
-                    batch_targets.append(self._dyn_next_target)
-                    self._dyn_next_target += self._dyn_step
-                if batch_targets:
-                    batch_rows = self._eval_batch(work, base_offset, batch_targets)
-                    for i in range(batch_rows.shape[1]):
-                        self._dyn_cols.append(batch_rows[:, i].copy())
-                    while len(self._dyn_cols) >= 2 * self.width:
-                        n_pairs = len(self._dyn_cols) // 2
-                        folded = [
-                            np.maximum(self._dyn_cols[2 * j], self._dyn_cols[2 * j + 1])
-                            for j in range(n_pairs)
-                        ]
-                        self._dyn_cols = folded
-                        self._dyn_step *= 2
+            batch_targets = []
+            while self._dyn_next_target <= max_target_in_buf:
+                batch_targets.append(self._dyn_next_target)
+                self._dyn_next_target += self._dyn_step
+            if batch_targets:
+                batch_rows = self._eval_batch(work, base_offset, batch_targets)
+                for i in range(batch_rows.shape[1]):
+                    self._dyn_cols.append(batch_rows[:, i].copy())
+                while len(self._dyn_cols) >= 2 * self.width:
+                    n_pairs = len(self._dyn_cols) // 2
+                    folded = [
+                        np.maximum(self._dyn_cols[2 * j], self._dyn_cols[2 * j + 1])
+                        for j in range(n_pairs)
+                    ]
+                    self._dyn_cols = folded
+                    self._dyn_step *= 2
 
         keep = min(self.read_len, n_avail)
         self._remainder = work[-keep:].copy() if keep > 0 else np.zeros(0, dtype=np.float32)

@@ -344,6 +344,7 @@ class FlacVerifierApi:
         self._push_lock = threading.Lock()
         self._spec_lock = threading.Lock()
         self._spec_cancel_event: threading.Event | None = None
+        self._spec_prefetch_cancel: threading.Event | None = None
         self._update_info: dict[str, Any] | None = None
 
     def attach_window(self, window: Any) -> None:
@@ -557,12 +558,15 @@ class FlacVerifierApi:
         raw_result: dict[str, Any] | None = None,
         request_id: int | None = None,
     ) -> dict[str, Any]:
-        # Cancel any obsolete in-flight spectrogram read so rapid track changes
-        # over network shares never pile up queued SMB I/O.
+        # Cancel any obsolete in-flight spectrogram read or background prefetch so
+        # rapid track changes over network shares never pile up queued SMB I/O.
         my_cancel = threading.Event()
         with self._spec_lock:
             if self._spec_cancel_event is not None:
                 self._spec_cancel_event.set()
+            if self._spec_prefetch_cancel is not None:
+                self._spec_prefetch_cancel.set()
+                self._spec_prefetch_cancel = None
             self._spec_cancel_event = my_cancel
 
         result_payload = raw_result
@@ -609,7 +613,7 @@ class FlacVerifierApi:
         file_path: str,
         track_id: int | None = None,
     ) -> dict[str, Any]:
-        """Silently warms `.specz` cache for the next track when idle."""
+        """Silently warms `.specz` cache for one next track when idle (cancelable)."""
         lib_st = self.scanner.library_status()
         if lib_st.get("state") != "idle" or self.scanner.quick_drop_status().get("state") == "running":
             return {"ok": False, "skipped": "busy"}
@@ -621,14 +625,28 @@ class FlacVerifierApi:
         if not target or not os.path.isfile(target):
             return {"ok": False, "skipped": "missing"}
 
+        my_prefetch_cancel = threading.Event()
+        with self._spec_lock:
+            if self._spec_prefetch_cancel is not None:
+                self._spec_prefetch_cancel.set()
+            self._spec_prefetch_cancel = my_prefetch_cancel
+
         def _warm() -> None:
             try:
+                if my_prefetch_cancel.is_set():
+                    return
                 res = sb.get_interactive_spectrogram(
                     target,
                     cache_dir=self.specs_dir,
                     use_cache=True,
+                    cancel_event=my_prefetch_cancel,
                 )
-                if track_id is not None and res.get("ok") and res.get("cache_path"):
+                if (
+                    not my_prefetch_cancel.is_set()
+                    and track_id is not None
+                    and res.get("ok")
+                    and res.get("cache_path")
+                ):
                     self.db.update_track_spec_cache(int(track_id), str(res["cache_path"]))
             except Exception:
                 pass

@@ -148,6 +148,7 @@ const state = {
 };
 
 let searchTimer = null;
+let specPrefetchTimer = null;
 let virtualBound = null;
 let dragDepth = 0;
 
@@ -1596,6 +1597,7 @@ function openInspectorWithTrack(track) {
 }
 
 function closeInspector() {
+  cancelPendingSpectrogramPrefetch();
   state.selectedTrack = null;
   $("#app").classList.remove("inspector-open");
   $("#inspector").classList.add("closed");
@@ -1748,18 +1750,57 @@ function updateMarkersButtonState(btn, markers) {
   }
 }
 
-function prefetchNextTrackSpectrogram(currentTrack) {
+function cancelPendingSpectrogramPrefetch() {
+  if (specPrefetchTimer) {
+    clearTimeout(specPrefetchTimer);
+    specPrefetchTimer = null;
+  }
+}
+
+function sizeSpectrogramCanvasHiDPI(canvas, minW = 80, minH = 60) {
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
+  if (rect.width >= minW && rect.height >= minH) {
+    const targetW = Math.round(rect.width * dpr);
+    const targetH = Math.round(rect.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+  }
+}
+
+function prefetchNextTrackSpectrogram(currentTrack, expectedSeq) {
+  cancelPendingSpectrogramPrefetch();
   if (!api() || !currentTrack || !state.tracks.length) return;
   if (state.libraryStatus.state !== "idle" || state.dropRunning) return;
   const idx = state.tracks.findIndex((r) => r.id === currentTrack.id);
   if (idx < 0 || idx + 1 >= state.tracks.length) return;
   const next = state.tracks[idx + 1];
   if (!next || !next.file_path || state.specCache.has(next.file_path)) return;
-  try {
-    api().prefetch_spectrogram(next.file_path, typeof next.id === "number" ? next.id : null);
-  } catch (_err) {
-    // Best-effort silent cache warming.
+  if (
+    currentTrack.album_id != null &&
+    next.album_id != null &&
+    Number(currentTrack.album_id) !== Number(next.album_id)
+  ) {
+    return;
   }
+  const scheduledAlbumId = state.albumId;
+  const scheduledView = state.view;
+  specPrefetchTimer = setTimeout(() => {
+    specPrefetchTimer = null;
+    if (!api()) return;
+    if (expectedSeq != null && expectedSeq !== state.specRequestSeq) return;
+    if (state.view !== scheduledView || state.albumId !== scheduledAlbumId) return;
+    if (state.libraryStatus.state !== "idle" || state.dropRunning) return;
+    if (state.specCache.has(next.file_path)) return;
+    try {
+      api().prefetch_spectrogram(next.file_path, typeof next.id === "number" ? next.id : null);
+    } catch (_err) {
+      // Best-effort silent cache warming.
+    }
+  }, 180);
 }
 
 function openSpectrogramLightbox(track) {
@@ -1791,12 +1832,7 @@ function drawLightboxSpectrogram() {
   $("#lb-zoom-high").classList.toggle("active", state.specZoom === "high");
   updateMarkersButtonState($("#lb-markers-btn"), spec.markers);
   const canvas = $("#lb-spec-canvas");
-  const rect = canvas.getBoundingClientRect();
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  if (rect.width > 100 && rect.height > 100) {
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
-  }
+  sizeSpectrogramCanvasHiDPI(canvas, 100, 100);
   renderInteractiveSpectrogram(
     canvas,
     $("#lb-spec-cursor"),
@@ -1807,27 +1843,29 @@ function drawLightboxSpectrogram() {
 }
 
 async function loadAndDrawSpectrogram(track) {
+  cancelPendingSpectrogramPrefetch();
   const canvas = $("#spec-canvas");
   const loading = $("#spec-loading");
   const cursor = $("#spec-cursor");
   const range = $("#spec-range");
   if (!canvas || !loading) return;
 
+  const seq = ++state.specRequestSeq;
   const cacheKey = track.file_path || "";
   if (cacheKey && state.specCache.has(cacheKey)) {
     const cached = state.specCache.get(cacheKey);
     loading.hidden = true;
     updateMarkersButtonState($("#btn-overlay"), cached.markers);
+    sizeSpectrogramCanvasHiDPI(canvas, 80, 60);
     renderInteractiveSpectrogram(canvas, cursor, range, cached, {
       zoom: state.specZoom,
       overlay: state.specOverlay,
       axes: false,
     });
-    prefetchNextTrackSpectrogram(track);
+    prefetchNextTrackSpectrogram(track, seq);
     return;
   }
 
-  const seq = ++state.specRequestSeq;
   loading.hidden = false;
   loading.textContent = "Rendering spectrogram…";
   if (!api()) {
@@ -1864,6 +1902,7 @@ async function loadAndDrawSpectrogram(track) {
   }
   loading.hidden = true;
   updateMarkersButtonState($("#btn-overlay"), res.markers);
+  sizeSpectrogramCanvasHiDPI(canvas, 80, 60);
   renderInteractiveSpectrogram(canvas, cursor, range, res, {
     zoom: state.specZoom,
     overlay: state.specOverlay,
@@ -1872,7 +1911,7 @@ async function loadAndDrawSpectrogram(track) {
   if (res.offline_cache && cursor) {
     cursor.textContent = "Hover to inspect Hz / dBFS (offline cache)";
   }
-  prefetchNextTrackSpectrogram(track);
+  prefetchNextTrackSpectrogram(track, seq);
 }
 
 /* ==========================================================================

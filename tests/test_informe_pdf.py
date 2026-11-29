@@ -795,29 +795,34 @@ class test_report_pdf(unittest.TestCase):
             self.assertEqual(spectral._format_clock_mmss(6.0), "00:06")
             self.assertEqual(spectral._format_clock_mmss(185.0), "03:05")
 
-            # 2. 1:1 grid parity between engine accumulator and spectrogram_bridge.
+            # 2. 1:1 grid parity between engine accumulator and spectrogram_bridge at 720x320.
             spec_cache_dir = os.path.join(d, "spec_cache")
             bridge_res = sb.get_interactive_spectrogram(
-                gated_path, cache_dir=spec_cache_dir, width=256, height=160
+                gated_path, cache_dir=spec_cache_dir
             )
             self.assertTrue(bridge_res["ok"])
+            self.assertEqual(bridge_res["width"], spectral.PNG_FULLTRACK_COLS)
+            self.assertEqual(bridge_res["height"], spectral.PNG_FULLTRACK_ROWS)
             self.assertAlmostEqual(bridge_res["duration_s"], 6.0, places=2)
             self.assertEqual(bridge_res["min_db"], -130.0)
             self.assertEqual(bridge_res["max_db"], 0.0)
 
             pcm_gated, _ = sf.read(gated_path, dtype="float32", always_2d=True)
             acc = spectral._FullTrackSpectrogramAccumulator(
-                sr, width=256, height=160, total_frames=len(pcm_gated)
+                sr,
+                width=spectral.PNG_FULLTRACK_COLS,
+                height=spectral.PNG_FULLTRACK_ROWS,
+                total_frames=len(pcm_gated),
             )
             acc.add_block(pcm_gated, mono=pcm_gated.mean(axis=1))
             direct_grid, direct_dur = acc.finalize_grid()
             direct_q = np.frombuffer(
                 sb._quantize_db_to_u8(direct_grid, spectral.SPECTRO_DB_MIN, spectral.SPECTRO_DB_MAX),
                 dtype=np.uint8,
-            ).reshape(160, 256)
+            ).reshape(spectral.PNG_FULLTRACK_ROWS, spectral.PNG_FULLTRACK_COLS)
             bridge_q = np.frombuffer(
                 base64.b64decode(bridge_res["grid_b64"]), dtype=np.uint8
-            ).reshape(160, 256)
+            ).reshape(spectral.PNG_FULLTRACK_ROWS, spectral.PNG_FULLTRACK_COLS)
             self.assertAlmostEqual(direct_dur, bridge_res["duration_s"], places=3)
             self.assertTrue(np.array_equal(direct_q, bridge_q))
 
