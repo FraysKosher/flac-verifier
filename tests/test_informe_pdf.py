@@ -756,6 +756,114 @@ class test_report_pdf(unittest.TestCase):
             "lossy codec signature",
         )
 
+    def test_pdf_png_matches_interactive_full_track_dbfs130_view(self):
+        """PDF/CLI PNG spectrograms match v3.0 Canvas: full track (00:00..MM:SS),
+        absolute [-130, 0] dBFS scale (no peak normalization), and Magma LUT."""
+        import tempfile
+        import numpy as np
+        import soundfile as sf
+        from PIL import Image
+        import _motor_espectral as spectral
+        import spectrogram_bridge as sb
+
+        sr = 44100
+        rng = np.random.default_rng(301)
+
+        # 6 s track: 2 s silent intro, 2 s active -6 dBFS burst, 2 s silent outro.
+        seg = sr * 2
+        quiet_seg = np.zeros((seg, 2), dtype=np.float32)
+        burst_mono = rng.standard_normal(seg).astype(np.float32)
+        burst_mono *= 0.5 / max(float(np.max(np.abs(burst_mono))), 1e-6)
+        burst_seg = np.column_stack([burst_mono, burst_mono])
+        gated_audio = np.vstack([quiet_seg, burst_seg, quiet_seg])
+
+        # Quiet 6 s full-band track at -54 dBFS (must render darker than -6 dBFS).
+        low_mono = rng.standard_normal(sr * 6).astype(np.float32)
+        low_mono *= (10.0 ** (-54.0 / 20.0)) / max(float(np.max(np.abs(low_mono))), 1e-6)
+        low_audio = np.column_stack([low_mono, low_mono])
+
+        with tempfile.TemporaryDirectory() as d:
+            gated_path = os.path.join(d, "01_gated.flac")
+            low_path = os.path.join(d, "02_quiet.flac")
+            sf.write(gated_path, gated_audio, sr, subtype="PCM_16", format="FLAC")
+            sf.write(low_path, low_audio, sr, subtype="PCM_16", format="FLAC")
+
+            # 1. Magma LUT endpoints match ui_v3/spectrogram.js MAGMA_STOPS.
+            self.assertEqual(tuple(int(v) for v in spectral._LUT_SPECTROGRAM[0]), (8, 8, 14))
+            self.assertEqual(tuple(int(v) for v in spectral._LUT_SPECTROGRAM[255]), (252, 238, 176))
+            self.assertEqual(spectral._format_clock_mmss(0.0), "00:00")
+            self.assertEqual(spectral._format_clock_mmss(6.0), "00:06")
+            self.assertEqual(spectral._format_clock_mmss(185.0), "03:05")
+
+            # 2. 1:1 grid parity between engine accumulator and spectrogram_bridge.
+            spec_cache_dir = os.path.join(d, "spec_cache")
+            bridge_res = sb.get_interactive_spectrogram(
+                gated_path, cache_dir=spec_cache_dir, width=256, height=160
+            )
+            self.assertTrue(bridge_res["ok"])
+            self.assertAlmostEqual(bridge_res["duration_s"], 6.0, places=2)
+            self.assertEqual(bridge_res["min_db"], -130.0)
+            self.assertEqual(bridge_res["max_db"], 0.0)
+
+            pcm_gated, _ = sf.read(gated_path, dtype="float32", always_2d=True)
+            acc = spectral._FullTrackSpectrogramAccumulator(
+                sr, width=256, height=160, total_frames=len(pcm_gated)
+            )
+            acc.add_block(pcm_gated, mono=pcm_gated.mean(axis=1))
+            direct_grid, direct_dur = acc.finalize_grid()
+            direct_q = np.frombuffer(
+                sb._quantize_db_to_u8(direct_grid, spectral.SPECTRO_DB_MIN, spectral.SPECTRO_DB_MAX),
+                dtype=np.uint8,
+            ).reshape(160, 256)
+            bridge_q = np.frombuffer(
+                base64.b64decode(bridge_res["grid_b64"]), dtype=np.uint8
+            ).reshape(160, 256)
+            self.assertAlmostEqual(direct_dur, bridge_res["duration_s"], places=3)
+            self.assertTrue(np.array_equal(direct_q, bridge_q))
+
+            # 3. Full-track PNG via analyze_file_data preserves intro/outro silence
+            #    and uses absolute [-130, 0] dBFS scaling (no peak normalization).
+            res_gated = engine.analyze_file_data(
+                gated_path, save_png=True, use_cache=False
+            )
+            res_low = engine.analyze_file_data(
+                low_path, save_png=True, use_cache=False
+            )
+            png_gated = res_gated["esp"].get("espectrograma")
+            png_low = res_low["esp"].get("espectrograma")
+            self.assertTrue(png_gated and os.path.isfile(png_gated))
+            self.assertTrue(png_low and os.path.isfile(png_low))
+
+            with Image.open(png_gated) as img_g:
+                self.assertEqual(img_g.size, (spectral.WIDTH_PNG, spectral.HEIGHT_PNG))
+                arr_g = np.asarray(img_g, dtype=np.float32)
+            with Image.open(png_low) as img_l:
+                arr_l = np.asarray(img_l, dtype=np.float32)
+
+            # Plot box margins match render_spectrogram_fast (left=130, right=160, top=55, bottom=75).
+            plot_g = arr_g[55 : spectral.HEIGHT_PNG - 75, 130 : spectral.WIDTH_PNG - 160, :]
+            plot_l = arr_l[55 : spectral.HEIGHT_PNG - 75, 130 : spectral.WIDTH_PNG - 160, :]
+            w = plot_g.shape[1]
+            # Avoid the dashed reference lines by sampling interior strips of each third.
+            intro_luma = float(plot_g[:, int(w * 0.05) : int(w * 0.25), :].mean())
+            middle_luma = float(plot_g[:, int(w * 0.40) : int(w * 0.60), :].mean())
+            outro_luma = float(plot_g[:, int(w * 0.75) : int(w * 0.95), :].mean())
+            low_luma = float(plot_l[:, int(w * 0.40) : int(w * 0.60), :].mean())
+
+            # Silent intro/outro stay near the obsidian floor (~10 luma), middle is bright.
+            self.assertLess(intro_luma, 25.0)
+            self.assertLess(outro_luma, 25.0)
+            self.assertGreater(middle_luma, 90.0)
+            # Absolute dBFS: -54 dBFS noise renders clearly darker than -6 dBFS burst.
+            self.assertLess(low_luma + 35.0, middle_luma)
+
+            # 4. Real PDF embeds the unified full-track PNG without errors.
+            pdf_path = os.path.join(d, "unified_spectrogram.pdf")
+            rep = pdf.generate(d, [res_gated, res_low], destination=pdf_path)
+            self.assertTrue(rep.get("ok"), rep)
+            self.assertTrue(os.path.isfile(pdf_path))
+            self.assertGreaterEqual(pages_pdf(pdf_path), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

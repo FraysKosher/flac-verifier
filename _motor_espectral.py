@@ -324,6 +324,11 @@ SPECTRO_SECONDS = 45                 # minimum seconds of active audio selected 
 
 MAX_FRAMES_PNG    = 1500
 
+SPECTRO_DB_MIN = -130.0              # absolute dBFS floor shared with v3.0 Canvas UI
+SPECTRO_DB_MAX = 0.0                 # absolute dBFS ceiling shared with v3.0 Canvas UI
+PNG_FULLTRACK_COLS = 720             # crisp full-track columns for 2100x750 PDF PNG
+PNG_FULLTRACK_ROWS = 320             # max-pooled frequency rows for 2100x750 PDF PNG
+
 def _mean_safe(values):
     """Mean of a possibly empty array. Avoids NaN (mean of an empty slice),
     which broke the JSON protocol when serialised as the invalid literal NaN."""
@@ -333,21 +338,22 @@ def _mean_safe(values):
     return m if math.isfinite(m) else 0.0
 
 def _create_lut_inferno_256():
-    """256-level RGB lookup table (Inferno/Magma style), pure NumPy."""
-    nodes_pos = np.array([0.0, 0.20, 0.45, 0.70, 0.90, 1.0], dtype=np.float32)
+    """256-level Magma RGB lookup table matching `ui_v3/spectrogram.js` 1:1."""
+    nodes_pos = np.array([0.00, 0.22, 0.45, 0.68, 0.86, 1.00], dtype=np.float32)
     nodes_rgb = np.array([
-        [4, 4, 20],       # -120 dBFS: deep blue-black
-        [48, 12, 84],     # -96 dBFS:  dark violet
-        [132, 30, 108],   # -72 dBFS:  purple / magenta
-        [212, 72, 66],    # -48 dBFS:  orange-red
-        [250, 158, 22],   # -24 dBFS:  bright amber
-        [252, 250, 164],  #    0 dBFS:  incandescent yellow
+        [8, 8, 14],       # -130 dBFS: obsidian
+        [34, 17, 68],     # -101 dBFS: dark violet
+        [108, 30, 108],   #  -72 dBFS: purple / magenta
+        [196, 62, 86],    #  -42 dBFS: crimson-coral
+        [244, 144, 72],   #  -18 dBFS: warm amber
+        [252, 238, 176],  #    0 dBFS: cream-gold
     ], dtype=np.float32)
     x = np.linspace(0.0, 1.0, 256, dtype=np.float32)
     lut = np.empty((256, 3), dtype=np.uint8)
     for channel in range(3):
         lut[:, channel] = np.clip(
-            np.interp(x, nodes_pos, nodes_rgb[:, channel]), 0, 255).astype(np.uint8)
+            np.rint(np.interp(x, nodes_pos, nodes_rgb[:, channel])), 0, 255
+        ).astype(np.uint8)
     return lut
 
 _LUT_SPECTROGRAM = _create_lut_inferno_256()
@@ -385,6 +391,13 @@ def _line_dashed(drawing, x0, x1, y, color, width=1, jump=10, gap=7):
         drawing.line([(x, y), (min(x + jump, x1), y)], fill=color, width=width)
         x += jump + gap
 
+def _format_clock_mmss(seconds):
+    """Formats seconds as `MM:SS`, matching `ui_v3/spectrogram.js`."""
+    total_s = max(0, int(round(float(seconds) if math.isfinite(float(seconds)) else 0.0)))
+    minutes, secs = divmod(total_s, 60)
+    return f"{minutes:02d}:{secs:02d}"
+
+
 def _time_step(duration):
     """A readable time-tick step: 25 s on normal tracks, finer on short clips."""
     if duration <= 10.0:
@@ -398,24 +411,21 @@ def _time_step(duration):
 def _time_axis(times):
     """Positions, duration and label for the X axis.
 
-    The energy selector keeps blocks spread over the whole song, so the recovered
-    frames can have real gaps. Treating `0..t1` as one continuous span would put
-    ticks over audio that is not in the image. When a gap is detected (more than
-    three median frame steps, or more than one second), the positions accumulate
-    only the frames actually represented and the axis says so.
+    Full-track spectrograms provide an evenly spaced continuous timeline from
+    `00:00` to track duration (`Time (mm:ss)`). Legacy discontinuous slices
+    still degrade cleanly without placing ticks over missing spans.
     """
     times = np.asarray(times, dtype=np.float64).reshape(-1)
     if times.size < 2:
-        return times - (times[0] if times.size else 0.0), 0.0, "Time (s)"
+        return times - (times[0] if times.size else 0.0), 0.0, "Time (mm:ss)"
     diferencias = np.diff(times)
     positivas = diferencias[diferencias > 0]
     step_size = float(np.median(positivas)) if positivas.size else 0.0
-    discontinuo = bool(step_size > 0.0 and np.any(
-        (diferencias > 3.0 * step_size) | (diferencias > 1.0)))
+    discontinuo = bool(step_size > 0.0 and np.any(diferencias > 3.0 * step_size))
     if discontinuo:
         positions = np.arange(times.size, dtype=np.float64) * step_size
         return positions, float(positions[-1]), "Selected active blocks (s)"
-    return times - times[0], float(max(0.0, times[-1] - times[0])), "Time (s)"
+    return times - times[0], float(max(0.0, times[-1] - times[0])), "Time (mm:ss)"
 
 
 def _draw_colorbar(canvas, drawing, x0, y0, width, height, db_min, db_max, source):
@@ -426,8 +436,16 @@ def _draw_colorbar(canvas, drawing, x0, y0, width, height, db_min, db_max, sourc
     canvas.paste(barra, (x0, y0))
     drawing.rectangle([x0, y0, x0 + width, y0 + height], outline=(120, 120, 135), width=1)
 
-    for value in np.arange(db_min, db_max + 1e-9, 10.0):
-        frac = (float(value) - db_min) / max(db_max - db_min, 1.0)
+    span = max(float(db_max) - float(db_min), 1.0)
+    if abs(float(db_min) - SPECTRO_DB_MIN) < 1e-6 and abs(float(db_max) - SPECTRO_DB_MAX) < 1e-6:
+        tick_values = (0.0, -30.0, -60.0, -90.0, -130.0)
+    elif span >= 100.0:
+        tick_values = tuple(np.linspace(float(db_min), float(db_max), 6))
+    else:
+        tick_values = tuple(np.arange(float(db_min), float(db_max) + 1e-9, 10.0))
+
+    for value in tick_values:
+        frac = (float(value) - float(db_min)) / span
         y = y0 + int(round((1.0 - frac) * height))
         drawing.line([(x0 + width, y), (x0 + width + 6, y)],
                     fill=(190, 190, 200), width=1)
@@ -454,15 +472,16 @@ def _draw_legend(canvas, drawing, x1, y0, entries, source):
         drawing.text((x0 + 56, y - 8), text, fill=(230, 230, 235), font=source)
 
 def render_spectrogram_fast(matriz_db, sample_rate, output_png_path,
-                                    db_min=-80.0, db_max=0.0,
+                                    db_min=SPECTRO_DB_MIN, db_max=SPECTRO_DB_MAX,
                                     width_px=WIDTH_PNG, height_px=HEIGHT_PNG,
                                     title=None, ceiling_hz=None,
-                                    frequency_cutoff=None, times=None):
-    """Renders a (frequency, time) dB matrix to a 2100 x 750 PNG (Pillow only).
+                                    frequency_cutoff=None, times=None,
+                                    cbar_label="dBFS"):
+    """Renders a (frequency, time) dBFS matrix to a 2100 x 750 PNG (Pillow only).
 
-    The layout follows the old matplotlib figure: central raster, numeric axes,
-    vertical dB colorbar, and a boxed upper-right legend for the ceiling,
-    cut-off and CD-Nyquist reference lines. No matplotlib is imported.
+    Uses the same Magma palette, absolute `[-130, 0] dBFS` scale, and full-track
+    `MM:SS` timeline as the v3.0 interactive Canvas Lightbox, plus Ceiling,
+    Cut-off and CD-Nyquist reference lines. No matplotlib is imported.
     """
     if not PIL_OK:
         raise RuntimeError("Pillow is not available")
@@ -517,19 +536,33 @@ def render_spectrogram_fast(matriz_db, sample_rate, output_png_path,
     _text_vertical(canvas, (8, margin_top + height // 2 - 70),
                     "Frequency (kHz)", axis_font, text_color)
 
-    # X axis: real times, 25 s steps (finer for short clips)
+    # X axis: full-track clock ticks (`00:00` .. `MM:SS`, 6 intervals matching v3.0 Lightbox)
     times = (np.asarray(times, dtype=np.float64).reshape(-1)
                if times is not None else np.array([]))
     if times.size != matriz.shape[1] or not np.all(np.isfinite(times)):
         times = np.arange(matriz.shape[1], dtype=np.float64)
     positions, duration, time_label = _time_axis(times)
-    step_size = _time_step(duration)
     if duration > 0.0:
-        for value in np.arange(0.0, duration + 1e-9, step_size):
-            x = margin_left + int(round((value / duration) * width))
-            drawing.line([(x, y_end), (x, y_end + 7)], fill=axis_color, width=1)
-            drawing.text((x, y_end + 12), f"{value:.0f}",
-                        fill=text_color, font=tick_font, anchor="ma")
+        if time_label == "Time (mm:ss)":
+            n_intervals = 6
+            for i in range(n_intervals + 1):
+                frac = i / float(n_intervals)
+                x = margin_left + int(round(frac * width))
+                drawing.line([(x, y_end), (x, y_end + 7)], fill=axis_color, width=1)
+                drawing.text(
+                    (x, y_end + 12),
+                    _format_clock_mmss(frac * duration),
+                    fill=text_color,
+                    font=tick_font,
+                    anchor="ma",
+                )
+        else:
+            step_size = _time_step(duration)
+            for value in np.arange(0.0, duration + 1e-9, step_size):
+                x = margin_left + int(round((value / duration) * width))
+                drawing.line([(x, y_end), (x, y_end + 7)], fill=axis_color, width=1)
+                drawing.text((x, y_end + 12), f"{value:.0f}",
+                            fill=text_color, font=tick_font, anchor="ma")
     drawing.text(((margin_left + x_end) // 2, y_end + 44), time_label,
                 fill=text_color, font=axis_font, anchor="ma")
 
@@ -558,8 +591,8 @@ def render_spectrogram_fast(matriz_db, sample_rate, output_png_path,
     # Colorbar and title
     _draw_colorbar(canvas, drawing, x_end + 32, margin_top, 26, height,
                       float(db_min), float(db_max), tick_font)
-    _text_vertical(canvas, (width_total - 24, margin_top + height // 2 - 65),
-                    "dB (relative to peak)", axis_font, text_color)
+    _text_vertical(canvas, (width_total - 24, margin_top + height // 2 - 22),
+                    str(cbar_label or "dBFS"), axis_font, text_color)
 
     drawing.text((margin_left, 14), (title or "Spectrogram")[:85],
                 fill=text_color, font=source)
@@ -567,8 +600,10 @@ def render_spectrogram_fast(matriz_db, sample_rate, output_png_path,
 
 def _save_spectrogram(freqs, times, mix, samplerate, audio_path, ceiling_hz, frequency_cutoff,
                       mode="full", seconds=None):
-    """Draws the spectrogram atomically to a mode-scoped PNG. Returns
-    (png_path, error): it never raises, and the reason for any failure is kept."""
+    """Draws the full-track absolute dBFS spectrogram atomically to a mode-scoped PNG.
+
+    Returns (png_path, error): it never raises, and the reason for any failure is kept.
+    """
     temp_fs = None
     try:
         if not PIL_OK:
@@ -577,8 +612,8 @@ def _save_spectrogram(freqs, times, mix, samplerate, audio_path, ceiling_hz, fre
         png_directory = os.path.dirname(png_path)
         os.makedirs(_normalize_path_fs(png_directory), exist_ok=True)   # race-safe across processes
 
-        # Decimate before the transcendental step: log10 runs on far fewer cells
-        # when the window has more frames than the PNG can show.
+        # Decimate before the transcendental step when a caller supplies more
+        # columns than MAX_FRAMES_PNG.
         mix_arr = np.asarray(mix, dtype=np.float32)
         times = np.asarray(times, dtype=np.float64).reshape(-1)
         if mix_arr.shape[1] > MAX_FRAMES_PNG:
@@ -586,18 +621,18 @@ def _save_spectrogram(freqs, times, mix, samplerate, audio_path, ceiling_hz, fre
             mix_arr = mix_arr[:, ::step]
             times    = times[::step]
 
-        db = np.maximum(mix_arr, 1e-28)
+        # Absolute dBFS scale matching `spectrogram_bridge.py` (`[-130, 0]` dBFS).
+        db = np.maximum(mix_arr, np.float32(1e-16))
         np.log10(db, out=db)
-        db *= 10.0
-        db -= float(np.max(db))
+        db *= np.float32(10.0)
 
         dest_fs = _normalize_path_fs(png_path)
         temp_fs = f"{dest_fs}.{os.getpid()}.tmp"
         render_spectrogram_fast(
-            db, samplerate, temp_fs, db_min=-80.0, db_max=0.0,
+            db, samplerate, temp_fs, db_min=SPECTRO_DB_MIN, db_max=SPECTRO_DB_MAX,
             title=f"Spectrogram — {os.path.basename(audio_path)}",
             ceiling_hz=ceiling_hz, frequency_cutoff=frequency_cutoff,
-            times=times)
+            times=times, cbar_label="dBFS")
         _replace_with_retries(temp_fs, dest_fs)
         temp_fs = None
         return png_path, None
@@ -609,6 +644,258 @@ def _save_spectrogram(freqs, times, mix, samplerate, audio_path, ceiling_hz, fre
                 os.unlink(temp_fs)
             except OSError:
                 pass
+
+def _bin_spectrum_to_rows(power_bins, height):
+    """Maps FFT frequency bins (`0..Nyquist`) onto `height` rows via max-pooling."""
+    n_bins = int(power_bins.shape[0])
+    if n_bins <= 0:
+        return np.zeros(height, dtype=np.float32)
+    edges = np.linspace(0, n_bins, height + 1, dtype=np.int64)
+    if n_bins >= height:
+        return np.maximum.reduceat(power_bins, edges[:-1]).astype(np.float32, copy=False)
+    out = np.empty(height, dtype=np.float32)
+    for row in range(height):
+        lo = int(edges[row])
+        hi = max(lo + 1, int(edges[row + 1]))
+        if lo >= n_bins:
+            lo = n_bins - 1
+            hi = n_bins
+        out[row] = float(np.max(power_bins[lo:hi]))
+    return out
+
+
+def _bin_spectra_batch_to_rows(power_batch, height):
+    """Vectorized max-pooling of `[batch, n_bins]` power spectra onto `[height, batch]`."""
+    n_bins = int(power_batch.shape[1])
+    batch = int(power_batch.shape[0])
+    if n_bins <= 0 or batch <= 0:
+        return np.zeros((height, batch), dtype=np.float32)
+    edges = np.linspace(0, n_bins, height + 1, dtype=np.int64)
+    if n_bins >= height:
+        return np.maximum.reduceat(power_batch, edges[:-1], axis=1).T.astype(np.float32, copy=False)
+    out = np.empty((height, batch), dtype=np.float32)
+    for row in range(height):
+        lo = int(edges[row])
+        hi = max(lo + 1, int(edges[row + 1]))
+        if lo >= n_bins:
+            lo = n_bins - 1
+            hi = n_bins
+        out[row, :] = np.max(power_batch[:, lo:hi], axis=1)
+    return out
+
+
+def _column_power_from_mono(mono, scaled_win, n_fft):
+    """Computes max-pooled single-sided power spectrum for 1..2 short mono frames."""
+    mono_f32 = np.asarray(mono, dtype=np.float32)
+    n = int(mono_f32.shape[0])
+    if n <= 0:
+        return np.zeros(n_fft // 2 + 1, dtype=np.float32)
+    if n < n_fft:
+        padded = np.zeros(n_fft, dtype=np.float32)
+        padded[:n] = mono_f32
+        z = _rfft_f32(padded * scaled_win, axis=0)
+        return _power_from_fft(z)
+    hop = n_fft // 2
+    if n >= n_fft + hop:
+        f1 = mono_f32[:n_fft] * scaled_win
+        f2 = mono_f32[hop : hop + n_fft] * scaled_win
+        z = _rfft_f32(np.stack((f1, f2), axis=0), axis=1)
+        p = _power_from_fft(z)
+        return np.maximum(p[0], p[1])
+    z = _rfft_f32(mono_f32[:n_fft] * scaled_win, axis=0)
+    return _power_from_fft(z)
+
+
+class _FullTrackSpectrogramAccumulator:
+    """Single-pass, bounded-memory full-track dBFS spectrogram builder.
+
+    Shared by both the interactive v3.0 Canvas spectrogram (`spectrogram_bridge.py`)
+    and the PDF/CLI PNG renderer (`_SpectralAccumulator`) so both render the exact
+    same full-track timeline (`00:00..MM:SS`) in absolute `[-130, 0] dBFS` scale.
+    """
+
+    def __init__(self, sr, *, width=PNG_FULLTRACK_COLS, height=PNG_FULLTRACK_ROWS, total_frames=None):
+        self.sr = int(sr)
+        if self.sr <= 0:
+            raise ValueError("Invalid sample rate in audio file")
+        self.width = max(16, int(width))
+        self.height = max(16, int(height))
+        self.total_frames = int(total_frames) if (total_frames and int(total_frames) > 0) else 0
+
+        n_fft = 4096 if self.sr >= 88200 else 2048
+        if 0 < self.total_frames < n_fft:
+            n_fft = max(256, 1 << int(np.floor(np.log2(max(256, self.total_frames)))))
+        self.n_fft = int(n_fft)
+        self.hop = self.n_fft // 2
+        self.read_len = self.n_fft + self.hop
+
+        win = np.hanning(self.n_fft + 1)[:-1].astype(np.float32)
+        scale = np.float32(1.0 / max(1e-12, float(win.sum())))
+        # Compensate single-sided real FFT energy so 0 dBFS sine aligns near 0 dBFS.
+        self._scaled_win = (win * scale * np.float32(2.0)).astype(np.float32)
+
+        self._offset = 0
+        self._remainder = np.zeros(0, dtype=np.float32)
+
+        if self.total_frames > 0:
+            self._fixed_mode = True
+            self._grid = np.zeros((self.height, self.width), dtype=np.float32)
+            self._filled = np.zeros(self.width, dtype=bool)
+            self._next_col = 0
+            max_start = max(0, self.total_frames - self.n_fft)
+            if self.width > 1 and max_start > 0:
+                self._targets = np.linspace(0, max_start, self.width, dtype=np.int64)
+            else:
+                self._targets = np.zeros(self.width, dtype=np.int64)
+            self._dyn_cols = None
+            self._dyn_step = 0
+            self._dyn_next_target = 0
+        else:
+            self._fixed_mode = False
+            self._grid = None
+            self._filled = None
+            self._next_col = 0
+            self._targets = None
+            self._dyn_cols = []
+            self._dyn_step = max(self.n_fft, self.sr // 10)
+            self._dyn_next_target = 0
+
+    @staticmethod
+    def _to_mono_f32(block, mono=None, int_scale=None):
+        if mono is not None:
+            return np.ascontiguousarray(mono, dtype=np.float32)
+        arr = np.asarray(block)
+        if arr.ndim == 2 and arr.shape[1] >= 2:
+            out = arr[:, 0].astype(np.float32, copy=False) + arr[:, 1].astype(np.float32, copy=False)
+            out *= np.float32(0.5)
+        elif arr.ndim == 2:
+            out = arr[:, 0].astype(np.float32, copy=False)
+        else:
+            out = arr.astype(np.float32, copy=False)
+        if int_scale is not None:
+            out = out * np.float32(int_scale)
+        return np.ascontiguousarray(out, dtype=np.float32)
+
+    def _eval_batch(self, work, base_offset, target_list):
+        count = len(target_list)
+        n_avail = int(work.shape[0])
+        frames_a = np.empty((count, self.n_fft), dtype=np.float32)
+        frames_b = np.empty((count, self.n_fft), dtype=np.float32)
+        has_b = False
+        b_mask = np.zeros(count, dtype=bool)
+        for i in range(count):
+            target = int(target_list[i])
+            rel = max(0, min(n_avail - self.n_fft, target - base_offset))
+            frames_a[i] = work[rel : rel + self.n_fft]
+            if rel + self.read_len <= n_avail:
+                frames_b[i] = work[rel + self.hop : rel + self.read_len]
+                b_mask[i] = True
+                has_b = True
+        frames_a *= self._scaled_win
+        z_a = _rfft_f32(frames_a, axis=1)
+        power = _power_from_fft(z_a)
+        if has_b:
+            idx_b = np.flatnonzero(b_mask)
+            fb = frames_b[idx_b] * self._scaled_win
+            z_b = _rfft_f32(fb, axis=1)
+            p_b = _power_from_fft(z_b)
+            np.maximum(power[idx_b], p_b, out=power[idx_b])
+        return _bin_spectra_batch_to_rows(power, self.height)
+
+    def add_block(self, block, *, mono=None, int_scale=None):
+        if block is None or len(block) == 0:
+            return
+        mono_block = self._to_mono_f32(block, mono=mono, int_scale=int_scale)
+        if mono_block.shape[0] == 0:
+            return
+        if self._remainder.shape[0] > 0:
+            work = np.concatenate((self._remainder, mono_block))
+            base_offset = self._offset - self._remainder.shape[0]
+        else:
+            work = mono_block
+            base_offset = self._offset
+        self._offset += int(mono_block.shape[0])
+
+        n_avail = int(work.shape[0])
+        if n_avail >= self.n_fft:
+            max_target_in_buf = base_offset + n_avail - self.n_fft
+            if self._fixed_mode:
+                if self._next_col < self.width:
+                    col_start = self._next_col
+                    while self._next_col < self.width and int(self._targets[self._next_col]) <= max_target_in_buf:
+                        self._next_col += 1
+                    count = self._next_col - col_start
+                    if count > 0:
+                        batch_rows = self._eval_batch(
+                            work, base_offset, self._targets[col_start:self._next_col]
+                        )
+                        self._grid[:, col_start:self._next_col] = batch_rows
+                        self._filled[col_start:self._next_col] = True
+            else:
+                batch_targets = []
+                while self._dyn_next_target <= max_target_in_buf:
+                    batch_targets.append(self._dyn_next_target)
+                    self._dyn_next_target += self._dyn_step
+                if batch_targets:
+                    batch_rows = self._eval_batch(work, base_offset, batch_targets)
+                    for i in range(batch_rows.shape[1]):
+                        self._dyn_cols.append(batch_rows[:, i].copy())
+                    while len(self._dyn_cols) >= 2 * self.width:
+                        n_pairs = len(self._dyn_cols) // 2
+                        folded = [
+                            np.maximum(self._dyn_cols[2 * j], self._dyn_cols[2 * j + 1])
+                            for j in range(n_pairs)
+                        ]
+                        self._dyn_cols = folded
+                        self._dyn_step *= 2
+
+        keep = min(self.read_len, n_avail)
+        self._remainder = work[-keep:].copy() if keep > 0 else np.zeros(0, dtype=np.float32)
+
+    def finalize_grid(self):
+        """Returns `(power_grid[height, width], duration_s)` in linear power units."""
+        duration_s = float(max(self.total_frames, self._offset)) / float(self.sr)
+        if self._fixed_mode:
+            grid = self._grid
+            if not np.any(self._filled) and self._remainder.shape[0] > 0:
+                power = _column_power_from_mono(self._remainder, self._scaled_win, self.n_fft)
+                col_vals = _bin_spectrum_to_rows(power, self.height)
+                grid[:, :] = col_vals[:, None]
+            elif np.any(self._filled) and not np.all(self._filled):
+                last_col = np.zeros(self.height, dtype=np.float32)
+                for col in range(self.width):
+                    if self._filled[col]:
+                        last_col = grid[:, col]
+                    else:
+                        grid[:, col] = last_col
+            return grid, duration_s
+
+        if not self._dyn_cols:
+            grid = np.zeros((self.height, self.width), dtype=np.float32)
+            if self._remainder.shape[0] > 0:
+                power = _column_power_from_mono(self._remainder, self._scaled_win, self.n_fft)
+                col_vals = _bin_spectrum_to_rows(power, self.height)
+                grid[:, :] = col_vals[:, None]
+            return grid, duration_s
+
+        raw = np.stack(self._dyn_cols, axis=1)  # (height, n_cols)
+        n_cols = int(raw.shape[1])
+        if n_cols == self.width:
+            return raw, duration_s
+        if n_cols > self.width:
+            edges = np.linspace(0, n_cols, self.width + 1, dtype=np.int64)
+            return np.maximum.reduceat(raw, edges[:-1], axis=1).astype(np.float32, copy=False), duration_s
+        idx = np.linspace(0, n_cols - 1, self.width).round().astype(np.int64)
+        return raw[:, idx].astype(np.float32, copy=False), duration_s
+
+    def finalize_for_png(self):
+        """Returns `(freqs, times, power_grid, duration_s)` for `_save_spectrogram`."""
+        grid, duration_s = self.finalize_grid()
+        n_cols = int(grid.shape[1])
+        freqs = np.linspace(0.0, float(self.sr) / 2.0, int(grid.shape[0]), dtype=np.float64)
+        times = np.linspace(0.0, duration_s, n_cols, dtype=np.float64)
+        return freqs, times, grid, duration_s
+
 
 def _white_noise_gain(nperseg, window):
     """Mean bin power of a unit-variance white noise through the normalised
@@ -1695,7 +1982,8 @@ def analyze_spectrum(data, samplerate, mode, seconds=None, save_png=False, path=
             samplerate, is_stereo,
             save_png=bool(save_png) and PIL_OK and bool(path),
             path=path, mode=mode, seconds=seconds,
-            bits_per_sample=bits_per_sample)
+            bits_per_sample=bits_per_sample,
+            total_frames=len(data))
         for start in range(0, len(data), FRAMES_BY_BLOCK):
             accumulator.add(data[start : start + FRAMES_BY_BLOCK], start)
         return accumulator.result()
@@ -4954,7 +5242,8 @@ class _SpectralAccumulator:
     between two non-adjacent blocks, which would invent high-frequency content."""
 
     def __init__(self, samplerate, is_stereo=None, save_png=False, path=None,
-                 renderer=None, mode="center", seconds=None, bits_per_sample=None):
+                 renderer=None, mode="center", seconds=None, bits_per_sample=None,
+                 total_frames=None):
         self.sr = int(samplerate)
         self.is_stereo = is_stereo
         self.save_png = bool(save_png)
@@ -4962,6 +5251,16 @@ class _SpectralAccumulator:
         self.mode = SpectralMode.coerce(mode, default=SpectralMode.CENTER).value
         self.seconds = seconds
         self.bits_per_sample = int(bits_per_sample) if bits_per_sample is not None else None
+        self._full_png_acc = (
+            _FullTrackSpectrogramAccumulator(
+                self.sr,
+                width=PNG_FULLTRACK_COLS,
+                height=PNG_FULLTRACK_ROWS,
+                total_frames=total_frames,
+            )
+            if self.save_png
+            else None
+        )
         self._track_quiet_24 = bool(
             self.bits_per_sample is not None
             and self.bits_per_sample > 16
@@ -5016,6 +5315,8 @@ class _SpectralAccumulator:
                         mono = mono[:n_keep]
                     if block.shape[0] == 0:
                         return
+            if self._full_png_acc is not None:
+                self._full_png_acc.add_block(block, mono=mono, int_scale=int_scale)
             rms_db, e_diff = _activity_score(
                 block, self._last, mono=mono, diff_buf=self._diff_buf,
                 int_scale=int_scale,
@@ -5676,22 +5977,35 @@ class _SpectralAccumulator:
                 )
             )
         spectrum.update(_compute_preecho_and_mgd(chosen, mc_pair, self.sr))
-        if self.save_png and png_power:
-            png_path, error = self._invoke_renderer(
-                freqs, np.concatenate(png_times),
-                np.concatenate(png_power, axis=0).T,
-                spectrum["techo_hz"], spectrum["frecuencia_corte"])
-            spectrum["espectrograma"] = png_path
-            if error:
-                spectrum["espectrograma_error"] = error
+        if self.save_png:
+            if self._full_png_acc is not None and self._full_png_acc._offset > 0:
+                png_freqs, png_t_arr, png_grid, _dur_s = self._full_png_acc.finalize_for_png()
+                png_path, error = self._invoke_renderer(
+                    png_freqs,
+                    png_t_arr,
+                    png_grid,
+                    spectrum["techo_hz"],
+                    spectrum["frecuencia_corte"],
+                )
+                spectrum["espectrograma"] = png_path
+                if error:
+                    spectrum["espectrograma_error"] = error
+            elif png_power:
+                png_path, error = self._invoke_renderer(
+                    freqs, np.concatenate(png_times),
+                    np.concatenate(png_power, axis=0).T,
+                    spectrum["techo_hz"], spectrum["frecuencia_corte"])
+                spectrum["espectrograma"] = png_path
+                if error:
+                    spectrum["espectrograma_error"] = error
         self._state = AccumulatorState.COMPLETED
         self._finalized = True
         self._cached_result = dict(spectrum)
         return spectrum
 
     def render_png_only(self, ceiling_hz=None, cutoff_hz=None):
-        """Lightweight spectrogram render from selected active blocks when cached
-        spectral metrics are already valid and only the PNG is missing."""
+        """Lightweight full-track spectrogram render when cached spectral
+        metrics are already valid and only the PNG is missing."""
         if self._cached_result is not None:
             raise RuntimeError(
                 "cannot call render_png_only() after result() finalized this accumulator"
@@ -5708,6 +6022,16 @@ class _SpectralAccumulator:
                 {"espectrograma": None},
                 AccumulatorState.COMPLETED,
             )
+        if self._full_png_acc is not None and self._full_png_acc._offset > 0:
+            png_freqs, png_t_arr, png_grid, _dur_s = self._full_png_acc.finalize_for_png()
+            png_path, error = self._invoke_renderer(
+                png_freqs, png_t_arr, png_grid, ceiling_hz, cutoff_hz
+            )
+            out = {"espectrograma": png_path}
+            if error:
+                out["espectrograma_error"] = error
+                return self._finish_png_only(out, AccumulatorState.FAILED)
+            return self._finish_png_only(out, AccumulatorState.COMPLETED)
         chosen = self._seleccion or ([self._backup] if self._backup else [])
         if not chosen:
             return self._finish_png_only(

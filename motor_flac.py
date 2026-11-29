@@ -373,7 +373,7 @@ def render_fingerprint():
     """Parameters that define the PNG. If any of them changes, the spectrogram
     cache is no longer valid (the analysis itself can still be reused)."""
     return (f"v{ENGINE_VERSION}-f{MAX_FRAMES_PNG}-p{SPECTRO_SECONDS}-"
-            f"{WIDTH_PNG}x{HEIGHT_PNG}-pil-lut")
+            f"{WIDTH_PNG}x{HEIGHT_PNG}-pil-lut-full-dbfs130")
 
 def force_utf8_output():
     """Forces UTF-8 on stdout/stderr.
@@ -863,7 +863,8 @@ class _BlockAnalysis:
             save_png=self.save_png, path=path,
             renderer=_save_spectrogram,
             mode=mode, seconds=seconds,
-            bits_per_sample=self.bits)
+            bits_per_sample=self.bits,
+            total_frames=self.total)
         self._state = AccumulatorState.COLLECTING
         self._cached_result = None
 
@@ -1553,7 +1554,8 @@ def _hydrate_cached_png(path, meta, mode, seconds, cached, save_png=True):
 
         acc = _SpectralAccumulator(
             sr, is_stereo, save_png=True, path=path,
-            renderer=_save_spectrogram, mode=mode, seconds=seconds
+            renderer=_save_spectrogram, mode=mode, seconds=seconds,
+            total_frames=expected_total
         )
         offset = 0
         for block in _read_blocks(path, frames_by_block=FRAMES_BY_BLOCK):

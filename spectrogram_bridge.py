@@ -220,31 +220,6 @@ def _write_cached_grid(
                 pass
 
 
-def _bin_spectrum_to_rows(power_bins: np.ndarray, height: int) -> np.ndarray:
-    """Maps FFT frequency bins (`0..Nyquist`) onto `height` vertical rows via max-pooling.
-
-    Max-pooling keeps narrow forensic landmarks (EnCodec harmonic combs, MP3
-    sfb21 islands, Nyquist cliffs) crisp at compact Canvas resolution.
-    Row 0 corresponds to 0 Hz; row `height - 1` corresponds to Nyquist.
-    """
-    n_bins = int(power_bins.shape[0])
-    if n_bins <= 0:
-        return np.zeros(height, dtype=np.float32)
-    edges = np.linspace(0, n_bins, height + 1, dtype=np.int64)
-    if n_bins >= height:
-        # Vectorized C-level max-pooling across strictly increasing slice starts.
-        return np.maximum.reduceat(power_bins, edges[:-1]).astype(np.float32, copy=False)
-    out = np.empty(height, dtype=np.float32)
-    for row in range(height):
-        lo = int(edges[row])
-        hi = max(lo + 1, int(edges[row + 1]))
-        if lo >= n_bins:
-            lo = n_bins - 1
-            hi = n_bins
-        out[row] = float(np.max(power_bins[lo:hi]))
-    return out
-
-
 def _quantize_db_to_u8(power_grid: np.ndarray, min_db: float, max_db: float) -> bytes:
     """Converts linear power `[height, width]` to quantized uint8 dBFS bytes."""
     eps = np.float32(1e-16)
@@ -255,70 +230,6 @@ def _quantize_db_to_u8(power_grid: np.ndarray, min_db: float, max_db: float) -> 
     return u8.tobytes()
 
 
-def _column_power_from_frames(
-    frames: np.ndarray,
-    window: np.ndarray,
-    n_fft: int,
-) -> np.ndarray:
-    """Computes average power spectrum for 1..2 short mono/stereo sub-frames."""
-    if frames.ndim == 2 and frames.shape[1] >= 2:
-        mono = (frames[:, 0] + frames[:, 1]) * np.float32(0.5)
-    elif frames.ndim == 2:
-        mono = frames[:, 0]
-    else:
-        mono = frames
-    mono = np.asarray(mono, dtype=np.float32)
-    n = int(mono.shape[0])
-    if n <= 0:
-        return np.zeros(n_fft // 2 + 1, dtype=np.float32)
-    if n < n_fft:
-        padded = np.zeros(n_fft, dtype=np.float32)
-        padded[:n] = mono
-        z = spectral_mod._rfft_f32(padded * window, axis=0)
-        return spectral_mod._power_from_fft(z)
-    if n >= n_fft + (n_fft // 2):
-        hop = n_fft // 2
-        f1 = mono[:n_fft] * window
-        f2 = mono[hop : hop + n_fft] * window
-        z = spectral_mod._rfft_f32(np.stack((f1, f2), axis=0), axis=1)
-        p = spectral_mod._power_from_fft(z)
-        return np.maximum(p[0], p[1])
-    z = spectral_mod._rfft_f32(mono[:n_fft] * window, axis=0)
-    return spectral_mod._power_from_fft(z)
-
-
-def _bin_spectra_batch_to_rows(power_batch: np.ndarray, height: int) -> np.ndarray:
-    """Vectorized max-pooling of `[batch, n_bins]` power spectra onto `[height, batch]`."""
-    n_bins = int(power_batch.shape[1])
-    batch = int(power_batch.shape[0])
-    if n_bins <= 0 or batch <= 0:
-        return np.zeros((height, batch), dtype=np.float32)
-    edges = np.linspace(0, n_bins, height + 1, dtype=np.int64)
-    if n_bins >= height:
-        # Single C-level max-pool across all columns in the block.
-        return np.maximum.reduceat(power_batch, edges[:-1], axis=1).T.astype(np.float32, copy=False)
-    out = np.empty((height, batch), dtype=np.float32)
-    for row in range(height):
-        lo = int(edges[row])
-        hi = max(lo + 1, int(edges[row + 1]))
-        if lo >= n_bins:
-            lo = n_bins - 1
-            hi = n_bins
-        out[row, :] = np.max(power_batch[:, lo:hi], axis=1)
-    return out
-
-
-def _block_to_mono_f32(block: np.ndarray) -> np.ndarray:
-    """Downmixes a SoundFile block to contiguous 1D float32 mono once per chunk."""
-    if block.ndim == 2 and block.shape[1] >= 2:
-        mono = block[:, 0] + block[:, 1]
-        mono *= np.float32(0.5)
-        return np.ascontiguousarray(mono, dtype=np.float32)
-    if block.ndim == 2:
-        return np.ascontiguousarray(block[:, 0], dtype=np.float32)
-    return np.ascontiguousarray(block, dtype=np.float32)
-
-
 def _compute_spectrogram_grid(
     file_path: str,
     width: int = GRID_WIDTH,
@@ -327,42 +238,21 @@ def _compute_spectrogram_grid(
 ) -> dict[str, Any]:
     """Computes a bounded-memory `[height, width]` uint8 dBFS grid in one streaming pass.
 
-    Reads sequentially in large `_STREAM_BLOCK` (262,144-frame) chunks, converts
-    each chunk to mono once, and evaluates all spectrogram columns inside a
-    block with a single batched `_rfft_f32` call — avoiding both 256 random
-    libFLAC seeks over SMB/Wi-Fi and per-column Python FFT loop overhead.
+    Delegates directly to `_motor_espectral._FullTrackSpectrogramAccumulator` so
+    the interactive v3.0 Canvas spectrogram and the PDF/CLI PNG spectrogram share
+    one single-pass streaming implementation and identical absolute dBFS scale.
     """
     with sf.SoundFile(file_path) as handle:
         sr = int(handle.samplerate)
         total_frames = int(handle.frames)
         if sr <= 0:
             raise ValueError("Invalid sample rate in audio file")
-        n_fft = 4096 if sr >= 88200 else 2048
-        if 0 < total_frames < n_fft:
-            n_fft = max(256, 1 << int(np.floor(np.log2(max(256, total_frames)))))
-
-        win = np.hanning(n_fft + 1)[:-1].astype(np.float32)
-        scale = np.float32(1.0 / max(1e-12, float(win.sum())))
-        scaled_win = (win * scale).astype(np.float32)
-        # Compensate single-sided real FFT energy so 0 dBFS sine aligns near 0 dBFS.
-        scaled_win *= np.float32(2.0)
-
-        grid = np.zeros((height, width), dtype=np.float32)
-        hop = n_fft // 2
-        read_len = n_fft + hop
-
-        estimated_total = total_frames if total_frames > 0 else sr * 300
-        max_start = max(0, estimated_total - n_fft)
-        if width > 1 and max_start > 0:
-            targets = np.linspace(0, max_start, width, dtype=np.int64)
-        else:
-            targets = np.zeros(width, dtype=np.int64)
-
-        offset = 0
-        next_col = 0
-        filled = np.zeros(width, dtype=bool)
-        remainder = np.zeros(0, dtype=np.float32)
-
+        acc = spectral_mod._FullTrackSpectrogramAccumulator(
+            sr,
+            width=width,
+            height=height,
+            total_frames=total_frames if total_frames > 0 else None,
+        )
         for block in handle.blocks(
             blocksize=_STREAM_BLOCK, dtype="float32", always_2d=True
         ):
@@ -370,63 +260,8 @@ def _compute_spectrogram_grid(
                 return {"ok": False, "cancelled": True, "error": "Spectrogram render cancelled"}
             if block.shape[0] == 0:
                 break
-            mono_block = _block_to_mono_f32(block)
-            if remainder.shape[0] > 0:
-                work = np.concatenate((remainder, mono_block))
-                base_offset = offset - remainder.shape[0]
-            else:
-                work = mono_block
-                base_offset = offset
-            offset += mono_block.shape[0]
-
-            n_avail = int(work.shape[0])
-            if n_avail >= n_fft and next_col < width:
-                max_target_in_buf = base_offset + n_avail - n_fft
-                col_start = next_col
-                while next_col < width and int(targets[next_col]) <= max_target_in_buf:
-                    next_col += 1
-                count = next_col - col_start
-                if count > 0:
-                    # Collect 1 or 2 overlapping windows per column and run ONE batched FFT.
-                    frames_a = np.empty((count, n_fft), dtype=np.float32)
-                    frames_b = np.empty((count, n_fft), dtype=np.float32)
-                    has_b = False
-                    b_mask = np.zeros(count, dtype=bool)
-                    for i in range(count):
-                        target = int(targets[col_start + i])
-                        rel = max(0, min(n_avail - n_fft, target - base_offset))
-                        frames_a[i] = work[rel : rel + n_fft]
-                        if rel + read_len <= n_avail:
-                            frames_b[i] = work[rel + hop : rel + read_len]
-                            b_mask[i] = True
-                            has_b = True
-                    frames_a *= scaled_win
-                    z_a = spectral_mod._rfft_f32(frames_a, axis=1)
-                    power = spectral_mod._power_from_fft(z_a)
-                    if has_b:
-                        idx_b = np.flatnonzero(b_mask)
-                        fb = frames_b[idx_b] * scaled_win
-                        z_b = spectral_mod._rfft_f32(fb, axis=1)
-                        p_b = spectral_mod._power_from_fft(z_b)
-                        np.maximum(power[idx_b], p_b, out=power[idx_b])
-                    grid[:, col_start:next_col] = _bin_spectra_batch_to_rows(power, height)
-                    filled[col_start:next_col] = True
-
-            keep = min(read_len, n_avail)
-            remainder = work[-keep:].copy() if keep > 0 else np.zeros(0, dtype=np.float32)
-
-        if not np.any(filled) and remainder.shape[0] > 0:
-            power = _column_power_from_frames(remainder, scaled_win, n_fft)
-            col_vals = _bin_spectrum_to_rows(power, height)
-            grid[:, :] = col_vals[:, None]
-        elif np.any(filled) and not np.all(filled):
-            last_col = np.zeros(height, dtype=np.float32)
-            for col in range(width):
-                if filled[col]:
-                    last_col = grid[:, col]
-                else:
-                    grid[:, col] = last_col
-        duration_s = float(max(total_frames, offset)) / float(sr)
+            acc.add_block(block)
+        grid, duration_s = acc.finalize_grid()
 
     grid_bytes = _quantize_db_to_u8(grid, MIN_DB, MAX_DB)
     return {
