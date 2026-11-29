@@ -5,6 +5,66 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.1] - 2026-11-28
+
+### Added
+
+- **Post-scan PDF generation in Quick Drop (`scan_manager.py`, `gui_v3.py`, `ui_v3/`)**:
+  when Quick Drop finishes without `Generate PDF report` pre-checked, the results
+  header now shows a **`Generate PDF`** button that exports PDF reports from
+  the completed results / engine cache without re-analyzing audio, respects the
+  saved `album` vs `custom` PDF destination preference, flips to **`Open PDF`**
+  on completion, and displays a clickable toast.
+- **Friendly `Startup view` preference & Quick Drop onboarding (`gui_v3.py`, `ui_v3/`)**:
+  added `Startup view: Auto (Quick Drop when library is empty) | Quick Drop | Albums`
+  in Settings (`settings.json`). Fresh installs (`0` indexed albums) now open
+  directly into **Quick Drop** with a discreet optional *"Want to index a full
+  collection? Add Library Folder…"* card and explicit wording clarifying that
+  dropping a file or folder runs a one-off audit without indexing the library.
+  Quick Drop also persists its last `PDF destination`, custom folder path,
+  `Workers`, and `Generate PDF report` toggle across sessions.
+- **Portable SMB / NAS launch support (`FLAC_Verifier.exe.config`, `flac_verifier.spec`, `build.py`)**:
+  ships `FLAC_Verifier.exe.config` (`<loadFromRemoteSources enabled="true"/>`)
+  directly beside `FLAC_Verifier.exe` so `pythonnet` / `clr_loader` loads
+  cleanly from mapped network drives (`Z:\`) and UNC shares (`\\NAS\...`)
+  without `.NET` remote-assembly sandboxing errors.
+- **Offline `.specz` spectrogram cache reuse (`spectrogram_bridge.py`, `library_db.py`, `gui_v3.py`, `ui_v3/app.js`)**:
+  persists each track's `.specz` cache path in `library.db` and resolves cached
+  spectrograms (by saved path or `file_size`/`file_mtime`) even when the
+  external drive or SMB share is disconnected; when uncached and offline, shows
+  the expected storage root (e.g. `Z:\`) in the offline notice.
+- **AppleDouble (`._*.flac`) sidecar filter & macOS updater guard (`motor_flac.py`, `library_db.py`, `verificar_flac.py`, `gui_v3.py`)**:
+  ignores macOS AppleDouble resource-fork sidecars matching both the `._`
+  prefix and the `00 05 16 07` magic header (`_is_appledouble_stub`) without
+  hiding genuine corrupt `.flac` files, and disables the Windows `.exe`
+  auto-updater when `sys.platform == "darwin"`.
+- **10 new regression unit tests** (`test_scan_manager.py`, `test_gui_v3.py`,
+  `test_library_db.py`, `test_blindaje.py`, `test_empaquetado.py`,
+  `test_estructura.py`), bringing the suite from **501** to **511 tests**.
+
+### Changed
+
+- **Smooth real-time track-by-track scan progress (`scan_manager.py`, `gui_v3.py`, `ui_v3/`)**:
+  tracks global `tracks_done / tracks_total` and `progress_pct` across queued
+  albums, emits immediate start and per-track updates (bypassing throttle on
+  album boundaries), removes the `4%` visual floor, and displays live album,
+  active track, global track count, active worker count, and a continuous
+  animated progress bar in the sidebar footer and Scan Activity modal.
+- **Clickable PDF confirmation toasts (`ui_v3/app.js`, `ui_v3/styles.css`)**:
+  generating a PDF from the Forensic Inspector, Album Detail, or Quick Drop now
+  displays a confirmation toast with direct **`Open PDF`** and **`Show in
+  folder`** buttons.
+- **Technical cleanup & Engine `17.3` reference sync (`docs/REFERENCE.md`, `flac_verifier.spec`, `_motor_espectral.py`, `README.md`)**:
+  synchronized `docs/REFERENCE.md` with Engine `17.2`/`17.3` (`NYQUIST_BRICKWALL = 0.55`,
+  `ALIASING_MIRROR = 0.40`, `HIRES_NO_ULTRASONIC` `SOFT_BLOCKING -0.30`,
+  `MDCT-2048 (WMA)`, `celt_lattice_snr`, `1,200 Hz` EnCodec 48 kHz comb,
+  `HIRES_UPSCALE_CUTOFF`, and `Engine 17.3` in *Known physical limits*);
+  standardized `"celt_lattice_snr"` across all early returns of
+  `_eval_lapped_codec_grid` (zero scoring or calculation changes; `ENGINE_VERSION`
+  remains `"17.3"`); cleaned up `flac_verifier.spec` header and duplicate
+  WebView2 filter; and added a brief Windows Defender / SmartScreen FAQ to
+  `README.md`.
+
 ## [3.0.0] - 2026-11-27
 
 ### Added

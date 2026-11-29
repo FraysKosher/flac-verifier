@@ -78,7 +78,7 @@ with `error` and the process continues until it emits `fin`.
            "islas_mdct_sfb21": false, "caida_modulacion_20k_db": 12.1,
            "brecha_modulacion_20k_db": 4.2, "modulacion_psicoacustica_20k": false,
            "mdct_lattice_detected": false, "mdct_lattice_snr": 0.0,
-           "mdct_lattice_family": null,
+           "mdct_lattice_family": null, "celt_lattice_snr": 0.0,
            "pre_echo_ratio_db": 0.0, "mgd_hf_dispersion": 0.0,
            "corr_env_excitador": 0.0, "muesca_excitador_db": 0.0,
            "sospecha_excitador_armonico": false,
@@ -143,13 +143,14 @@ with `error` and the process continues until it emits `fin`.
 | `esp.islas_mdct_sfb21` | `true` for intermittent 16–20.5 kHz islands (28 dB gap, 0.25–0.85 shut-off): lowpass-disabled codec signature |
 | `esp.caida_modulacion_20k_db` / `brecha_modulacion_20k_db` | Median drop and P95–P05 modulation gap between 16.0–19.5 kHz and 20.2–21.8 kHz across active frames |
 | `esp.modulacion_psicoacustica_20k` | `true` when the 20.2–21.8 kHz band exhibits both a deep drop and dynamic psychoacoustic modulation |
-| `esp.mdct_lattice_detected` | `true` when orthogonal lapped transform / subband inversion recovers a phase-locked codec quantization lattice (`MDCT-1024`, `PQMF-576`, `MDCT-512`, `PQMF-32` or `CELT-960`) at CD/48 kHz or via pure-NumPy Hi-Res decimation (`88.2–192 kHz`) |
-| `esp.mdct_lattice_snr` / `esp.mdct_lattice_family` | Peak robust Z-score / harmonic SNR across sample offsets and identified filterbank family (`MDCT-1024 (Vorbis/AAC)`, `PQMF-576 (MP3)`, `MDCT-512 (AC-3/E-AC-3)`, `PQMF-32 (Musepack)` or `CELT-960 (Opus)`) |
+| `esp.mdct_lattice_detected` | `true` when orthogonal lapped transform / subband inversion recovers a phase-locked codec quantization lattice (`MDCT-1024`, `MDCT-2048 (WMA)`, `PQMF-576`, `MDCT-512`, `PQMF-32` or `CELT-960`) at CD/48 kHz or via pure-NumPy Hi-Res decimation (`88.2–192 kHz`) |
+| `esp.mdct_lattice_snr` / `esp.mdct_lattice_family` | Peak robust Z-score / harmonic SNR across sample offsets and identified filterbank family (`MDCT-1024 (Vorbis/AAC)`, `MDCT-2048 (WMA)`, `PQMF-576 (MP3)`, `MDCT-512 (AC-3/E-AC-3)`, `PQMF-32 (Musepack)` or `CELT-960 (Opus)`) |
+| `esp.celt_lattice_snr` | Dedicated `CELT-960 (Opus)` TDAC stopband boundary SNR (kept isolated from non-Opus families so `opus_20k_cutoff` sub-lattice corroboration only uses Opus evidence) |
 | `esp.corr_env_excitador` | Correlation between the 8–14 kHz envelope and the high band |
 | `esp.muesca_excitador_db` | Depth of the notch left where the original high band was cut |
 | `esp.sospecha_excitador_armonico` | `true` when correlation > 0.92 **and** notch ≥ 15 dB: harmonic exciter / notched SBR signature |
 | `esp.sbr_qmf_detectado` / `esp.sbr_qmf_correlacion` / `esp.sbr_qmf_z` | Local-whitened additive QMF subband transposition detector (`3.5–9.5 kHz` shift sweep) for seamless HE-AAC v1/v2 SBR without a boundary notch (CD and Hi-Res rates, including guarded low-ceiling `5.5–14.5 kHz` tracks requiring `r >= 0.34` or `Z >= 15.0`) |
-| `esp.neural_vocoder_detected` / `vocoder_phase_coh_diff` / `vocoder_hf_comb_z` / `vocoder_comb_spacing_hz` | Neural vocoder transposed-convolution detector: upper-band phase coherence delta (`14–21.5 kHz` vs `1–7 kHz`), peak log-spectrum comb quefrency Z-score (`50–250 Hz` spacing), and detected comb spacing in Hz (`44.1/48 kHz` and decimated Hi-Res) |
+| `esp.neural_vocoder_detected` / `vocoder_phase_coh_diff` / `vocoder_hf_comb_z` / `vocoder_comb_spacing_hz` | Neural vocoder transposed-convolution detector: upper-band phase coherence delta (`14–21.5 kHz` vs `1–7 kHz`), peak log-spectrum comb quefrency Z-score (`50–250 Hz` spacing plus exact commensurate `1,200 Hz` EnCodec 48 kHz stride-comb detector guarded by stationarity and sub-harmonic dominance), and detected comb spacing in Hz (`44.1/48 kHz` and decimated Hi-Res) |
 | `esp.spectral_folding_detected` / `spectral_folding_corr` / `spectral_folding_z` / `spectral_folding_pivot_hz` | 2D Gram time-domain spectral-folding BWE detector: peak mirrored lower/upper trajectory Pearson correlation, robust Z-score, and estimated pivot frequency in Hz across `4–16 kHz` |
 | `esp.es_estacionario` | `true` for a stationary harmonic/tonal programme (`std(env_4_11) < 1.8 dB` and `13.5–19.5 kHz` tonal crest `P95 - P50 >= 12 dB`), protecting sustained electronic synth drones from false subband-hole or modulation flags |
 | `esp.familias_evidencia_lossy` / `esp.corroboracion_multifamilia` | Independent lossy evidence families triggered (`filterbank_lattice`, `spectral_cutoff`, `spectral_envelope`, `temporal_modulation`, `stereo_collapse`, `bit_depth_container`) and whether multi-family or hard-proof corroboration holds |
@@ -189,7 +190,7 @@ contribute.
 
 | Block | Weight | Condition |
 |---|---|---|
-| Full high band | 3 | Up to 48 kHz: ceiling ≥ 88 % of Nyquist (1.5 if ≥ 70 %). Above 48 kHz: ceiling ≥ 22.05 kHz, the CD limit |
+| Full high band | 3 | Up to 48 kHz: ceiling ≥ 88 % of Nyquist (1.5 if ≥ 70 %). Above 48 kHz: ceiling ≥ 23 kHz or verified analogue/DSD roll-off (1.5 for borderline 22.05–23 kHz without ultrasonic roll-off) |
 | No anomalous step | 3 | `clase_corte == no_cutoff` |
 | Hi-res content | 3 | Only if `sample_rate ≥ 88.2 kHz`: ceiling ≥ 22.05 kHz (1.5 if ≥ 18 kHz) |
 | High/mid ratio | 2 | > 0.05 (1 if > 0.01) |
@@ -202,9 +203,9 @@ contribute.
 
 | Defect | Subtracts | Condition |
 |---|---|---|
-| Far artificial cut-off | 0.40 | Step below 88 % of Nyquist, including low-band brickwall steps in 6.5–12.5 kHz (blocks; hard proof) |
-| Destroyed high band | 0.40 | Up to 48 kHz: ceiling < 70 % of Nyquist (unless exempted by smooth acoustic/archival roll-off with clean bits and no codec lattice; soft-blocking when isolated -> caps at `SUSPICIOUS`). Above 48 kHz: ceiling < 22.05 kHz (blocks) |
-| Hi-res with no high content | 0.40 | ≥ 88.2 kHz and ceiling < 18 kHz (blocks) |
+| Far artificial cut-off (`ARTIFICIAL_CUTOFF` / `HIRES_UPSCALE_CUTOFF`) | 0.40 | Step below 88 % of Nyquist, including low-band brickwall steps in 6.5–12.5 kHz (blocks; `HARD_PROOF`). On ≥ 88.2 kHz tracks with a `20.5–24.8 kHz` boundary and no lossy signature (or alongside a Hi-Res brickwall), emitted as `HIRES_UPSCALE_CUTOFF` (44.1/48 kHz source Nyquist) rather than a lossy codec cut-off |
+| Destroyed high band / Hi-Res without ultrasonic content | 0.40 / 0.30 | Up to 48 kHz: ceiling < 70 % of Nyquist (`LOW_SPECTRAL_CEILING`, `-0.40`; exempted by smooth acoustic/archival roll-off with clean bits and no codec lattice; `SOFT_BLOCKING` when isolated -> caps at `SUSPICIOUS`). Above 48 kHz: ceiling < 22.05 kHz without brickwall or codec signature emits a single `SOFT_BLOCKING` `HIRES_NO_ULTRASONIC` (`-0.30`, caps at `SUSPICIOUS`); when corroborated by brickwall/aliasing/codec proof, `HARD_PROOF` `HIRES_NO_ULTRASONIC` (`-0.40`) |
+| Hi-res with no high content (`HIRES_BELOW_CD`) | 0.40 | ≥ 88.2 kHz and ceiling < 18 kHz when corroborated by Hi-Res upscale or lossy codec proof (`HARD_PROOF`, blocks) |
 | Empty LSBs | 0.40 | > 97 % of samples on the 16-bit grid (blocks) |
 | Partially inactive LSBs | 0.15 | 80–97 % (does not block) |
 | Declared resolution with no support | 0.25 | Claims > 16 bits at CD/48 kHz rate with no content above the CD band (blocks, unless backed by active 24-bit LSBs, smooth acoustic/archival decay and `native_24bit_hf_tail`) |
@@ -215,16 +216,17 @@ contribute.
 | MDCT holes | 0.25 | > 10 % of high-energy frames with a 600 Hz hole (does not block) |
 | sfb21 islands | 0.25 | Intermittent 16–20.5 kHz islands (blocks) |
 | Upper-band 20 kHz modulation | 0.30 | Frame-level drop and psychoacoustic modulation in 20.2–21.8 kHz (blocks) |
-| Lapped transform / subband lattice | 0.55 | Phase-locked `MDCT-1024` (including mid-band `8.5–14.8 kHz` sub-splice probe), `PQMF-576`, `MDCT-512`, `PQMF-32` or `CELT-960` lattice (`mdct_lattice_detected`, blocks; also runs on `88.2–192 kHz` via pure-NumPy decimation) |
-| Neural vocoder synthesis comb | 0.55 | Periodic HF spectral comb (`50–250 Hz`) with phase-locked upper band (`neural_vocoder_detected`, `HARD_PROOF`, blocks) |
+| Lapped transform / subband lattice | 0.55 | Phase-locked `MDCT-1024` (including mid-band `3.5–14.8 kHz` sub-splice probes), `MDCT-2048 (WMA)`, `PQMF-576`, `MDCT-512`, `PQMF-32` or `CELT-960` lattice (`mdct_lattice_detected`, blocks; also runs on `88.2–192 kHz` via pure-NumPy decimation) |
+| Neural vocoder synthesis comb | 0.55 | Periodic HF spectral comb (`50–250 Hz` or exact `1,200 Hz` EnCodec 48 kHz stride comb) with phase-locked upper band (`neural_vocoder_detected`, `HARD_PROOF`, blocks) |
 | Time-domain spectral folding BWE | 0.55 | Mirrored upper/lower spectral trajectories around a `4–16 kHz` pivot (`spectral_folding_detected`, `HARD_PROOF`, blocks; suppressed when SBR/exciter already fired) |
 | Harmonic exciter / notched SBR | 0.30 | Envelope correlation > 0.92 and notch ≥ 15 dB (blocks) |
 | Seamless QMF SBR | 0.55 | Additive QMF subband transposition (`sbr_qmf_detectado`, blocks; guarded below `14.5 kHz` ceiling) |
-| Opus 20 kHz cliff | 0.20 | 20.00 kHz cliff with other codec evidence (does not block) |
+| Opus 20 kHz cliff | 0.20 | 20.00 kHz cliff corroborated by `celt_lattice_snr` or other codec evidence (does not block) |
 | Gibbs clipping | 0.25 | 1–2 sample clipping events with a band limit < 20.5 kHz (does not block) |
 | 16-in-24 padding / micro-dither | 0.40 | Trailing zero bits or interior modulo-256 occupancy < 5 % (blocks) |
 | 24-bit quantisation comb | 0.40 | Global lattice step in the 8 LSBs (blocks) |
-| Brickwall / aliasing | 0.40 | Hi-Res cliff at 22.05/24.0 kHz or mirrored 23–29 kHz (blocks) |
+| Nyquist brickwall (`NYQUIST_BRICKWALL`) | 0.55 | Hi-Res cliff at 22.05/24.0 kHz (`HARD_PROOF`, blocks; distinguishes 44.1/48 kHz lossless masters from lossy sources) |
+| Aliasing mirror (`ALIASING_MIRROR`) | 0.40 | Mirrored 23–29 kHz ultrasonic band from an unfiltered interpolator (`HARD_PROOF`, blocks) |
 
 **Thresholds:** ≥ 0.80 `GENUINE LOSSLESS` · ≥ 0.60 `PROBABLY LOSSLESS` ·
 ≥ 0.40 `SUSPICIOUS` · `< 0.40` `PROBABLE UPSCALE`. Any blocking defect caps the
@@ -264,21 +266,22 @@ never aborts the analysis.
 1. **Unconstrained ~500 kbps VBR or post-processed transcodes whose sample grid was destroyed:**
    full-bandwidth high-bitrate codecs up to 320 kbps (`Vorbis -q9`, `AAC 320`
    with `--cutoff 22000`, `LAME CBR 320` with `--lowpass -1`, `LAME V0`,
-   `Musepack SV7/SV8`, `Opus 160/256`, `AC-3 / E-AC-3`) are caught by Phase 11/12/15
-   orthogonal lapped transform & subband inversion (`MDCT-1024`, `PQMF-576`,
-   `MDCT-512`, `PQMF-32`, `CELT-960`, including `88.2–192 kHz` Hi-Res containers
-   via pure-NumPy decimation) as long as the decoded sample grid is intact. At unconstrained
-   `Vorbis -q10` (~500 kbps, half-CD bitrate), perceptual dead-zone zeroing
-   vanishes across the 1,024 MDCT bins, and if a transcode is pitch-shifted,
-   time-stretched or re-recorded through an analogue loop, the sample-level
-   phase lock is broken. Similarly, while transposed-convolution neural vocoders
-   (HiFi-GAN / BigVGAN comb + phase lock), time-domain spectral-folding BWE, and
-   AI-spliced lossy bases (`8.5–14.8 kHz` `MDCT-1024`) are detected in Engine
-   `17.0`, a **pure full-track `iSTFT` neural vocoder without transposed
-   convolutions** (which synthesizes fresh incoherent high-frequency phase
-   directly in the STFT domain and re-synthesizes the entire lower band so no
-   lossy MDCT lattice or spectral folding survives) remains an open physical
-   limit without learned model weights.
+   `WMAv2`, `Musepack SV7/SV8`, `Opus 160/256`, `AC-3 / E-AC-3`) are caught by
+   orthogonal lapped transform & subband inversion (`MDCT-1024`,
+   `MDCT-2048 (WMA)`, `PQMF-576`, `MDCT-512`, `PQMF-32`, `CELT-960`, including
+   `88.2–192 kHz` Hi-Res containers via pure-NumPy decimation) as long as the
+   decoded sample grid is intact. At unconstrained `Vorbis -q10` (~500 kbps,
+   half-CD bitrate), perceptual dead-zone zeroing vanishes across the 1,024 MDCT
+   bins, and if a transcode is pitch-shifted, time-stretched or re-recorded
+   through an analogue loop, the sample-level phase lock is broken. Similarly,
+   while transposed-convolution neural vocoders (HiFi-GAN / BigVGAN comb + phase
+   lock, plus exact `1,200 Hz` EnCodec 48 kHz stride combs), time-domain
+   spectral-folding BWE, and AI-spliced lossy bases (`3.5–14.8 kHz` `MDCT-1024`)
+   are detected in Engine `17.3`, a **pure full-track `iSTFT` neural vocoder
+   without transposed convolutions** (which synthesizes fresh incoherent
+   high-frequency phase directly in the STFT domain and re-synthesizes the entire
+   lower band so no lossy MDCT lattice or spectral folding survives) remains an
+   open physical limit without learned model weights.
 2. **CD master brickwall-filtered below 70 % of Nyquist:** a steep (> 18 dB/kHz)
    low-pass below 15.4 kHz without an analogue floor is scored as `PROBABLE
    UPSCALE`; genuine solo-acoustic (`decaimiento_acustico_suave`) and vintage

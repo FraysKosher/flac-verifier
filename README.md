@@ -5,9 +5,9 @@
 # FLAC VERIFIER
 
 [![CI](https://github.com/FraysKosher/flac-verifier/actions/workflows/ci.yml/badge.svg)](https://github.com/FraysKosher/flac-verifier/actions/workflows/ci.yml)
-[![Version: 3.0.0](https://img.shields.io/badge/version-3.0.0-blue)](CHANGELOG.md)
+[![Version: 3.0.1](https://img.shields.io/badge/version-3.0.1-blue)](CHANGELOG.md)
 [![License: AGPL v3+](https://img.shields.io/badge/license-AGPL_v3%2B-blue)](LICENSE)
-[![Tests: 501](https://img.shields.io/badge/tests-501-brightgreen)](#tests--building)
+[![Tests: 511](https://img.shields.io/badge/tests-511-brightgreen)](#tests--building)
 
 **FLAC VERIFIER** is a free, open-source **fake FLAC detector** and lossless
 audio verifier (Windows desktop studio + [local browser web app](https://frayskosher.github.io/flac-verifier/)
@@ -82,7 +82,7 @@ bit-depth/sample-rate container (16-in-24/32 zero-padding, dithered/gain-scaled
 
 ### Windows Installer (recommended — no Python or admin rights required)
 
-Download **[FLAC_Verifier_Setup_3.0.0-win64.exe](https://github.com/FraysKosher/flac-verifier/releases/tag/v3.0.0)**
+Download **[FLAC_Verifier_Setup_3.0.1-win64.exe](https://github.com/FraysKosher/flac-verifier/releases/tag/v3.0.1)**
 and run the per-user installer. It installs into `%LOCALAPPDATA%\Programs\FLAC Verifier`,
 preserves your indexed SQLite library (`%APPDATA%\FLAC Verifier\library.db`)
 across upgrades, and supports **1-click SHA-256 verified updates** directly from
@@ -90,17 +90,31 @@ GitHub Releases (with an *Offline mode* toggle in Settings).
 
 ### Windows Portable ZIP
 
-Download **[FLAC_Verifier_3.0.0-win64-portable.zip](https://github.com/FraysKosher/flac-verifier/releases/tag/v3.0.0)**,
+Download **[FLAC_Verifier_3.0.1-win64-portable.zip](https://github.com/FraysKosher/flac-verifier/releases/tag/v3.0.1)**,
 extract the `FLAC_Verifier` folder, and run `FLAC_Verifier.exe`. The portable
 archive includes `portable.flag`, storing `library.db`, cached covers, and
-settings inside `FLAC_Verifier\data\`.
+settings inside `FLAC_Verifier\data\`, and ships `FLAC_Verifier.exe.config`
+(`<loadFromRemoteSources enabled="true"/>`) so it also runs cleanly from mapped
+SMB / NAS folders (`Z:\`, `\\NAS\...`).
 
-To verify either download against `SHA256SUMS_3.0.0.txt`:
+To verify either download against `SHA256SUMS_3.0.1.txt`:
 
 ```powershell
-Get-FileHash .\FLAC_Verifier_Setup_3.0.0-win64.exe -Algorithm SHA256
-Get-FileHash .\FLAC_Verifier_3.0.0-win64-portable.zip -Algorithm SHA256
+Get-FileHash .\FLAC_Verifier_Setup_3.0.1-win64.exe -Algorithm SHA256
+Get-FileHash .\FLAC_Verifier_3.0.1-win64-portable.zip -Algorithm SHA256
 ```
+
+#### FAQ: Why does Windows Defender / SmartScreen scan or warn on a new `.exe`?
+
+FLAC VERIFIER is an independent, free open-source project and does not pay for a
+commercial EV Authenticode code-signing certificate. Freshly published unsigned
+PyInstaller builds therefore have no initial Microsoft SmartScreen reputation
+and may trigger a brief Windows Defender cloud scan or *"Windows protected your
+PC"* prompt until enough downloads accumulate. Every official Windows binary is
+compiled transparently in GitHub Actions
+([`.github/workflows/release-windows.yml`](.github/workflows/release-windows.yml))
+from this public source tree and published alongside `SHA256SUMS_3.0.1.txt` so
+you can verify the exact digest (or build locally with `python build.py`).
 
 ### From source
 
@@ -247,7 +261,7 @@ FLAC VERIFIER/
 ├── comprobar_ejecutable.py   12-check verification suite for the frozen .exe
 ├── pyproject.toml            PEP 621 metadata & uv / pipx console scripts
 ├── docs/                     technical reference, design system, validation & screenshots
-└── tests/                    501 unit tests (stdlib unittest, synthetic fixtures)
+└── tests/                    511 unit tests (stdlib unittest, synthetic fixtures)
 ```
 
 Visual identity assets live in `Logo/` (`logo_flac_verifier.png`,
@@ -258,7 +272,7 @@ Visual identity assets live in `Logo/` (`logo_flac_verifier.png`,
 ## Tests & building
 
 ```bash
-# Run the full 501-test suite (no external audio files needed)
+# Run the full 511-test suite (no external audio files needed)
 python -m unittest discover -s tests
 
 # Skip Tk GUI tests in headless environments
@@ -287,7 +301,7 @@ python build.py --release-assets
 
 | Tool | License & cost | Fullband 320k MP3 / AAC / Opus / WMA | AI / neural upscales | Fake 24-bit (dither / gain-comb) | Hi-Res / DSD & album coherence | Library DB, PDF & Browser |
 |---|---|---|---|---|---|---|
-| **FLAC VERIFIER (`v3.0.0`)** | Open-source (`AGPLv3+`), free | **Yes** (`PQMF-576`, `MDCT-1024/2048/512`, `CELT-960`, `PQMF-32`, `SBR`) | **Yes** (`97.7%` blind holdout) | **Yes** (zero-pad, comb, micro-dither, noise-shaped) | **Yes** (analogue/DSD + album coherence + MD5/AccurateRip) | **Yes** (SQLite studio, PDF, offline WebAssembly web app) |
+| **FLAC VERIFIER (`v3.0.1`)** | Open-source (`AGPLv3+`), free | **Yes** (`PQMF-576`, `MDCT-1024/2048/512`, `CELT-960`, `PQMF-32`, `SBR`) | **Yes** (`97.7%` blind holdout) | **Yes** (zero-pad, comb, micro-dither, noise-shaped) | **Yes** (analogue/DSD + album coherence + MD5/AccurateRip) | **Yes** (SQLite studio, PDF, offline WebAssembly web app) |
 | **Spek** | Open-source (`GPLv3`), free | Manual visual reading only | Manual only | No | Manual only | Single-track viewer |
 | **Fakin' The Funk** | Closed-source, paid | Cutoff + heuristic checks | No | Basic | Limited | Desktop batch |
 | **Lossless Audio Checker (LAC)** | Closed-source, free | Cutoff / legacy heuristics | No | Basic | No | Desktop / CLI |
@@ -299,7 +313,7 @@ python build.py --release-assets
 ## Documentation
 
 - **[`docs/REFERENCE.md`](docs/REFERENCE.md)** — Full NDJSON protocol contract, scoring weights, known physical limits, cache keys and Windows packaging internals.
-- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history (`current: 3.0.0`).
+- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history (`current: 3.0.1`).
 - **[`docs/VALIDATION.md`](docs/VALIDATION.md)** — 340-track real-encoder & adversarial benchmark report (41 families) with Wilson 95 % confidence intervals and SHA-256 manifest digest.
 - **[`docs/COMPARISON.md`](docs/COMPARISON.md)** — Side-by-side architectural comparison with [FLAC Detective](https://github.com/Guillain-RDCDE/FLAC_Detective).
 - **[`docs/DESIGN.md`](docs/DESIGN.md)** — UI/PDF design system and accessibility tokens.
