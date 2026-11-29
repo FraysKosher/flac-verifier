@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="google-site-verification" content="oNNr-UEbBfOv1HnSH1F9lPYSrFi-hoi8H3D3mnLKK24">
-<meta name="theme-color" content="#0d1117">
+<meta name="theme-color" content="#0d0f11">
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="icon" type="image/png" sizes="192x192" href="favicon.png">
 <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
@@ -84,7 +84,12 @@
 </head>
 <body>
 <header id="topbar">
-  <h1>FLAC Verifier</h1>
+  <div class="brand">
+    <img class="brand-logo" src="favicon.png" width="22" height="22" alt="FLAC Verifier">
+    <h1>FLAC Verifier</h1>
+    <span class="brand-ver">Engine 17.3</span>
+  </div>
+  <span class="topbar-sep" aria-hidden="true"></span>
   <span id="state" role="status">Idle</span>
   <span id="progress"></span>
   <span class="grow"></span>
@@ -94,23 +99,64 @@
   <input id="files-input" type="file" accept=".flac" multiple hidden>
   <button id="analyze" class="primary" disabled>Analyze</button>
   <button id="stop" disabled>Stop</button>
-  <button id="theme" aria-label="Theme"><span id="theme-icon" class="icon"></span></button>
+  <a class="topbar-link" href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener" title="Download FLAC Verifier v3.0.0 Desktop App">Desktop v3.0</a>
+  <button id="theme" aria-label="Toggle theme"><span id="theme-icon" class="icon"></span></button>
 </header>
 <div id="layout">
   <aside id="rail">
-    <label class="row">Mode
-      <select id="mode"><option value="full">Full</option><option value="center">Center</option><option value="seconds">Seconds</option></select>
-    </label>
-    <label class="row" id="seconds-row" hidden>Seconds
-      <input id="seconds" type="number" min="1" value="15">
-    </label>
-    <label class="row">Workers <select id="workers"></select></label>
-    <label class="row check"><input id="ignore-cache" type="checkbox"> Ignore cache</label>
-    <a id="source" href="https://github.com/FraysKosher/flac-verifier" target="_blank" rel="noopener">Source</a>
+    <div class="rail-section">
+      <div class="rail-kicker">Analysis</div>
+      <label class="row">Mode
+        <select id="mode"><option value="full">Full</option><option value="center">Center</option><option value="seconds">Seconds</option></select>
+      </label>
+      <label class="row" id="seconds-row" hidden>Seconds
+        <input id="seconds" type="number" min="1" value="15">
+      </label>
+      <label class="row">Workers <select id="workers"></select></label>
+      <label class="row check"><input id="ignore-cache" type="checkbox"> Ignore cache</label>
+    </div>
+    <div class="rail-section">
+      <div class="rail-kicker">Forensic Engine 17.3</div>
+      <ul class="rail-specs">
+        <li>STREAMINFO MD5 check</li>
+        <li>MP3 · AAC · Opus · WMA · AC-3</li>
+        <li>AI / neural upscale detection</li>
+        <li>Hi-Res 96/192 kHz &amp; 24-bit LSB</li>
+        <li>100% local WebAssembly</li>
+      </ul>
+    </div>
+    <div class="rail-footer">
+      <a class="desktop-card" href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">
+        <span class="desktop-card-title">Desktop Studio v3.0</span>
+        <span class="desktop-card-sub">SQLite library, PDF reports &amp; interactive Canvas spectrograms.</span>
+      </a>
+      <div class="rail-links">
+        <a id="source" href="https://github.com/FraysKosher/flac-verifier" target="_blank" rel="noopener">GitHub Source</a>
+        <span class="rail-license">AGPLv3+</span>
+      </div>
+    </div>
   </aside>
   <main>
     <section id="start">
-      <div id="dropzone" tabindex="0">Drop folder</div>
+      <div class="drop-header">
+        <h2>Quick Drop</h2>
+        <p>Drop a FLAC album folder or individual tracks to audit authenticity locally in your browser.</p>
+      </div>
+      <div id="dropzone" tabindex="0" role="button" aria-label="Drop a FLAC folder or click to choose files">
+        <div class="drop-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+        </div>
+        <div class="drop-title">Drop a FLAC folder or audio files here</div>
+        <div class="drop-sub">Runs Engine 17.3 locally via WebAssembly · Nothing is uploaded</div>
+        <div class="drop-actions">
+          <button type="button" class="primary" data-pick="folder">Browse folder</button>
+          <button type="button" data-pick="files">Choose FLAC files</button>
+        </div>
+      </div>
       <p id="start-error" class="error" hidden></p>
       <div class="seo-card">
         <h2>Free Online Fake FLAC Detector &amp; Lossless Audio Verifier</h2>

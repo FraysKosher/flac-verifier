@@ -62,7 +62,13 @@ const state = {
 let scheduler = null;
 let cache = null;
 
-function setStatus(text) { state.status = text; $('state').textContent = text; renderControls(); }
+function setStatus(text) {
+  state.status = text;
+  const el = $('state');
+  el.textContent = text;
+  el.dataset.busy = (text === 'Loading engine…' || text === 'Analyzing') ? '1' : '0';
+  renderControls();
+}
 function renderControls() {
   const busy = state.status === 'Loading engine…' || state.status === 'Analyzing';
   $('analyze').disabled = busy || !state.albums.length;
@@ -110,7 +116,7 @@ const swControlled = (async () => {
 })();
 
 function setupWorkers() {
-  const max = Math.max(1, Math.min((navigator.hardwareConcurrency || 2) - 1, 6));
+  const max = Math.max(1, Math.min((navigator.hardwareConcurrency || 2) - 1, 8));
   const sel = $('workers');
   for (let i = 1; i <= max; i++) sel.add(new Option(String(i), String(i)));
   sel.value = String(Math.min(2, max));
@@ -290,6 +296,14 @@ function wire() {
   $('stop').onclick = () => { scheduler?.stop(); setStatus('Stopped'); };
   $('browse-folder').onclick = () => $('folder-input').click();
   $('browse-files').onclick = () => $('files-input').click();
+  $('dropzone').addEventListener('click', (ev) => {
+    const pick = ev.target.closest('[data-pick]')?.dataset.pick;
+    if (pick === 'files') { $('files-input').click(); return; }
+    $('folder-input').click();
+  });
+  $('dropzone').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); $('folder-input').click(); }
+  });
   const fromInput = (ev) => {
     const entries = entriesFromInput(ev.target.files);
     if (entries.length) loadEntries(entries, rootName(entries));
