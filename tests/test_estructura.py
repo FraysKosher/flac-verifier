@@ -277,6 +277,28 @@ class test_spectrogram_png(unittest.TestCase):
             self.assertIn("SUMMARY:", out)
             self.assertIn("1 ❓ INDETERMINATE", out)
 
+    def test_reduceat_indices_use_intp_for_wasm32_compatibility(self):
+        """All np.maximum.reduceat index arrays in _motor_espectral.py must use
+        np.intp (not np.int64) so Pyodide wasm32 (32-bit intp) never raises
+        TypeError on safe casting."""
+        import numpy as np
+        import _motor_espectral as spectral
+
+        acc = spectral._FullTrackSpectrogramAccumulator(44100)
+        self.assertEqual(acc._bin_edges.dtype, np.dtype(np.intp))
+
+        src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "_motor_espectral.py")
+        with open(src_path, encoding="utf-8") as fh:
+            lines = fh.readlines()
+        for idx, line in enumerate(lines):
+            if "reduceat(" in line:
+                window = "".join(lines[max(0, idx - 4) : idx + 2])
+                self.assertNotIn(
+                    "dtype=np.int64",
+                    window,
+                    f"Line {idx + 1} uses int64 near reduceat (breaks Pyodide wasm32)",
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

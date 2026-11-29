@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -566,6 +567,94 @@ class TestGuiV3Headless(unittest.TestCase):
         # Non-existent album id returns ok=False
         out3 = self.api.remove_album(999999)
         self.assertFalse(out3["ok"])
+
+    def test_pywebview_winforms_on_close_guard_prevents_master_keyerror(self) -> None:
+        """Repeated FormClosed / WM_CLOSE callbacks never raise KeyError: 'master'."""
+        calls: list[str] = []
+
+        class _FakeBrowserView:
+            instances: dict[str, object] = {}
+
+            class BrowserForm:
+                def __init__(self, uid: str) -> None:
+                    self.uid = uid
+
+                def on_close(self, sender, args) -> None:
+                    calls.append(self.uid)
+                    del _FakeBrowserView.instances[self.uid]
+
+        class _FakeWinFormsModule:
+            BrowserView = _FakeBrowserView
+
+        self.assertTrue(gui_v3._patch_pywebview_winforms_close(_FakeWinFormsModule))
+        # Patching twice stays idempotent.
+        self.assertTrue(gui_v3._patch_pywebview_winforms_close(_FakeWinFormsModule))
+
+        form = _FakeBrowserView.BrowserForm("master")
+        _FakeBrowserView.instances["master"] = form
+
+        # Simulate duplicate FormClosed delivery (e.g. Inno Setup WM_CLOSE + window.destroy).
+        form.on_close(None, None)
+        form.on_close(None, None)
+        form.on_close(None, None)
+
+        self.assertEqual(calls, ["master"])
+        self.assertNotIn("master", _FakeBrowserView.instances)
+
+    def test_install_update_closes_scanner_and_db_before_launching_installer(self) -> None:
+        """install_update shuts down scanner and closes SQLite BEFORE launching
+        the installer with wait_pid, then destroys the window cleanly."""
+        order: list[str] = []
+        captured_launch: list[dict] = []
+        done_event = threading.Event()
+
+        class _FakeWindow:
+            def destroy(self) -> None:
+                order.append("window.destroy")
+                done_event.set()
+
+        fake_installer = os.path.join(self.tmp, "FLAC_Verifier_Setup_3.0.2-win64.exe")
+        with open(fake_installer, "wb") as fh:
+            fh.write(b"MZ")
+
+        self.api.attach_window(_FakeWindow())
+        self.api._update_info = {
+            "ok": True,
+            "available": True,
+            "version": "3.0.2",
+            "is_portable": False,
+            "installer": {"url": "https://github.com/FraysKosher/flac-verifier/releases/download/v3.0.2/FLAC_Verifier_Setup_3.0.2-win64.exe", "sha256": "a" * 64},
+        }
+
+        def _fake_dl(_info, on_progress=None):
+            if on_progress:
+                on_progress(100, 100)
+            return {"ok": True, "installer_path": fake_installer, "sha256": "a" * 64}
+
+        def _fake_launch(path, *, wait_pid=None, **_kw):
+            order.append("launch_installer")
+            captured_launch.append({"path": path, "wait_pid": wait_pid})
+            return {"ok": True}
+
+        with mock.patch.object(gui_v3.sys, "platform", "win32"), \
+             mock.patch.object(gui_v3.ldb, "is_portable_mode", return_value=False), \
+             mock.patch.object(gui_v3.updater_mod, "download_and_verify_installer", side_effect=_fake_dl), \
+             mock.patch.object(gui_v3.updater_mod, "launch_installer", side_effect=_fake_launch), \
+             mock.patch.object(gui_v3.time, "sleep", return_value=None), \
+             mock.patch.object(self.api.scanner, "shutdown", side_effect=lambda **_kw: order.append("scanner.shutdown")), \
+             mock.patch.object(self.api.db, "close", side_effect=lambda: order.append("db.close")):
+            res = self.api.install_update()
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(done_event.wait(timeout=5.0), "updater worker did not finish")
+
+        self.assertEqual(
+            order,
+            ["scanner.shutdown", "db.close", "launch_installer", "window.destroy"],
+        )
+        self.assertEqual(len(captured_launch), 1)
+        self.assertEqual(captured_launch[0]["path"], fake_installer)
+        if os.name == "nt":
+            self.assertEqual(captured_launch[0]["wait_pid"], os.getpid())
 
 
 if __name__ == "__main__":

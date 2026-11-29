@@ -18,6 +18,8 @@ Security guarantees:
 """
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -29,7 +31,7 @@ import ssl
 import subprocess
 import tempfile
 import urllib.error
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import urllib.request
 from typing import Any, Callable
 
@@ -133,12 +135,308 @@ class _StrictGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _build_opener() -> urllib.request.OpenerDirector:
+def _build_ssl_context() -> ssl.SSLContext:
+    """Builds a strict TLS context using system roots plus optional `certifi`."""
     ctx = ssl.create_default_context()
+    try:
+        import certifi  # type: ignore[import-not-found]
+        ca_bundle = certifi.where()
+        if ca_bundle and os.path.isfile(ca_bundle):
+            ctx.load_verify_locations(cafile=ca_bundle)
+    except Exception:
+        pass
+    return ctx
+
+
+def _build_opener() -> urllib.request.OpenerDirector:
+    ctx = _build_ssl_context()
     return urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=ctx),
         _StrictGitHubRedirectHandler(),
     )
+
+
+def _is_ssl_cert_verify_error(exc: BaseException) -> bool:
+    """True when `exc` (or its `.reason`/cause chain) is an SSL cert verify error."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return True
+        if isinstance(cur, ssl.SSLError) and "CERTIFICATE_VERIFY_FAILED" in str(cur).upper():
+            return True
+        reason = getattr(cur, "reason", None)
+        if isinstance(reason, BaseException):
+            cur = reason
+            continue
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return False
+
+
+class _WinHttpResponse:
+    """Minimal file-like HTTP response backed by strict Windows WinHTTP (Schannel)."""
+
+    def __init__(self, body: bytes, *, status: int, content_length: int | None = None):
+        self._body = body
+        self._pos = 0
+        self.status = int(status)
+        self.headers: dict[str, str] = {}
+        if content_length is not None and content_length >= 0:
+            self.headers["Content-Length"] = str(int(content_length))
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            out = self._body[self._pos :]
+            self._pos = len(self._body)
+            return out
+        end = min(len(self._body), self._pos + int(size))
+        out = self._body[self._pos : end]
+        self._pos = end
+        return out
+
+    def __enter__(self) -> "_WinHttpResponse":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        return None
+
+
+def _winhttp_strict_fetch(
+    url: str,
+    *,
+    timeout: float,
+    user_agent: str,
+    max_bytes: int,
+    on_chunk: Callable[[bytes, int], None] | None = None,
+) -> _WinHttpResponse:
+    """Strict HTTPS GET via Windows WinHTTP (Schannel/CryptoAPI).
+
+    Used ONLY as a Windows fallback when Python's OpenSSL `ssl.create_default_context`
+    raises `CERTIFICATE_VERIFY_FAILED` (for instance on fresh Windows machines whose
+    root CA store has not yet cached GitHub's root via Windows CTL auto-update).
+    Enforces full Schannel certificate + hostname verification (zero ignore flags)
+    and manually validates every HTTP redirect against `validate_release_url`.
+    """
+    if os.name != "nt":
+        raise ssl.SSLCertVerificationError("WinHTTP fallback is only available on Windows")
+
+    winhttp = ctypes.WinDLL("winhttp", use_last_error=True)
+
+    # Constants from winhttp.h
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY = 4
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY = 0
+    WINHTTP_FLAG_SECURE = 0x00800000
+    WINHTTP_OPTION_REDIRECT_POLICY = 88
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER = 0
+    WINHTTP_QUERY_STATUS_CODE = 19
+    WINHTTP_QUERY_CONTENT_LENGTH = 5
+    WINHTTP_QUERY_LOCATION = 33
+    WINHTTP_QUERY_FLAG_NUMBER = 0x20000000
+    WINHTTP_NO_REFERER = None
+    WINHTTP_DEFAULT_ACCEPT_TYPES = None
+    WINHTTP_NO_ADDITIONAL_HEADERS = None
+    WINHTTP_NO_REQUEST_DATA = None
+
+    HINTERNET = ctypes.c_void_p
+    winhttp.WinHttpOpen.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+    ]
+    winhttp.WinHttpOpen.restype = HINTERNET
+    winhttp.WinHttpSetTimeouts.argtypes = [
+        HINTERNET, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ]
+    winhttp.WinHttpSetTimeouts.restype = wintypes.BOOL
+    winhttp.WinHttpConnect.argtypes = [
+        HINTERNET, wintypes.LPCWSTR, wintypes.WORD, wintypes.DWORD,
+    ]
+    winhttp.WinHttpConnect.restype = HINTERNET
+    winhttp.WinHttpOpenRequest.argtypes = [
+        HINTERNET, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+        wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    winhttp.WinHttpOpenRequest.restype = HINTERNET
+    winhttp.WinHttpSetOption.argtypes = [
+        HINTERNET, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    winhttp.WinHttpSetOption.restype = wintypes.BOOL
+    winhttp.WinHttpSendRequest.argtypes = [
+        HINTERNET, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t,
+    ]
+    winhttp.WinHttpSendRequest.restype = wintypes.BOOL
+    winhttp.WinHttpReceiveResponse.argtypes = [HINTERNET, ctypes.c_void_p]
+    winhttp.WinHttpReceiveResponse.restype = wintypes.BOOL
+    winhttp.WinHttpQueryHeaders.argtypes = [
+        HINTERNET, wintypes.DWORD, wintypes.LPCWSTR, ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+    ]
+    winhttp.WinHttpQueryHeaders.restype = wintypes.BOOL
+    winhttp.WinHttpReadData.argtypes = [
+        HINTERNET, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    winhttp.WinHttpReadData.restype = wintypes.BOOL
+    winhttp.WinHttpCloseHandle.argtypes = [HINTERNET]
+    winhttp.WinHttpCloseHandle.restype = wintypes.BOOL
+
+    def _raise_winerr(ctx_msg: str) -> None:
+        err = ctypes.get_last_error()
+        raise OSError(f"{ctx_msg} (WinHTTP error {err})")
+
+    h_session = winhttp.WinHttpOpen(
+        str(user_agent),
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        None,
+        None,
+        0,
+    )
+    if not h_session:
+        h_session = winhttp.WinHttpOpen(
+            str(user_agent),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            None,
+            None,
+            0,
+        )
+    if not h_session:
+        _raise_winerr("WinHttpOpen failed")
+
+    timeout_ms = max(1000, int(float(timeout) * 1000))
+    winhttp.WinHttpSetTimeouts(h_session, timeout_ms, timeout_ms, timeout_ms, timeout_ms)
+
+    current_url = validate_release_url(url)
+    try:
+        for _hop in range(7):
+            parsed = urlparse(current_url)
+            host = parsed.hostname or ""
+            port = int(parsed.port or 443)
+            path_q = parsed.path or "/"
+            if parsed.query:
+                path_q = f"{path_q}?{parsed.query}"
+
+            h_connect = winhttp.WinHttpConnect(h_session, host, port, 0)
+            if not h_connect:
+                _raise_winerr("WinHttpConnect failed")
+            h_request = None
+            try:
+                h_request = winhttp.WinHttpOpenRequest(
+                    h_connect,
+                    "GET",
+                    path_q,
+                    None,
+                    WINHTTP_NO_REFERER,
+                    WINHTTP_DEFAULT_ACCEPT_TYPES,
+                    WINHTTP_FLAG_SECURE,
+                )
+                if not h_request:
+                    _raise_winerr("WinHttpOpenRequest failed")
+
+                # Disable automatic redirects so every Location hop is validated
+                # against our strict GitHub Releases allowlist.
+                policy = wintypes.DWORD(WINHTTP_OPTION_REDIRECT_POLICY_NEVER)
+                winhttp.WinHttpSetOption(
+                    h_request,
+                    WINHTTP_OPTION_REDIRECT_POLICY,
+                    ctypes.byref(policy),
+                    ctypes.sizeof(policy),
+                )
+
+                extra_headers = "Accept: application/json, application/octet-stream\r\n"
+                ok = winhttp.WinHttpSendRequest(
+                    h_request,
+                    extra_headers,
+                    len(extra_headers),
+                    WINHTTP_NO_REQUEST_DATA,
+                    0,
+                    0,
+                    0,
+                )
+                if not ok:
+                    _raise_winerr("WinHttpSendRequest failed")
+                if not winhttp.WinHttpReceiveResponse(h_request, None):
+                    _raise_winerr("WinHttpReceiveResponse failed")
+
+                status_code = wintypes.DWORD(0)
+                status_size = wintypes.DWORD(ctypes.sizeof(status_code))
+                if not winhttp.WinHttpQueryHeaders(
+                    h_request,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    None,
+                    ctypes.byref(status_code),
+                    ctypes.byref(status_size),
+                    None,
+                ):
+                    _raise_winerr("WinHttpQueryHeaders(status) failed")
+                code = int(status_code.value)
+
+                if code in (301, 302, 303, 307, 308):
+                    loc_size = wintypes.DWORD(0)
+                    winhttp.WinHttpQueryHeaders(
+                        h_request, WINHTTP_QUERY_LOCATION, None, None, ctypes.byref(loc_size), None
+                    )
+                    if loc_size.value <= 0:
+                        raise urllib.error.HTTPError(current_url, code, "Redirect without Location", {}, None)
+                    loc_buf = ctypes.create_unicode_buffer(loc_size.value // 2 + 2)
+                    if not winhttp.WinHttpQueryHeaders(
+                        h_request, WINHTTP_QUERY_LOCATION, None, loc_buf, ctypes.byref(loc_size), None
+                    ):
+                        _raise_winerr("WinHttpQueryHeaders(Location) failed")
+                    next_url = urljoin(current_url, loc_buf.value.strip())
+                    current_url = validate_release_url(next_url)
+                    continue
+
+                if code >= 400:
+                    raise urllib.error.HTTPError(current_url, code, f"HTTP {code}", {}, None)
+
+                cl_val = wintypes.DWORD(0)
+                cl_size = wintypes.DWORD(ctypes.sizeof(cl_val))
+                has_cl = bool(
+                    winhttp.WinHttpQueryHeaders(
+                        h_request,
+                        WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                        None,
+                        ctypes.byref(cl_val),
+                        ctypes.byref(cl_size),
+                        None,
+                    )
+                )
+                total_len = int(cl_val.value) if has_cl else 0
+
+                buf = ctypes.create_string_buffer(DOWNLOAD_CHUNK_BYTES)
+                read_out = wintypes.DWORD(0)
+                chunks: list[bytes] = []
+                total_read = 0
+                while True:
+                    read_out.value = 0
+                    if not winhttp.WinHttpReadData(
+                        h_request, buf, DOWNLOAD_CHUNK_BYTES, ctypes.byref(read_out)
+                    ):
+                        _raise_winerr("WinHttpReadData failed")
+                    n_bytes = int(read_out.value)
+                    if n_bytes <= 0:
+                        break
+                    total_read += n_bytes
+                    if total_read > max_bytes:
+                        raise ValueError("Response exceeded maximum allowed size")
+                    chunk = buf.raw[:n_bytes]
+                    if on_chunk is not None:
+                        on_chunk(chunk, total_len)
+                    else:
+                        chunks.append(chunk)
+
+                return _WinHttpResponse(
+                    b"" if on_chunk is not None else b"".join(chunks),
+                    status=code,
+                    content_length=total_len if has_cl else None,
+                )
+            finally:
+                if h_request:
+                    winhttp.WinHttpCloseHandle(h_request)
+                winhttp.WinHttpCloseHandle(h_connect)
+
+        raise ValueError("Too many HTTP redirects while contacting GitHub Releases")
+    finally:
+        winhttp.WinHttpCloseHandle(h_session)
 
 
 def _open_strict_https(
@@ -147,6 +445,8 @@ def _open_strict_https(
     timeout: float,
     user_agent: str,
     opener: Any = None,
+    max_bytes: int = MAX_MANIFEST_BYTES + 1,
+    allow_winhttp_fallback: bool = True,
 ):
     safe_url = validate_release_url(url)
     req = urllib.request.Request(
@@ -157,7 +457,22 @@ def _open_strict_https(
         },
     )
     active_opener = opener if opener is not None else _build_opener()
-    return active_opener.open(req, timeout=float(timeout))
+    try:
+        return active_opener.open(req, timeout=float(timeout))
+    except (urllib.error.URLError, ssl.SSLError) as exc:
+        if (
+            allow_winhttp_fallback
+            and os.name == "nt"
+            and opener is None
+            and _is_ssl_cert_verify_error(exc)
+        ):
+            return _winhttp_strict_fetch(
+                safe_url,
+                timeout=timeout,
+                user_agent=user_agent,
+                max_bytes=max_bytes,
+            )
+        raise
 
 
 def parse_manifest(raw_payload: bytes | str) -> dict[str, Any]:
@@ -433,31 +748,67 @@ def download_and_verify_installer(
     expected_size = int(asset.get("size") or 0)
 
     try:
-        with _open_strict_https(
-            url,
-            timeout=timeout,
-            user_agent=f"FLAC-Verifier/{update_info.get('current_version', '3.0.0')}",
-            opener=opener,
-        ) as resp:
-            content_len = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
-            total = int(content_len) if (content_len and str(content_len).isdigit()) else expected_size
+        def _stream_into_file() -> None:
+            nonlocal downloaded, hasher
             with open(target_path, "wb") as fh:
-                while True:
-                    chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    downloaded += len(chunk)
-                    if downloaded > MAX_INSTALLER_BYTES:
-                        raise ValueError("Installer download exceeded maximum allowed size")
-                    fh.write(chunk)
-                    hasher.update(chunk)
-                    if on_progress:
-                        try:
-                            on_progress(downloaded, total)
-                        except Exception:
-                            pass
+                try:
+                    with _open_strict_https(
+                        url,
+                        timeout=timeout,
+                        user_agent=f"FLAC-Verifier/{update_info.get('current_version', '3.0.0')}",
+                        opener=opener,
+                        max_bytes=MAX_INSTALLER_BYTES,
+                        allow_winhttp_fallback=False,
+                    ) as resp:
+                        content_len = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
+                        total = int(content_len) if (content_len and str(content_len).isdigit()) else expected_size
+                        while True:
+                            chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            downloaded += len(chunk)
+                            if downloaded > MAX_INSTALLER_BYTES:
+                                raise ValueError("Installer download exceeded maximum allowed size")
+                            fh.write(chunk)
+                            hasher.update(chunk)
+                            if on_progress:
+                                try:
+                                    on_progress(downloaded, total)
+                                except Exception:
+                                    pass
+                except (urllib.error.URLError, ssl.SSLError) as exc:
+                    if not (os.name == "nt" and opener is None and _is_ssl_cert_verify_error(exc)):
+                        raise
+                    # Reset partial file/hasher and stream directly via strict Windows WinHTTP.
+                    fh.seek(0)
+                    fh.truncate(0)
+                    downloaded = 0
+                    hasher = hashlib.sha256()
+
+                    def _on_winhttp_chunk(chunk: bytes, total_len: int) -> None:
+                        nonlocal downloaded
+                        downloaded += len(chunk)
+                        if downloaded > MAX_INSTALLER_BYTES:
+                            raise ValueError("Installer download exceeded maximum allowed size")
+                        fh.write(chunk)
+                        hasher.update(chunk)
+                        if on_progress:
+                            try:
+                                on_progress(downloaded, total_len or expected_size)
+                            except Exception:
+                                pass
+
+                    _winhttp_strict_fetch(
+                        url,
+                        timeout=timeout,
+                        user_agent=f"FLAC-Verifier/{update_info.get('current_version', '3.0.0')}",
+                        max_bytes=MAX_INSTALLER_BYTES,
+                        on_chunk=_on_winhttp_chunk,
+                    )
                 fh.flush()
                 os.fsync(fh.fileno())
+
+        _stream_into_file()
     except Exception as exc:
         _safe_unlink(target_path)
         return {"ok": False, "error": f"Download failed ({type(exc).__name__}: {exc})"}
@@ -496,27 +847,78 @@ def build_silent_installer_command(installer_path: str) -> list[str]:
         "/VERYSILENT",
         "/SUPPRESSMSGBOXES",
         "/NORESTART",
+        "/CLOSEAPPLICATIONS",
         "/SP-",
+    ]
+
+
+def _build_windows_wait_and_launch_command(installer_path: str, wait_pid: int) -> list[str]:
+    """Builds a hidden PowerShell wrapper that waits for `wait_pid` to exit before
+    launching the silent Inno Setup installer, avoiding file-lock / WM_CLOSE races."""
+    ps_path = str(installer_path).replace("'", "''")
+    args = build_silent_installer_command(installer_path)[1:]
+    ps_args = ",".join("'" + a.replace("'", "''") + "'" for a in args)
+    script = (
+        f"Wait-Process -Id {int(wait_pid)} -Timeout 25 -ErrorAction SilentlyContinue; "
+        f"Start-Sleep -Milliseconds 350; "
+        f"Start-Process -FilePath '{ps_path}' -ArgumentList @({ps_args})"
+    )
+    return [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        script,
     ]
 
 
 def launch_installer(
     installer_path: str,
     *,
+    wait_pid: int | None = None,
     launcher: Callable[..., Any] = subprocess.Popen,
 ) -> dict[str, Any]:
-    """Launches a verified Inno Setup installer detached from the current app."""
+    """Launches a verified Inno Setup installer detached from the current app.
+
+    When `wait_pid` is given on Windows, waits cleanly for the running app PID
+    to exit before launching the silent installer so Inno Setup never collides
+    with `pywebview`'s WinForms shutdown (`WM_CLOSE` / file locks).
+    """
     if not installer_path or not os.path.isfile(installer_path):
         return {"ok": False, "error": "Verified installer executable not found"}
-    cmd = build_silent_installer_command(installer_path)
+    direct_cmd = build_silent_installer_command(installer_path)
+    use_wait_helper = os.name == "nt" and isinstance(wait_pid, int) and wait_pid > 0
+    cmd = (
+        _build_windows_wait_and_launch_command(installer_path, wait_pid)
+        if use_wait_helper
+        else direct_cmd
+    )
     kwargs: dict[str, Any] = {"close_fds": True}
     if os.name == "nt":
         detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
         new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        kwargs["creationflags"] = detached | new_group
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        kwargs["creationflags"] = (
+            (detached | new_group | no_window) if use_wait_helper else (detached | new_group)
+        )
     try:
         launcher(cmd, **kwargs)
-        return {"ok": True, "command": cmd}
+        return {"ok": True, "command": cmd, "installer_command": direct_cmd}
+    except OSError:
+        if use_wait_helper:
+            try:
+                fallback_kw = dict(kwargs)
+                if os.name == "nt":
+                    detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                    new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                    fallback_kw["creationflags"] = detached | new_group
+                launcher(direct_cmd, **fallback_kw)
+                return {"ok": True, "command": direct_cmd, "installer_command": direct_cmd}
+            except Exception as exc:
+                return {"ok": False, "error": f"Could not launch installer ({type(exc).__name__}: {exc})"}
+        return {"ok": False, "error": "Could not launch installer"}
     except Exception as exc:
         return {"ok": False, "error": f"Could not launch installer ({type(exc).__name__}: {exc})"}
 

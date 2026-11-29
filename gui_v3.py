@@ -1164,7 +1164,23 @@ class FlacVerifierApi:
                 })
                 return
 
-            launched = updater_mod.launch_installer(dl["installer_path"])
+            self.push_event({
+                "lane": "updater",
+                "event": "installing",
+                "version": info.get("version"),
+            })
+            # Give the frontend a brief moment to show the verified status, then
+            # cleanly stop workers and close SQLite BEFORE launching the installer
+            # (which waits for our PID to exit so Inno Setup never collides with
+            # pywebview's WinForms shutdown or locks the running .exe).
+            time.sleep(0.25)
+            self.scanner.shutdown(timeout=5.0)
+            self.db.close()
+
+            launched = updater_mod.launch_installer(
+                dl["installer_path"],
+                wait_pid=os.getpid() if os.name == "nt" else None,
+            )
             if not launched.get("ok"):
                 self.push_event({
                     "lane": "updater",
@@ -1173,15 +1189,6 @@ class FlacVerifierApi:
                 })
                 return
 
-            self.push_event({
-                "lane": "updater",
-                "event": "installing",
-                "version": info.get("version"),
-            })
-            # Give the frontend a moment to show status before closing cleanly.
-            time.sleep(0.35)
-            self.scanner.shutdown(timeout=5.0)
-            self.db.close()
             win = self._window
             if win is not None:
                 try:
@@ -1334,6 +1341,7 @@ def main(
     window.events.closing += _on_closing
 
     _patch_frozen_pywebview_runtimes()
+    _patch_pywebview_winforms_close()
 
     try:
         gui_backend = "edgechromium" if os.name == "nt" else None
@@ -1342,6 +1350,50 @@ def main(
         scanner.shutdown(timeout=6.0)
         db.close()
     return 0
+
+
+def _patch_pywebview_winforms_close(winforms_module: Any = None) -> bool:
+    """Makes pywebview's WinForms `BrowserForm.on_close` idempotent.
+
+    pywebview's `on_close` removes `self.uid` from `BrowserView.instances` without
+    checking whether the key still exists. If `WM_CLOSE` (e.g. from Windows Restart
+    Manager / Inno Setup) and `window.destroy()` both fire `FormClosed`, the second
+    callback raises `KeyError: 'master'` inside the .NET WinForms message loop,
+    popping up an unhandled `.NET Framework` dialog and blocking clean shutdown.
+    """
+    if winforms_module is None:
+        if os.name != "nt" or webview is None:
+            return False
+        try:
+            from webview.platforms import winforms as winforms_module  # type: ignore[no-redef]
+        except Exception:
+            return False
+
+    browser_view = getattr(winforms_module, "BrowserView", None)
+    browser_form = getattr(browser_view, "BrowserForm", None) if browser_view is not None else None
+    orig_on_close = getattr(browser_form, "on_close", None) if browser_form is not None else None
+    if browser_form is None or orig_on_close is None:
+        return False
+    if getattr(orig_on_close, "_fv_idempotent_close", False):
+        return True
+
+    def _safe_on_close(self: Any, sender: Any, args: Any) -> Any:
+        if getattr(self, "_fv_closed_once", False):
+            return None
+        instances = getattr(browser_view, "instances", None)
+        uid = getattr(self, "uid", None)
+        if isinstance(instances, dict) and uid is not None and uid not in instances:
+            self._fv_closed_once = True
+            return None
+        self._fv_closed_once = True
+        try:
+            return orig_on_close(self, sender, args)
+        except KeyError:
+            return None
+
+    _safe_on_close._fv_idempotent_close = True  # type: ignore[attr-defined]
+    browser_form.on_close = _safe_on_close
+    return True
 
 
 def _patch_frozen_pywebview_runtimes() -> None:

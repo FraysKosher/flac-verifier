@@ -12,6 +12,7 @@ import ssl
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import urllib.error
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -286,6 +287,114 @@ class TestUpdater(unittest.TestCase):
         self.assertIn("PrivilegesRequired=lowest", iss)
         self.assertIn("{localappdata}\\Programs\\", iss)
         self.assertIn("portable.flag", iss)
+
+    def test_ssl_verify_failure_falls_back_to_strict_winhttp_for_check_and_download(self) -> None:
+        """On Windows, CERTIFICATE_VERIFY_FAILED from OpenSSL triggers the strict
+        WinHTTP/Schannel fallback for both manifest checks and installer streaming."""
+        installer_bytes = b"MZ" + b"WINHTTP-UPDATE-PAYLOAD" * 4096
+        good_sha = hashlib.sha256(installer_bytes).hexdigest()
+        dl_url = "https://github.com/FraysKosher/flac-verifier/releases/download/v3.0.2/FLAC_Verifier_Setup_3.0.2-win64.exe"
+        manifest_bytes = json.dumps({
+            "version": "3.0.2",
+            "tag": "v3.0.2",
+            "release_url": "https://github.com/FraysKosher/flac-verifier/releases/tag/v3.0.2",
+            "installer": {
+                "filename": "FLAC_Verifier_Setup_3.0.2-win64.exe",
+                "url": dl_url,
+                "sha256": good_sha,
+                "size": len(installer_bytes),
+            },
+        }).encode("utf-8")
+
+        ssl_err = urllib.error.URLError(
+            ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
+        )
+        self.assertTrue(updater._is_ssl_cert_verify_error(ssl_err))
+
+        class _FailingSslOpener:
+            def open(self, req, timeout=10.0):
+                raise ssl_err
+
+        winhttp_calls: list[str] = []
+
+        def _fake_winhttp(url, *, timeout, user_agent, max_bytes, on_chunk=None):
+            # Must still enforce strict URL allowlist validation.
+            updater.validate_release_url(url)
+            winhttp_calls.append(url)
+            if url == updater.LATEST_JSON_URL:
+                return updater._WinHttpResponse(manifest_bytes, status=200, content_length=len(manifest_bytes))
+            if url == dl_url:
+                if on_chunk is not None:
+                    on_chunk(installer_bytes[:1024], len(installer_bytes))
+                    on_chunk(installer_bytes[1024:], len(installer_bytes))
+                    return updater._WinHttpResponse(b"", status=200, content_length=len(installer_bytes))
+                return updater._WinHttpResponse(installer_bytes, status=200, content_length=len(installer_bytes))
+            raise AssertionError(f"Unexpected WinHTTP URL: {url}")
+
+        with mock.patch.object(updater.os, "name", "nt"), \
+             mock.patch.object(updater, "_build_opener", return_value=_FailingSslOpener()), \
+             mock.patch.object(updater, "_winhttp_strict_fetch", side_effect=_fake_winhttp):
+            info = updater.check_for_update("3.0.1", portable=False)
+            self.assertTrue(info["ok"], info)
+            self.assertTrue(info["available"])
+            self.assertEqual(info["version"], "3.0.2")
+
+            ticks: list[tuple[int, int]] = []
+            dl = updater.download_and_verify_installer(
+                info,
+                dest_dir=self.tmp,
+                on_progress=lambda done, total: ticks.append((done, total)),
+            )
+            self.assertTrue(dl["ok"], dl)
+            self.assertEqual(dl["sha256"], good_sha)
+            self.assertEqual(len(ticks), 2)
+            self.assertEqual(ticks[-1], (len(installer_bytes), len(installer_bytes)))
+
+        self.assertEqual(winhttp_calls, [updater.LATEST_JSON_URL, dl_url])
+
+    def test_launch_installer_closeapplications_and_wait_pid_wrapper(self) -> None:
+        """Silent installer command includes /CLOSEAPPLICATIONS and supports waiting
+        for the current app PID to exit on Windows before launching setup."""
+        quoted_dir = os.path.join(self.tmp, "O'Brien Updates")
+        os.makedirs(quoted_dir, exist_ok=True)
+        fake_setup = os.path.join(quoted_dir, "FLAC_Verifier_Setup_3.0.2-win64.exe")
+        with open(fake_setup, "wb") as fh:
+            fh.write(b"MZ")
+
+        cmd = updater.build_silent_installer_command(fake_setup)
+        self.assertIn("/VERYSILENT", cmd)
+        self.assertIn("/SUPPRESSMSGBOXES", cmd)
+        self.assertIn("/NORESTART", cmd)
+        self.assertIn("/CLOSEAPPLICATIONS", cmd)
+        self.assertIn("/SP-", cmd)
+
+        launched: list[tuple[list[str], dict]] = []
+        with mock.patch.object(updater.os, "name", "nt"):
+            res = updater.launch_installer(
+                fake_setup,
+                wait_pid=4242,
+                launcher=lambda argv, **kw: launched.append((argv, kw)),
+            )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(launched), 1)
+        argv, kw = launched[0]
+        self.assertEqual(argv[0], "powershell.exe")
+        self.assertIn("Wait-Process -Id 4242", argv[-1])
+        self.assertIn("O''Brien Updates", argv[-1])
+        self.assertIn("/CLOSEAPPLICATIONS", argv[-1])
+        self.assertTrue(kw.get("creationflags", 0) & getattr(updater.subprocess, "CREATE_NO_WINDOW", 0x08000000))
+
+        # If powershell.exe is missing (OSError), launch_installer falls back to direct setup.
+        fallback_calls: list[list[str]] = []
+        def _flaky_launcher(argv, **_kw):
+            if argv[0] == "powershell.exe":
+                raise FileNotFoundError("powershell.exe not found")
+            fallback_calls.append(argv)
+
+        with mock.patch.object(updater.os, "name", "nt"):
+            res_fb = updater.launch_installer(fake_setup, wait_pid=4242, launcher=_flaky_launcher)
+        self.assertTrue(res_fb["ok"], res_fb)
+        self.assertEqual(fallback_calls, [cmd])
 
 
 if __name__ == "__main__":
