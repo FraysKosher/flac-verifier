@@ -38,12 +38,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prefix and the `00 05 16 07` magic header (`_is_appledouble_stub`) without
   hiding genuine corrupt `.flac` files, and disables the Windows `.exe`
   auto-updater when `sys.platform == "darwin"`.
-- **11 new regression unit tests** (`test_scan_manager.py`, `test_gui_v3.py`,
+- **Remove individual albums from Library (`library_db.py`, `gui_v3.py`, `ui_v3/`)**:
+  added `LibraryDB.remove_album()` and `FlacVerifierApi.remove_album()` with
+  orphan cover pruning, exposed via right-click context menu and a hover `⋯`
+  button on Albums Grid cards and List rows plus a discreet `Remove from
+  library` button in Album Detail — always behind an explicit confirmation
+  dialog stating that audio files on disk are never deleted (with a rescan note
+  for albums under connected Library Folders).
+- **13 new regression unit tests** (`test_scan_manager.py`, `test_gui_v3.py`,
   `test_library_db.py`, `test_blindaje.py`, `test_empaquetado.py`,
   `test_estructura.py`, `test_informe_pdf.py`), bringing the suite from **501**
-  to **512 tests**.
+  to **514 tests**.
 
 ### Changed
+
+- **Clearer topbar Export menu & native English Quick Drop labels (`ui_v3/`, `web/index.html`)**:
+  turned the topbar `Export` button into a popover menu (`Export current audit
+  view` → `CSV spreadsheet (.csv)` and `JSON report (.json)` with telemetry
+  descriptions and tooltip) and refined Quick Drop button labels to native
+  English (`Select folder…` / `Select .flac…` in Desktop v3, `Choose folder` in
+  the Web app).
 
 - **Unified full-track `-130..0 dBFS` Magma PNG spectrogram for PDF / CLI / Web (`_motor_espectral.py`, `motor_flac.py`, `spectrogram_bridge.py`)**:
   PNG spectrograms embedded in PDF reports and exported via CLI (`--pdf` /
