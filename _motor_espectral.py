@@ -3304,6 +3304,7 @@ def _eval_lapped_codec_grid(
                 "mdct_lattice_detected": True,
                 "mdct_lattice_snr": round(float(z576), 2),
                 "mdct_lattice_family": CodecLatticeFamily.PQMF_576.value,
+                "celt_lattice_snr": 0.0,
             }
 
         # 2b. MDCT-512 (ATSC A/52 AC-3 / E-AC-3, KBD alpha=5, 256-sample hop).
@@ -3376,6 +3377,7 @@ def _eval_lapped_codec_grid(
                 "mdct_lattice_detected": True,
                 "mdct_lattice_snr": round(float(z512), 2),
                 "mdct_lattice_family": CodecLatticeFamily.MDCT_512_AC3.value,
+                "celt_lattice_snr": 0.0,
             }
 
         if z_mpc >= 7.5:
@@ -3383,6 +3385,7 @@ def _eval_lapped_codec_grid(
                 "mdct_lattice_detected": True,
                 "mdct_lattice_snr": round(float(z_mpc), 2),
                 "mdct_lattice_family": CodecLatticeFamily.PQMF_32.value,
+                "celt_lattice_snr": 0.0,
             }
 
         # 3. CELT-960 (Opus 20.00 kHz TDAC stopband boundary cancellation)
@@ -3581,6 +3584,7 @@ def _eval_lapped_codec_grid(
                         "mdct_lattice_detected": True,
                         "mdct_lattice_snr": round(float(z_half), 2),
                         "mdct_lattice_family": CodecLatticeFamily.MDCT_1024.value,
+                        "celt_lattice_snr": round(float(max(z_opus, z_opus_sub)), 2),
                     }
                 z1024_ref = max(z1024_ref, z_half)
                 if 6.0 <= z_half < 10.5:
@@ -3593,6 +3597,7 @@ def _eval_lapped_codec_grid(
                                 "mdct_lattice_detected": True,
                                 "mdct_lattice_snr": round(float(z1024_ref), 2),
                                 "mdct_lattice_family": CodecLatticeFamily.MDCT_1024.value,
+                                "celt_lattice_snr": round(float(max(z_opus, z_opus_sub)), 2),
                             }
                 # Step B: selective +/-0.25 sample refinement when either 0.00
                 # or +0.50 shows a borderline sub-threshold response.
@@ -3615,6 +3620,7 @@ def _eval_lapped_codec_grid(
                                     "mdct_lattice_detected": True,
                                     "mdct_lattice_snr": round(float(z1024_ref), 2),
                                     "mdct_lattice_family": CodecLatticeFamily.MDCT_1024.value,
+                                    "celt_lattice_snr": round(float(max(z_opus, z_opus_sub)), 2),
                                 }
                     if best_sh_sig is not None and 6.0 <= z_q_best < 10.5:
                         for w_alt in (_get_vorbis_2048(), _get_kbd_2048(), _get_sine_2048()):
@@ -3627,6 +3633,7 @@ def _eval_lapped_codec_grid(
                                     "mdct_lattice_detected": True,
                                     "mdct_lattice_snr": round(float(z1024_ref), 2),
                                     "mdct_lattice_family": CodecLatticeFamily.MDCT_1024.value,
+                                    "celt_lattice_snr": round(float(max(z_opus, z_opus_sub)), 2),
                                 }
             else:
                 best_sh_sig = None
@@ -3641,6 +3648,7 @@ def _eval_lapped_codec_grid(
                             "mdct_lattice_detected": True,
                             "mdct_lattice_snr": round(float(z1024_ref), 2),
                             "mdct_lattice_family": CodecLatticeFamily.MDCT_1024.value,
+                            "celt_lattice_snr": round(float(max(z_opus, z_opus_sub)), 2),
                         }
                 # When the winning shift boosts a mismatched window (e.g. Sine on a
                 # KBD AAC stream) into [6.0, 10.5), probe the remaining 2 MDCT-1024
@@ -3656,6 +3664,7 @@ def _eval_lapped_codec_grid(
                                 "mdct_lattice_detected": True,
                                 "mdct_lattice_snr": round(float(z1024_ref), 2),
                                 "mdct_lattice_family": CodecLatticeFamily.MDCT_1024.value,
+                                "celt_lattice_snr": round(float(max(z_opus, z_opus_sub)), 2),
                             }
             if z1024_ref >= 5.0 or not allow_half_probe:
                 z1024 = max(z1024, min(z1024_ref, 9.9))
@@ -3698,6 +3707,7 @@ def _eval_lapped_codec_grid(
                         "mdct_lattice_detected": True,
                         "mdct_lattice_snr": round(float(z_msh), 2),
                         "mdct_lattice_family": CodecLatticeFamily.MDCT_1024.value,
+                        "celt_lattice_snr": round(float(max(z_opus, z_opus_sub)), 2),
                     }
 
         if (best_576_cand is not None and seg_576_fft is not None and n_fft_576 > 0
@@ -3749,6 +3759,7 @@ def _eval_lapped_codec_grid(
                             "mdct_lattice_detected": True,
                             "mdct_lattice_snr": round(float(z576_ref), 2),
                             "mdct_lattice_family": CodecLatticeFamily.PQMF_576.value,
+                            "celt_lattice_snr": round(float(max(z_opus, z_opus_sub)), 2),
                         }
             z576 = max(z576, min(z576_ref, 11.9))
 
@@ -3792,6 +3803,7 @@ def _eval_lapped_codec_grid(
                             "mdct_lattice_detected": True,
                             "mdct_lattice_snr": round(float(z512_ref), 2),
                             "mdct_lattice_family": CodecLatticeFamily.MDCT_512_AC3.value,
+                            "celt_lattice_snr": round(float(max(z_opus, z_opus_sub)), 2),
                         }
             z512 = max(z512, min(z512_ref, 9.9))
 

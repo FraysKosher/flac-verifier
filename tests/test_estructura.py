@@ -125,6 +125,33 @@ class TestThinLayer(unittest.TestCase):
         # an unknown verdict must not break the presentation
         self.assertIn("new", cli.verdict_label("new"))
 
+    def test_eval_lapped_codec_grid_all_returns_include_celt_lattice_snr(self):
+        """Every explicit dict return inside `_eval_lapped_codec_grid` includes
+        `celt_lattice_snr` for internal schema uniformity."""
+        import ast
+
+        path = os.path.join(fx.ROOT, "_motor_espectral.py")
+        with open(path, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        fn = next(
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef) and n.name == "_eval_lapped_codec_grid"
+        )
+        dict_returns = [
+            node for node in ast.walk(fn)
+            if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict)
+        ]
+        self.assertGreaterEqual(len(dict_returns), 10)
+        for ret in dict_returns:
+            # Skip `{**neutral, ...}` which already unpacks `neutral` containing the key.
+            if any(k is None for k in ret.value.keys):
+                continue
+            keys = {
+                k.value for k in ret.value.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            }
+            self.assertIn("celt_lattice_snr", keys, f"Missing celt_lattice_snr at line {ret.lineno}")
+
 
 class TestUTF8(unittest.TestCase):
 
