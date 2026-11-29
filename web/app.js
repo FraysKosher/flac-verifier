@@ -116,10 +116,10 @@ const swControlled = (async () => {
 })();
 
 function setupWorkers() {
-  const max = Math.max(1, Math.min((navigator.hardwareConcurrency || 2) - 1, 8));
   const sel = $('workers');
-  for (let i = 1; i <= max; i++) sel.add(new Option(String(i), String(i)));
-  sel.value = String(Math.min(2, max));
+  const hw = navigator.hardwareConcurrency || 2;
+  for (const n of [1, 2, 3, 4, 6, 8]) sel.add(new Option(String(n), String(n)));
+  sel.value = hw <= 2 ? '1' : '2';
 }
 
 async function analyze() {
