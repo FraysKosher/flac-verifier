@@ -650,7 +650,7 @@ def _bin_spectrum_to_rows(power_bins, height):
     n_bins = int(power_bins.shape[0])
     if n_bins <= 0:
         return np.zeros(height, dtype=np.float32)
-    edges = np.linspace(0, n_bins, height + 1, dtype=np.int64)
+    edges = np.linspace(0, n_bins, height + 1, dtype=np.intp)
     if n_bins >= height:
         return np.maximum.reduceat(power_bins, edges[:-1]).astype(np.float32, copy=False)
     out = np.empty(height, dtype=np.float32)
@@ -670,7 +670,7 @@ def _bin_spectra_batch_to_rows(power_batch, height):
     batch = int(power_batch.shape[0])
     if n_bins <= 0 or batch <= 0:
         return np.zeros((height, batch), dtype=np.float32)
-    edges = np.linspace(0, n_bins, height + 1, dtype=np.int64)
+    edges = np.linspace(0, n_bins, height + 1, dtype=np.intp)
     if n_bins >= height:
         return np.maximum.reduceat(power_batch, edges[:-1], axis=1).T.astype(np.float32, copy=False)
     out = np.empty((height, batch), dtype=np.float32)
@@ -734,7 +734,7 @@ class _FullTrackSpectrogramAccumulator:
         # Compensate single-sided real FFT energy so 0 dBFS sine aligns near 0 dBFS.
         self._scaled_win = (win * scale * np.float32(2.0)).astype(np.float32)
         n_bins = self.n_fft // 2 + 1
-        self._bin_edges = np.linspace(0, n_bins, self.height + 1, dtype=np.int64)
+        self._bin_edges = np.linspace(0, n_bins, self.height + 1, dtype=np.intp)
         self._use_reduceat = n_bins >= self.height
 
         self._offset = 0
@@ -1007,9 +1007,9 @@ class _FullTrackSpectrogramAccumulator:
         if n_cols == self.width:
             return raw, duration_s
         if n_cols > self.width:
-            edges = np.linspace(0, n_cols, self.width + 1, dtype=np.int64)
+            edges = np.linspace(0, n_cols, self.width + 1, dtype=np.intp)
             return np.maximum.reduceat(raw, edges[:-1], axis=1).astype(np.float32, copy=False), duration_s
-        idx = np.linspace(0, n_cols - 1, self.width).round().astype(np.int64)
+        idx = np.linspace(0, n_cols - 1, self.width).round().astype(np.intp)
         return raw[:, idx].astype(np.float32, copy=False), duration_s
 
     def finalize_for_png(self):
