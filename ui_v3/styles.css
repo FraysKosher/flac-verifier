@@ -879,9 +879,64 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   border-radius: var(--radius-lg);
   padding: 6px;
   margin: -6px;
+  cursor: pointer;
+  user-select: none;
   transition: background 140ms var(--ease-out);
 }
-.album-card:hover { background: var(--bg-hover); }
+.album-card:hover,
+.album-card.menu-open { background: var(--bg-hover); }
+.album-card:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 1px;
+}
+
+.album-more-btn {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  z-index: 2;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  background: rgba(12, 14, 17, 0.72);
+  color: #edf1f5;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  opacity: 0;
+  transition: opacity 120ms var(--ease-out), background 110ms, border-color 110ms;
+}
+.album-card:hover .album-more-btn,
+.album-card:focus-within .album-more-btn,
+.album-card.menu-open .album-more-btn {
+  opacity: 1;
+}
+.album-more-btn:hover {
+  background: rgba(12, 14, 17, 0.92);
+  border-color: rgba(255, 255, 255, 0.30);
+}
+
+.album-row-more-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  display: inline-grid;
+  place-items: center;
+  color: var(--text-tertiary);
+  opacity: 0.35;
+  transition: opacity 110ms, background 110ms, color 110ms;
+}
+.album-list-row:hover .album-row-more-btn,
+.album-list-row:focus-within .album-row-more-btn,
+.album-list-row.menu-open .album-row-more-btn {
+  opacity: 1;
+}
+.album-row-more-btn:hover {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
 
 .album-cover-wrap {
   position: relative;
@@ -2142,4 +2197,164 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   font-size: 11.5px;
   line-height: 1.4;
   pointer-events: none;
+}
+
+/* ==========================================================================
+   EXPORT POPOVER, ALBUM CONTEXT MENU & REMOVE CONFIRMATION MODAL
+   ========================================================================== */
+.export-menu-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+.btn-caret {
+  width: 11px !important;
+  height: 11px !important;
+  opacity: 0.65 !important;
+  margin-left: -2px;
+}
+
+.popover-menu {
+  background: var(--bg-popover);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popover);
+  padding: 5px;
+  z-index: 55;
+}
+.popover-menu[hidden] { display: none !important; }
+
+.export-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 268px;
+}
+.popover-head {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-tertiary);
+  padding: 5px 9px 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  margin-bottom: 4px;
+}
+.popover-item {
+  width: 100%;
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: background 100ms;
+}
+.popover-item:hover { background: var(--bg-hover); }
+.popover-item-title {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-primary);
+}
+.popover-item-sub {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  line-height: 1.35;
+}
+
+.ctx-menu {
+  position: fixed;
+  min-width: 196px;
+  z-index: 65;
+}
+.ctx-item {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  transition: background 95ms, color 95ms;
+}
+.ctx-item:hover { background: var(--bg-hover); }
+.ctx-item.danger { color: var(--bad); }
+.ctx-item.danger:hover {
+  background: var(--bad-bg);
+  color: var(--bad);
+}
+.ctx-sep {
+  height: 1px;
+  background: var(--border-hairline);
+  margin: 4px 6px;
+}
+
+.btn-danger {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  background: var(--bad-bg);
+  border: 1px solid var(--bad-border);
+  color: var(--bad);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background 120ms, border-color 120ms, color 120ms;
+}
+.btn-danger:hover {
+  background: var(--bad);
+  border-color: var(--bad);
+  color: #ffffff;
+}
+.btn-danger:disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.btn-ghost-danger {
+  color: var(--text-tertiary);
+}
+.btn-ghost-danger:hover {
+  background: var(--bad-bg);
+  color: var(--bad);
+}
+
+.confirm-box { width: 440px; }
+.confirm-album-target {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+.confirm-album-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+.confirm-album-artist {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+.confirm-copy {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.confirm-root-note {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  line-height: 1.45;
 }

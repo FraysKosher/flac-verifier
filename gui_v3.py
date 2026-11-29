@@ -774,6 +774,23 @@ class FlacVerifierApi:
             "outdated": self.db.count_outdated_albums(motor_flac.ENGINE_VERSION),
         }
 
+    def remove_album(self, album_id: int) -> dict[str, Any]:
+        """Removes a single indexed album (and its tracks) without touching disk files."""
+        removed = self.db.remove_album(int(album_id))
+        if removed:
+            try:
+                covers_mod.prune_unused_covers(
+                    self.db.active_cover_hashes(), cache_dir=self.covers_dir
+                )
+            except Exception:
+                pass
+        return {
+            "ok": removed,
+            "roots": self.db.list_roots(),
+            "counts": self.db.get_sidebar_counts(),
+            "outdated": self.db.count_outdated_albums(motor_flac.ENGINE_VERSION),
+        }
+
     def rescan_library(
         self,
         root_id: int | None = None,

@@ -141,6 +141,10 @@ const state = {
   // Command palette
   cmdItems: [],
   cmdActiveIdx: 0,
+
+  // Album context menu & removal confirmation
+  ctxMenuAlbumId: null,
+  pendingRemoveAlbum: null,
 };
 
 let searchTimer = null;
@@ -792,7 +796,196 @@ function renderAlbumsView() {
   }
 }
 
+function findAlbumById(albumId) {
+  const target = Number(albumId);
+  if (state.activeAlbum && Number(state.activeAlbum.id) === target) {
+    return state.activeAlbum;
+  }
+  return state.albums.find((a) => Number(a.id) === target) || null;
+}
+
+function closeAlbumContextMenu() {
+  const menu = $("#album-ctx-menu");
+  if (menu) menu.hidden = true;
+  state.ctxMenuAlbumId = null;
+  $$(".album-card.menu-open, .album-list-row.menu-open").forEach((el) => {
+    el.classList.remove("menu-open");
+  });
+}
+
+function openAlbumContextMenu(album, pos) {
+  if (!album) return;
+  closeExportPopover();
+  closeAlbumContextMenu();
+  const menu = $("#album-ctx-menu");
+  if (!menu) return;
+
+  state.ctxMenuAlbumId = Number(album.id);
+  const host = $(`[data-open-album="${album.id}"]`);
+  if (host) host.classList.add("menu-open");
+
+  menu.innerHTML = `
+    <button type="button" class="ctx-item" role="menuitem" data-ctx-action="open">Open album</button>
+    <button type="button" class="ctx-item" role="menuitem" data-ctx-action="reverify">Re-verify album</button>
+    <button type="button" class="ctx-item" role="menuitem" data-ctx-action="pdf">Generate PDF Report</button>
+    <div class="ctx-sep" role="separator"></div>
+    <button type="button" class="ctx-item danger" role="menuitem" data-ctx-action="remove">Remove from library…</button>
+  `;
+  menu.hidden = false;
+
+  // Position and clamp inside viewport bounds.
+  const rect = menu.getBoundingClientRect();
+  const pad = 8;
+  let left = 0;
+  let top = 0;
+  if (pos && pos.anchorEl) {
+    const ar = pos.anchorEl.getBoundingClientRect();
+    left = ar.right - rect.width;
+    top = ar.bottom + 4;
+    if (top + rect.height > window.innerHeight - pad) {
+      top = ar.top - rect.height - 4;
+    }
+  } else {
+    left = Number(pos?.x || 0);
+    top = Number(pos?.y || 0);
+  }
+  left = Math.max(pad, Math.min(left, window.innerWidth - rect.width - pad));
+  top = Math.max(pad, Math.min(top, window.innerHeight - rect.height - pad));
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+
+  menu.querySelectorAll("[data-ctx-action]").forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const action = btn.dataset.ctxAction;
+      closeAlbumContextMenu();
+      if (action === "open") {
+        await openAlbumById(album.id);
+      } else if (action === "reverify") {
+        if (!api()) return;
+        const res = await api().reverify_album(album.id);
+        if (res && res.ok) showToast(`Queued "${album.title}" for re-verification`);
+        else showToast((res && res.error) || "Could not re-verify album");
+      } else if (action === "pdf") {
+        if (!api()) return;
+        showToast("Generating album PDF report…");
+        await api().generate_album_pdf(album.id, "album", "");
+      } else if (action === "remove") {
+        openRemoveAlbumModal(album);
+      }
+    };
+  });
+}
+
+function openRemoveAlbumModal(album) {
+  if (!album) return;
+  closeAlbumContextMenu();
+  closeExportPopover();
+  state.pendingRemoveAlbum = album;
+  $("#rem-album-title").textContent = album.title || "Untitled album";
+  $("#rem-album-artist").textContent = album.artist || "Unknown Artist";
+  const note = $("#rem-album-root-note");
+  if (album.root_id != null) {
+    const folderLabel = album.root_label ? ` (${album.root_label})` : "";
+    note.textContent =
+      `This album belongs to a connected Library Folder${folderLabel}. ` +
+      "Running Rescan later will index it again.";
+    note.hidden = false;
+  } else {
+    note.hidden = true;
+    note.textContent = "";
+  }
+  const confirmBtn = $("#btn-confirm-remove-album");
+  if (confirmBtn) {
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = "Remove from library";
+  }
+  $("#remove-album-modal").classList.add("open");
+}
+
+function closeRemoveAlbumModal() {
+  state.pendingRemoveAlbum = null;
+  $("#remove-album-modal").classList.remove("open");
+}
+
+async function confirmRemoveAlbum() {
+  const album = state.pendingRemoveAlbum;
+  if (!album || !api()) return;
+  const btn = $("#btn-confirm-remove-album");
+  btn.disabled = true;
+  btn.textContent = "Removing…";
+  try {
+    const res = await api().remove_album(Number(album.id));
+    if (res && res.ok) {
+      const removedId = Number(album.id);
+      const removedTitle = album.title || "album";
+      closeRemoveAlbumModal();
+      state.roots = res.roots || state.roots;
+      state.counts = res.counts || state.counts;
+      state.outdated = res.outdated || state.outdated;
+      renderSidebar();
+      if (state.selectedTrack && Number(state.selectedTrack.album_id) === removedId) {
+        closeInspector();
+      }
+      if (state.view === "album_detail" && Number(state.albumId) === removedId) {
+        state.view = "albums";
+        state.albumId = null;
+        state.activeAlbum = null;
+      }
+      await refreshCurrentView();
+      showToast(`Removed "${removedTitle}" from library`);
+    } else {
+      btn.disabled = false;
+      btn.textContent = "Remove from library";
+      showToast((res && res.error) || "Could not remove album from library");
+    }
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = "Remove from library";
+    showToast(String(err || "Could not remove album from library"));
+  }
+}
+
+function closeExportPopover() {
+  const pop = $("#export-popover");
+  const btn = $("#btn-export");
+  if (pop) pop.hidden = true;
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+function toggleExportPopover() {
+  const pop = $("#export-popover");
+  const btn = $("#btn-export");
+  if (!pop || !btn) return;
+  closeAlbumContextMenu();
+  const willOpen = pop.hidden;
+  pop.hidden = !willOpen;
+  btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+}
+
+async function runTrackExport(fmt) {
+  closeExportPopover();
+  if (!api()) return;
+  const format = fmt === "json" ? "json" : "csv";
+  const viewKey = state.smartFilter || (state.view === "needs_review" ? "needs_review" : "all");
+  const res = await api().export_tracks(
+    format,
+    viewKey,
+    state.view === "album_detail" ? state.albumId : null,
+    state.rootFilter,
+    state.pill,
+    state.search,
+    null
+  );
+  if (res && res.ok) {
+    showToast(`Exported ${res.count} rows to ${format.toUpperCase()}`);
+  } else if (res && !res.cancelled) {
+    showToast(res.error || "Export failed");
+  }
+}
+
 function renderAlbumsGrid() {
+  closeAlbumContextMenu();
   detachVirtualScroll();
   if (!state.albums.length) {
     $("#viewport").innerHTML = `<div style="padding:56px 24px;text-align:center;color:var(--text-tertiary)">No albums match the current filter.</div>`;
@@ -802,9 +995,12 @@ function renderAlbumsGrid() {
     const health = albumHealthBadge(a);
     const seed = `${a.artist || ""}-${a.title || ""}`;
     return `
-      <button class="album-card" data-open-album="${a.id}">
+      <div class="album-card" role="button" tabindex="0" data-open-album="${a.id}">
         <div class="album-cover-wrap">
           ${renderCoverHTML(a.cover_hash, seed)}
+          <button type="button" class="album-more-btn" data-album-menu="${a.id}" title="Album actions" aria-label="Album actions">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+          </button>
           <span class="album-badge"><i class="chip-dot" style="background:${health.dot}"></i>${esc(health.label)}</span>
         </div>
         <div class="album-title" title="${esc(a.title)}">${esc(a.title)}</div>
@@ -813,18 +1009,40 @@ function renderAlbumsGrid() {
           <span>${esc(formatAlbumFormat(a.bit_depth, a.sample_rate))}</span>
           <span>${esc(a.year || `${a.track_count} trk`)}</span>
         </div>
-      </button>`;
+      </div>`;
   }).join("");
 
   const vp = $("#viewport");
   vp.innerHTML = `<div class="albums-wrap"><div class="albums-grid">${cards}</div></div>`;
   attachCoverFallbacks(vp);
-  vp.querySelectorAll("[data-open-album]").forEach((btn) => {
-    btn.onclick = () => openAlbumById(btn.dataset.openAlbum);
+  vp.querySelectorAll("[data-open-album]").forEach((card) => {
+    card.onclick = () => openAlbumById(card.dataset.openAlbum);
+    card.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openAlbumById(card.dataset.openAlbum);
+      }
+    };
+    card.oncontextmenu = (e) => {
+      e.preventDefault();
+      openAlbumContextMenu(findAlbumById(card.dataset.openAlbum), { x: e.clientX, y: e.clientY });
+    };
+  });
+  vp.querySelectorAll("[data-album-menu]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const aid = Number(btn.dataset.albumMenu);
+      if (state.ctxMenuAlbumId === aid && !$("#album-ctx-menu").hidden) {
+        closeAlbumContextMenu();
+      } else {
+        openAlbumContextMenu(findAlbumById(aid), { anchorEl: btn });
+      }
+    };
   });
 }
 
 function renderAlbumsList() {
+  closeAlbumContextMenu();
   detachVirtualScroll();
   const vp = $("#viewport");
   vp.scrollTop = 0;
@@ -851,6 +1069,11 @@ function renderAlbumsList() {
         <td class="mono" style="color:var(--text-tertiary)">${esc(a.year || "—")}</td>
         <td class="right mono" style="color:var(--text-secondary)">${trkCount}</td>
         <td class="right"><span class="chip ${health.cls}"><i class="chip-dot"></i>${esc(health.label)}</span></td>
+        <td class="right">
+          <button type="button" class="album-row-more-btn" data-album-menu="${a.id}" title="Album actions" aria-label="Album actions">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+          </button>
+        </td>
       </tr>`;
   }).join("");
 
@@ -865,6 +1088,7 @@ function renderAlbumsList() {
           <th class="${sortedCls("year")}" style="width:78px" data-album-sort="year">Year${sortMark("year")}</th>
           <th class="right ${sortedCls("tracks")}" style="width:82px" data-album-sort="tracks">Tracks${sortMark("tracks")}</th>
           <th class="right ${sortedCls("flagged")}" style="width:148px" data-album-sort="flagged">Verdict${sortMark("flagged")}</th>
+          <th style="width:44px"></th>
         </tr>
       </thead>
       <tbody>${rowsHTML}</tbody>
@@ -875,10 +1099,26 @@ function renderAlbumsList() {
   });
   vp.querySelectorAll("[data-open-album]").forEach((row) => {
     row.onclick = () => openAlbumById(row.dataset.openAlbum);
+    row.oncontextmenu = (e) => {
+      e.preventDefault();
+      openAlbumContextMenu(findAlbumById(row.dataset.openAlbum), { x: e.clientX, y: e.clientY });
+    };
+  });
+  vp.querySelectorAll("[data-album-menu]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const aid = Number(btn.dataset.albumMenu);
+      if (state.ctxMenuAlbumId === aid && !$("#album-ctx-menu").hidden) {
+        closeAlbumContextMenu();
+      } else {
+        openAlbumContextMenu(findAlbumById(aid), { anchorEl: btn });
+      }
+    };
   });
 }
 
 function renderAlbumDetail() {
+  closeAlbumContextMenu();
   const alb = state.activeAlbum;
   if (!alb) return;
   const bad = Number(alb.flagged_count || 0);
@@ -908,6 +1148,7 @@ function renderAlbumDetail() {
         <button class="btn-secondary" id="btn-alb-pdf">Generate PDF Report</button>
         <button class="btn-ghost" id="btn-alb-pdf-custom">Save PDF to folder…</button>
         <button class="btn-ghost" id="btn-alb-rescan">Re-verify album</button>
+        <button class="btn-ghost btn-ghost-danger" id="btn-alb-remove">Remove from library</button>
       </div>
     </section>`;
 
@@ -930,6 +1171,7 @@ function renderAlbumDetail() {
     if (res.ok) showToast(`Queued "${alb.title}" for re-verification`);
     else showToast(res.error || "Could not re-verify album");
   };
+  $("#btn-alb-remove").onclick = () => openRemoveAlbumModal(alb);
 }
 
 /* ==========================================================================
@@ -1140,8 +1382,8 @@ function renderQuickDrop() {
         <div class="drop-title">Drop a .flac file, album, or multi-album folder here</div>
         <div class="drop-sub">One-off audit only · does not index your library · leaves source files untouched</div>
         <div class="drop-actions">
-          <button class="btn-primary" id="btn-drop-browse-dir">Browse folder…</button>
-          <button class="btn-secondary" id="btn-drop-browse-file">Browse .flac…</button>
+          <button class="btn-primary" id="btn-drop-browse-dir">Select folder…</button>
+          <button class="btn-secondary" id="btn-drop-browse-file">Select .flac…</button>
         </div>
       </div>
 
@@ -2372,16 +2614,39 @@ function bindStaticEvents() {
     if (!res.ok) showToast(res.error || "Could not open Explorer");
   };
 
-  $("#btn-export-csv").onclick = async () => {
-    if (!api()) return;
-    const viewKey = state.smartFilter || (state.view === "needs_review" ? "needs_review" : "all");
-    const res = await api().export_tracks(
-      "csv", viewKey, state.view === "album_detail" ? state.albumId : null,
-      state.rootFilter, state.pill, state.search, null
-    );
-    if (res && res.ok) showToast(`Exported ${res.count} rows to CSV`);
-    else if (res && !res.cancelled) showToast(res.error || "Export failed");
+  $("#btn-export").onclick = (e) => {
+    e.stopPropagation();
+    toggleExportPopover();
   };
+  $$("#export-popover [data-export-fmt]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      runTrackExport(btn.dataset.exportFmt);
+    };
+  });
+
+  // Remove Album confirmation modal
+  $("#btn-close-remove-album").onclick = closeRemoveAlbumModal;
+  $("#btn-cancel-remove-album").onclick = closeRemoveAlbumModal;
+  $("#remove-album-modal").onclick = (e) => {
+    if (e.target.id === "remove-album-modal") closeRemoveAlbumModal();
+  };
+  $("#btn-confirm-remove-album").onclick = confirmRemoveAlbum;
+
+  // Dismiss floating popovers / context menus on outside click, scroll, or resize
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#export-menu-wrap")) closeExportPopover();
+    if (!e.target.closest("#album-ctx-menu") && !e.target.closest("[data-album-menu]")) {
+      closeAlbumContextMenu();
+    }
+  });
+  window.addEventListener("resize", () => {
+    closeAlbumContextMenu();
+    closeExportPopover();
+  });
+  $("#viewport").addEventListener("scroll", () => {
+    closeAlbumContextMenu();
+  }, { passive: true });
 
   $("#idx-btn").onclick = async (e) => {
     e.stopPropagation();
@@ -2449,7 +2714,10 @@ function bindStaticEvents() {
       return;
     }
     if (e.key === "Escape") {
-      if ($("#spec-modal").classList.contains("open")) closeSpectrogramLightbox();
+      if (!$("#album-ctx-menu").hidden) closeAlbumContextMenu();
+      else if (!$("#export-popover").hidden) closeExportPopover();
+      else if ($("#remove-album-modal").classList.contains("open")) closeRemoveAlbumModal();
+      else if ($("#spec-modal").classList.contains("open")) closeSpectrogramLightbox();
       else if ($("#activity-modal").classList.contains("open")) closeScanActivityModal();
       else if ($("#add-root-modal").classList.contains("open")) closeAddRootModal();
       else if ($("#settings-modal").classList.contains("open")) closeSettings();

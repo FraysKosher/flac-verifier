@@ -487,6 +487,83 @@ class TestGuiV3Headless(unittest.TestCase):
         self.assertEqual(info["skipped"], "unsupported_platform")
         self.assertFalse(inst["ok"])
 
+    def test_remove_album_api_prunes_orphan_covers_and_preserves_disk_files(self) -> None:
+        """FlacVerifierApi.remove_album removes Quick Drop and root albums from the
+        index, prunes orphaned cached covers, and never deletes audio files on disk."""
+        qd_dir = os.path.join(self.tmp, "QuickDropSingle")
+        root_dir = os.path.join(self.tmp, "LibraryRoot")
+        root_alb_dir = os.path.join(root_dir, "RootAlbum")
+        os.makedirs(qd_dir, exist_ok=True)
+        os.makedirs(root_alb_dir, exist_ok=True)
+        os.makedirs(self.api.covers_dir, exist_ok=True)
+
+        qd_flac = os.path.join(qd_dir, "01.flac")
+        root_flac = os.path.join(root_alb_dir, "01.flac")
+        with open(qd_flac, "wb") as fh:
+            fh.write(b"fLaC" + b"\x00" * 32)
+        with open(root_flac, "wb") as fh:
+            fh.write(b"fLaC" + b"\x00" * 32)
+
+        cover_qd_hash = "aa" * 12
+        cover_root_hash = "bb" * 12
+        cover_qd_path = os.path.join(self.api.covers_dir, f"{cover_qd_hash}.webp")
+        cover_root_path = os.path.join(self.api.covers_dir, f"{cover_root_hash}.webp")
+        with open(cover_qd_path, "wb") as fh:
+            fh.write(b"RIFF\x00\x00\x00\x00WEBP")
+        with open(cover_root_path, "wb") as fh:
+            fh.write(b"RIFF\x00\x00\x00\x00WEBP")
+
+        root = self.api.db.add_root(root_dir, label="Studio NAS")
+        qd_res = {
+            "archivo": qd_flac,
+            "veredicto": "GENUINE LOSSLESS",
+            "puntuacion": 0.94,
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16, "duracion": 120.0},
+            "esp": {"techo_hz": 22050},
+            "bdi": {"aplica": False},
+            "md5": {"estado": "match"},
+        }
+        root_res = {
+            "archivo": root_flac,
+            "veredicto": "TRANSCODE / FAKE",
+            "puntuacion": 0.12,
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16, "duracion": 180.0},
+            "esp": {"techo_hz": 16000, "corte_artificial": True},
+            "bdi": {"aplica": False},
+            "md5": {"estado": "match"},
+        }
+        qd_alb = self.api.db.upsert_album_results(
+            qd_dir, [qd_res], "17.3", root_id=None, cover_hash=cover_qd_hash, read_tags=False
+        )
+        root_alb = self.api.db.upsert_album_results(
+            root_alb_dir, [root_res], "17.3", root_id=int(root["id"]), cover_hash=cover_root_hash, read_tags=False
+        )
+        qd_id = int(qd_alb["id"])
+        root_alb_id = int(root_alb["id"])
+
+        # Remove Quick Drop album: prunes its orphan cover, preserves other cover & disk files
+        out1 = self.api.remove_album(qd_id)
+        self.assertTrue(out1["ok"])
+        self.assertEqual(out1["counts"]["albums"], 1)
+        self.assertEqual(out1["counts"]["tracks"], 1)
+        self.assertFalse(os.path.exists(cover_qd_path))
+        self.assertTrue(os.path.isfile(cover_root_path))
+        self.assertTrue(os.path.isfile(qd_flac))
+
+        # Remove root-linked album: prunes second cover, keeps root entry & disk files
+        out2 = self.api.remove_album(root_alb_id)
+        self.assertTrue(out2["ok"])
+        self.assertEqual(out2["counts"]["albums"], 0)
+        self.assertEqual(out2["counts"]["tracks"], 0)
+        self.assertEqual(len(out2["roots"]), 1)
+        self.assertEqual(int(out2["roots"][0]["album_count"]), 0)
+        self.assertFalse(os.path.exists(cover_root_path))
+        self.assertTrue(os.path.isfile(root_flac))
+
+        # Non-existent album id returns ok=False
+        out3 = self.api.remove_album(999999)
+        self.assertFalse(out3["ok"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

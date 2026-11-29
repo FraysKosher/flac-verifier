@@ -145,10 +145,24 @@
         <span class="kbd">Ctrl K</span>
       </div>
 
-      <button class="btn-secondary" id="btn-export-csv" title="Export current view as CSV">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 19h16"/></svg>
-        <span>Export</span>
-      </button>
+      <div class="export-menu-wrap" id="export-menu-wrap">
+        <button class="btn-secondary" id="btn-export" title="Export library audit results to CSV or JSON" aria-haspopup="menu" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 19h16"/></svg>
+          <span>Export</span>
+          <svg class="btn-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <div class="popover-menu export-popover" id="export-popover" role="menu" hidden>
+          <div class="popover-head">Export current audit view</div>
+          <button type="button" class="popover-item" role="menuitem" data-export-fmt="csv">
+            <span class="popover-item-title">CSV spreadsheet (.csv)</span>
+            <span class="popover-item-sub">Verdicts, scores, MD5 &amp; forensic telemetry</span>
+          </button>
+          <button type="button" class="popover-item" role="menuitem" data-export-fmt="json">
+            <span class="popover-item-title">JSON report (.json)</span>
+            <span class="popover-item-sub">Structured verdicts, scores, MD5 &amp; full telemetry</span>
+          </button>
+        </div>
+      </div>
 
       <button class="icon-btn" id="btn-settings" title="Settings & Updates">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
@@ -462,6 +476,36 @@
     <div class="drop-scrim-sub">One-off audit only — does not index your full library · supports .flac files, albums, or folders</div>
   </div>
 </div>
+
+<!-- ======================= REMOVE ALBUM CONFIRMATION MODAL ======================= -->
+<div class="modal-backdrop modal-center" id="remove-album-modal">
+  <div class="cmd-box confirm-box">
+    <div class="settings-head">
+      <span>Remove album from library</span>
+      <button class="icon-btn" id="btn-close-remove-album" title="Close (Esc)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="settings-body">
+      <div class="confirm-album-target">
+        <div class="confirm-album-title" id="rem-album-title"></div>
+        <div class="confirm-album-artist" id="rem-album-artist"></div>
+      </div>
+      <p class="confirm-copy">
+        This only removes the album from the FLAC Verifier library index.
+        Your audio files on disk will not be deleted.
+      </p>
+      <div class="confirm-root-note" id="rem-album-root-note" hidden></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn-secondary" id="btn-cancel-remove-album">Cancel</button>
+      <button class="btn-danger" id="btn-confirm-remove-album">Remove from library</button>
+    </div>
+  </div>
+</div>
+
+<!-- Album context menu (Grid / List right-click & overflow button) -->
+<div class="popover-menu ctx-menu" id="album-ctx-menu" role="menu" hidden></div>
 
 <div class="toast" id="toast"></div>
 <div class="tooltip-float" id="tooltip-float" hidden></div>

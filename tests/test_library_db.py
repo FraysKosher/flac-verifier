@@ -576,6 +576,61 @@ class TestLibraryDB(unittest.TestCase):
         self.assertNotIn("._01 - Real.flac", names)
         self.assertEqual(ldb.discover_albums(ad_stub), [])
 
+    def test_remove_album_deletes_index_entries_only_for_quick_drop_and_root_albums(self) -> None:
+        """remove_album removes Quick Drop (root_id=NULL) and root-linked albums
+        and their tracks atomically without deleting audio files on disk."""
+        qd_dir = os.path.join(self.tmp, "QuickDropAlbum")
+        root_dir = os.path.join(self.tmp, "ConnectedRoot")
+        root_alb_dir = os.path.join(root_dir, "RootAlbum")
+        os.makedirs(qd_dir, exist_ok=True)
+        os.makedirs(root_alb_dir, exist_ok=True)
+
+        qd_flac = os.path.join(qd_dir, "01.flac")
+        root_flac = os.path.join(root_alb_dir, "01.flac")
+        with open(qd_flac, "wb") as fh:
+            fh.write(b"fLaC" + b"\x00" * 32)
+        with open(root_flac, "wb") as fh:
+            fh.write(b"fLaC" + b"\x00" * 32)
+
+        root = self.db.add_root(root_dir, label="NAS Music")
+        qd_alb = self.db.upsert_album_results(
+            qd_dir,
+            [_make_result(qd_dir, "01.flac", verdict="GENUINE LOSSLESS", score=0.95)],
+            "17.3",
+            root_id=None,
+            read_tags=False,
+        )
+        root_alb = self.db.upsert_album_results(
+            root_alb_dir,
+            [_make_result(root_alb_dir, "01.flac", verdict="TRANSCODE / FAKE", score=0.10)],
+            "17.3",
+            root_id=int(root["id"]),
+            read_tags=False,
+        )
+        qd_id = int(qd_alb["id"])
+        root_alb_id = int(root_alb["id"])
+
+        self.assertEqual(self.db.get_sidebar_counts()["albums"], 2)
+        self.assertEqual(self.db.get_sidebar_counts()["tracks"], 2)
+
+        # Remove Quick Drop album (root_id IS NULL)
+        self.assertTrue(self.db.remove_album(qd_id))
+        self.assertFalse(self.db.remove_album(qd_id))
+        self.assertIsNone(self.db.get_album(qd_id))
+        self.assertTrue(os.path.isfile(qd_flac))
+        self.assertEqual(self.db.get_sidebar_counts()["albums"], 1)
+        self.assertEqual(self.db.get_sidebar_counts()["tracks"], 1)
+
+        # Remove root-linked album; root folder stays configured, files stay on disk
+        self.assertTrue(self.db.remove_album(root_alb_id))
+        self.assertIsNone(self.db.get_album(root_alb_id))
+        self.assertTrue(os.path.isfile(root_flac))
+        self.assertEqual(self.db.get_sidebar_counts()["albums"], 0)
+        self.assertEqual(self.db.get_sidebar_counts()["tracks"], 0)
+        roots = self.db.list_roots()
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(int(roots[0]["album_count"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

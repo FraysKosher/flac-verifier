@@ -971,6 +971,23 @@ class LibraryDB:
                 self._conn.execute("ROLLBACK")
                 raise
 
+    def remove_album(self, album_id: int) -> bool:
+        """Removes a single album and its tracks from the SQLite index only.
+
+        Never touches or deletes audio files on disk.
+        """
+        aid = int(album_id)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute("DELETE FROM tracks WHERE album_id = ?", (aid,))
+                cur = self._conn.execute("DELETE FROM albums WHERE id = ?", (aid,))
+                self._conn.execute("COMMIT")
+                return cur.rowcount > 0
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
     def touch_root_scanned(self, root_id: int) -> None:
         now = utc_now_iso()
         with self._lock:
