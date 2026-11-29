@@ -28,7 +28,7 @@ file is genuine lossless or a lossy transcode. Architecture is deliberately flat
 ## Commands
 
 ```bash
-.venv/Scripts/python.exe -m unittest discover -s tests        # ~514 tests; run this first
+.venv/Scripts/python.exe -m unittest discover -s tests        # ~515 tests; run this first
 .venv/Scripts/python.exe -m unittest tests.test_veredictos     # one module
 FLAC_VERIFIER_SIN_GUI=1 python -m unittest discover -s tests   # no desktop (skips Tk tests)
 python build.py --release-assets                               # package .exe, portable ZIP & Inno Setup
@@ -84,5 +84,5 @@ time. Python is 3.10.11 in `.venv`; CI also runs 3.12 on Ubuntu and Windows.
 
 ## Known doc drift (trust the code, not the doc)
 
-- The suite is **514 tests**, app version is **`3.0.1`**, and `ENGINE_VERSION = "17.3"`;
+- The suite is **515 tests**, app version is **`3.0.1`**, and `ENGINE_VERSION = "17.3"`;
   `README.md` and `CONTRIBUTING.md` agree. Keep the number you touch in sync.

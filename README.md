@@ -7,7 +7,7 @@
 [![CI](https://github.com/FraysKosher/flac-verifier/actions/workflows/ci.yml/badge.svg)](https://github.com/FraysKosher/flac-verifier/actions/workflows/ci.yml)
 [![Version: 3.0.1](https://img.shields.io/badge/version-3.0.1-blue)](CHANGELOG.md)
 [![License: AGPL v3+](https://img.shields.io/badge/license-AGPL_v3%2B-blue)](LICENSE)
-[![Tests: 514](https://img.shields.io/badge/tests-514-brightgreen)](#tests--building)
+[![Tests: 515](https://img.shields.io/badge/tests-515-brightgreen)](#tests--building)
 
 **FLAC VERIFIER** is a free, open-source **fake FLAC detector** and lossless
 audio verifier (Windows desktop studio + [local browser web app](https://frayskosher.github.io/flac-verifier/)
@@ -261,7 +261,7 @@ FLAC VERIFIER/
 ├── comprobar_ejecutable.py   12-check verification suite for the frozen .exe
 ├── pyproject.toml            PEP 621 metadata & uv / pipx console scripts
 ├── docs/                     technical reference, design system, validation & screenshots
-└── tests/                    514 unit tests (stdlib unittest, synthetic fixtures)
+└── tests/                    515 unit tests (stdlib unittest, synthetic fixtures)
 ```
 
 Visual identity assets live in `Logo/` (`logo_flac_verifier.png`,
@@ -272,7 +272,7 @@ Visual identity assets live in `Logo/` (`logo_flac_verifier.png`,
 ## Tests & building
 
 ```bash
-# Run the full 514-test suite (no external audio files needed)
+# Run the full 515-test suite (no external audio files needed)
 python -m unittest discover -s tests
 
 # Skip Tk GUI tests in headless environments

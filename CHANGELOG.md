@@ -45,12 +45,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   library` button in Album Detail — always behind an explicit confirmation
   dialog stating that audio files on disk are never deleted (with a rescan note
   for albums under connected Library Folders).
-- **13 new regression unit tests** (`test_scan_manager.py`, `test_gui_v3.py`,
+- **14 new regression unit tests** (`test_scan_manager.py`, `test_gui_v3.py`,
   `test_library_db.py`, `test_blindaje.py`, `test_empaquetado.py`,
   `test_estructura.py`, `test_informe_pdf.py`), bringing the suite from **501**
-  to **514 tests**.
+  to **515 tests**.
 
 ### Changed
+
+- **High-resolution `720×320` interactive spectrogram, HiDPI Canvas & cancelable next-track prefetch (`_motor_espectral.py`, `spectrogram_bridge.py`, `gui_v3.py`, `ui_v3/spectrogram.js`, `ui_v3/app.js`)**:
+  upgraded the v3.0 Inspector and Lightbox spectrogram grid from `256×160` to
+  `720×320` (`PNG_FULLTRACK_COLS × PNG_FULLTRACK_ROWS`, `FVSP02` `.specz` cache
+  with graceful offline `FVSP01` fallback and fast `zlib level=1` compression)
+  for pixel-for-pixel parity with the PDF PNG, optimized
+  `_FullTrackSpectrogramAccumulator` to slice only target FFT windows directly
+  into FFT buffers (skipping unused regions of streaming blocks), switched
+  `ui_v3/spectrogram.js` to HiDPI `devicePixelRatio` sizing with a cached
+  offscreen Magma raster and `imageSmoothingQuality = "high"`, and added
+  debounced cancelable prefetch for the next album track.
 
 - **Clearer topbar Export menu & native English Quick Drop labels (`ui_v3/`, `web/index.html`)**:
   turned the topbar `Export` button into a popover menu (`Export current audit
