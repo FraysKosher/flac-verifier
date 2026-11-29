@@ -5,6 +5,31 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.2] - 2026-11-29
+
+### Fixed
+
+- **WebAssembly / Pyodide `reduceat` compatibility (`_motor_espectral.py`, fixes #18, credit to `@melo-foundation`):**
+  switched `np.maximum.reduceat` bin-edge arrays from `dtype=np.int64` to
+  `dtype=np.intp` so 32-bit `wasm32` Pyodide builds no longer raise `TypeError`
+  on safe index casting and degrade every web verdict to `INDETERMINATE`
+  (desktop 64-bit output is byte-identical; `ENGINE_VERSION` remains `"17.3"`).
+- **Windows auto-updater `.NET Framework` `KeyError: 'master'` shutdown race (`gui_v3.py`, `updater.py`):**
+  made `pywebview`'s WinForms `BrowserForm.on_close` idempotent so duplicate
+  `WM_CLOSE` / `FormClosed` callbacks never raise `KeyError: 'master'`, updated
+  `FlacVerifierApi.install_update()` to stop workers and close SQLite before
+  launching setup, and added PID-wait + `/CLOSEAPPLICATIONS` handling in
+  `updater.launch_installer()` so Inno Setup replaces files cleanly without
+  colliding with the exiting desktop process.
+- **Windows TLS `CERTIFICATE_VERIFY_FAILED` fallback (`updater.py`):**
+  added a strict Windows `WinHTTP` (Schannel/CryptoAPI) fallback when OpenSSL
+  raises `SSLCertVerificationError` on systems missing cached root CAs,
+  preserving full certificate/hostname verification, per-redirect GitHub host
+  allowlist checks, and mandatory `SHA-256` verification with zero new runtime
+  dependencies.
+- **5 new regression unit tests** (`test_updater.py`, `test_gui_v3.py`,
+  `test_estructura.py`), bringing the suite from **515** to **520 tests**.
+
 ## [3.0.1] - 2026-11-28
 
 ### Added

@@ -3,7 +3,7 @@
 ; Preserves %APPDATA%\FLAC Verifier\library.db across upgrades and silent auto-updates.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.0.1"
+  #define MyAppVersion "3.0.2"
 #endif
 
 #define MyAppName "FLAC Verifier"
