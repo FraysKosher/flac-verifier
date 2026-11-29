@@ -38,12 +38,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prefix and the `00 05 16 07` magic header (`_is_appledouble_stub`) without
   hiding genuine corrupt `.flac` files, and disables the Windows `.exe`
   auto-updater when `sys.platform == "darwin"`.
-- **10 new regression unit tests** (`test_scan_manager.py`, `test_gui_v3.py`,
+- **11 new regression unit tests** (`test_scan_manager.py`, `test_gui_v3.py`,
   `test_library_db.py`, `test_blindaje.py`, `test_empaquetado.py`,
-  `test_estructura.py`), bringing the suite from **501** to **511 tests**.
+  `test_estructura.py`, `test_informe_pdf.py`), bringing the suite from **501**
+  to **512 tests**.
 
 ### Changed
 
+- **Unified full-track `-130..0 dBFS` Magma PNG spectrogram for PDF / CLI / Web (`_motor_espectral.py`, `motor_flac.py`, `spectrogram_bridge.py`)**:
+  PNG spectrograms embedded in PDF reports and exported via CLI (`--pdf` /
+  `--png`) or the browser web app now render the same full-track `00:00`–`MM:SS`
+  timeline, absolute `[-130, 0] dBFS` scale (no peak normalization), and Magma
+  palette as the Desktop v3.0 interactive Canvas Lightbox, sharing a single
+  streaming `_FullTrackSpectrogramAccumulator` with bounded memory and updating
+  `render_fingerprint()` so stale `-80 dB` cached PNGs refresh automatically
+  without changing `ENGINE_VERSION` (`17.3`) or any forensic measurement.
 - **Smooth real-time track-by-track scan progress (`scan_manager.py`, `gui_v3.py`, `ui_v3/`)**:
   tracks global `tracks_done / tracks_total` and `progress_pct` across queued
   albums, emits immediate start and per-track updates (bypassing throttle on
