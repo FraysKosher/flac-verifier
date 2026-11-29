@@ -179,6 +179,7 @@ function renderWarnings() {
 }
 
 const rowFile = (r) => r.result.archivo || r.relPath.slice(r.relPath.lastIndexOf('/') + 1);
+const naturalCmp = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
 const multiAlbum = () => new Set([...state.rows.values()].map((r) => r.album)).size > 1
   || state.albums.length > 1;
 
@@ -214,7 +215,10 @@ function renderTable() {
   }
   const body = $('rows'); body.replaceChildren();
   let shown = 0;
-  for (const r of state.rows.values()) {
+  const ordered = [...state.rows.values()].sort(
+    (a, b) => naturalCmp(a.album, b.album) || naturalCmp(rowFile(a), rowFile(b)) || naturalCmp(a.relPath, b.relPath),
+  );
+  for (const r of ordered) {
     const e = r.result;
     if (!matchesFilter(e, state.filter)) continue;
     shown += 1;
