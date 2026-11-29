@@ -161,9 +161,11 @@ def apply_dwm_titlebar(mode: str, hwnd: int | None = None) -> bool:
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "theme": "dark",
+    "startup_view": "auto",
     "workers": 0,
     "pdf_dest_mode": "album",
     "custom_pdf_dir": "",
+    "quick_drop_pdf": False,
     "offline_mode": False,
     "albums_view": "grid",
     "albums_sort": "artist",
@@ -173,6 +175,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 _VALID_ALBUM_SORTS = frozenset(("artist", "title", "flagged", "year", "format", "tracks", "recent"))
+_VALID_STARTUP_VIEWS = frozenset(("auto", "drop", "albums"))
 
 
 def v3_settings_path(data_dir: str | None = None) -> str:
@@ -191,12 +194,16 @@ def load_v3_settings(data_dir: str | None = None) -> dict[str, Any]:
         if isinstance(raw, dict):
             if raw.get("theme") in ("dark", "light"):
                 settings["theme"] = raw["theme"]
+            if raw.get("startup_view") in _VALID_STARTUP_VIEWS:
+                settings["startup_view"] = raw["startup_view"]
             if isinstance(raw.get("workers"), int) and 0 <= raw["workers"] <= 32:
                 settings["workers"] = raw["workers"]
             if raw.get("pdf_dest_mode") in ("album", "custom"):
                 settings["pdf_dest_mode"] = raw["pdf_dest_mode"]
             if isinstance(raw.get("custom_pdf_dir"), str):
                 settings["custom_pdf_dir"] = raw["custom_pdf_dir"]
+            if isinstance(raw.get("quick_drop_pdf"), bool):
+                settings["quick_drop_pdf"] = raw["quick_drop_pdf"]
             if isinstance(raw.get("offline_mode"), bool):
                 settings["offline_mode"] = raw["offline_mode"]
             if raw.get("albums_view") in ("grid", "list"):
@@ -223,13 +230,21 @@ def save_v3_settings(updates: dict[str, Any], data_dir: str | None = None) -> di
         val = updates[key]
         if key == "theme" and val in ("dark", "light"):
             current[key] = val
+        elif key == "startup_view" and val in _VALID_STARTUP_VIEWS:
+            current[key] = val
         elif key == "workers" and isinstance(val, int) and 0 <= val <= 32:
             current[key] = val
         elif key == "pdf_dest_mode" and val in ("album", "custom"):
             current[key] = val
         elif key == "custom_pdf_dir" and isinstance(val, str):
             current[key] = val.strip()
-        elif key in ("offline_mode", "library_pdf", "library_no_cache", "albums_sort_desc") and isinstance(val, bool):
+        elif key in (
+            "quick_drop_pdf",
+            "offline_mode",
+            "library_pdf",
+            "library_no_cache",
+            "albums_sort_desc",
+        ) and isinstance(val, bool):
             current[key] = val
         elif key == "albums_view" and val in ("grid", "list"):
             current[key] = val
@@ -341,11 +356,15 @@ class FlacVerifierApi:
 
     def push_event(self, payload: dict[str, Any]) -> None:
         """Forwards backend events to the WebView2 page (or test sink)."""
-        # Throttle high-frequency track_progress ticks so massive scans stay silky.
+        # Throttle high-frequency track_progress ticks so massive scans stay silky,
+        # while always delivering the first and final track ticks of each album.
         if payload.get("event") == "track_progress":
+            t_idx = int(payload.get("current_track_index") or 0)
+            t_tot = int(payload.get("current_track_total") or 0)
+            is_boundary = t_idx <= 1 or (t_tot > 0 and t_idx >= t_tot)
             now = time.monotonic()
             with self._push_lock:
-                if now - self._last_progress_push < 0.08:
+                if not is_boundary and (now - self._last_progress_push < 0.08):
                     return
                 self._last_progress_push = now
 
@@ -547,12 +566,19 @@ class FlacVerifierApi:
             self._spec_cancel_event = my_cancel
 
         result_payload = raw_result
-        if result_payload is None and track_id is not None:
-            track = self.db.get_track(int(track_id), include_raw=True)
+        cached_spec_path: str | None = None
+        file_size: int | None = None
+        file_mtime: float | None = None
+        if track_id is not None:
+            track = self.db.get_track(int(track_id), include_raw=result_payload is None)
             if track:
-                result_payload = track.get("raw_result")
+                if result_payload is None:
+                    result_payload = track.get("raw_result")
                 if not file_path:
                     file_path = str(track.get("file_path") or "")
+                cached_spec_path = track.get("spec_cache_path")
+                file_size = track.get("file_size")
+                file_mtime = track.get("file_mtime")
 
         payload = sb.get_interactive_spectrogram(
             file_path,
@@ -560,7 +586,20 @@ class FlacVerifierApi:
             cache_dir=self.specs_dir,
             use_cache=True,
             cancel_event=my_cancel,
+            cached_spec_path=cached_spec_path,
+            file_size=file_size,
+            file_mtime=file_mtime,
         )
+        if (
+            track_id is not None
+            and payload.get("ok")
+            and payload.get("cache_path")
+            and payload.get("cache_path") != cached_spec_path
+        ):
+            try:
+                self.db.update_track_spec_cache(int(track_id), str(payload["cache_path"]))
+            except Exception:
+                pass
         if request_id is not None:
             payload["request_id"] = int(request_id)
         return payload
@@ -584,11 +623,13 @@ class FlacVerifierApi:
 
         def _warm() -> None:
             try:
-                sb.get_interactive_spectrogram(
+                res = sb.get_interactive_spectrogram(
                     target,
                     cache_dir=self.specs_dir,
                     use_cache=True,
                 )
+                if track_id is not None and res.get("ok") and res.get("cache_path"):
+                    self.db.update_track_spec_cache(int(track_id), str(res["cache_path"]))
             except Exception:
                 pass
 
@@ -822,16 +863,27 @@ class FlacVerifierApi:
         workers: int = 0,
         no_cache: bool = False,
     ) -> dict[str, Any]:
+        clean_mode = "custom" if str(pdf_dest_mode) == "custom" else "album"
+        clean_dir = str(custom_pdf_dir or "").strip()
+        clean_workers = max(0, min(32, int(workers or 0)))
+        pref_updates: dict[str, Any] = {
+            "workers": clean_workers,
+            "pdf_dest_mode": clean_mode,
+            "quick_drop_pdf": bool(pdf),
+        }
+        if clean_dir or clean_mode == "custom":
+            pref_updates["custom_pdf_dir"] = clean_dir
+        self._settings = save_v3_settings(pref_updates, self.data_dir)
         try:
             info = self.scanner.start_quick_drop(
                 target_path,
                 pdf=bool(pdf),
-                pdf_dest_mode=pdf_dest_mode,
-                custom_pdf_dir=custom_pdf_dir or None,
-                workers=int(workers or 0),
+                pdf_dest_mode=clean_mode,
+                custom_pdf_dir=clean_dir or None,
+                workers=clean_workers,
                 no_cache=bool(no_cache),
             )
-            return {"ok": True, **info}
+            return {"ok": True, **info, "settings": dict(self._settings)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -846,6 +898,41 @@ class FlacVerifierApi:
             "added_albums": len(saved),
             "counts": self.db.get_sidebar_counts(),
         }
+
+    def generate_quick_drop_pdf(
+        self,
+        pdf_dest_mode: str = "album",
+        custom_pdf_dir: str = "",
+    ) -> dict[str, Any]:
+        """Generates PDF report(s) for the finished Quick Drop without re-scanning."""
+        clean_mode = "custom" if str(pdf_dest_mode) == "custom" else "album"
+        clean_dir = str(custom_pdf_dir or "").strip()
+        if clean_mode == "custom" and not clean_dir:
+            picked = self.pick_folder(str(self._settings.get("custom_pdf_dir") or ""))
+            if not picked.get("ok"):
+                return {"ok": False, "cancelled": True}
+            clean_dir = picked["path"]
+
+        pref_updates: dict[str, Any] = {"pdf_dest_mode": clean_mode}
+        if clean_dir:
+            pref_updates["custom_pdf_dir"] = clean_dir
+        self._settings = save_v3_settings(pref_updates, self.data_dir)
+        eff_workers = int(self._settings.get("workers") or 0)
+
+        def _worker() -> None:
+            res = self.scanner.generate_quick_drop_pdf(
+                pdf_dest_mode=clean_mode,
+                custom_pdf_dir=clean_dir or None,
+                workers=eff_workers,
+            )
+            self.push_event({
+                "lane": "pdf",
+                "event": "quick_drop_pdf_done",
+                **res,
+            })
+
+        threading.Thread(target=_worker, name="flac-quick-drop-pdf", daemon=True).start()
+        return {"ok": True, "started": True, "settings": dict(self._settings)}
 
     # ── Reports, export, OS integration ──────────────────────────────────────
 
@@ -979,6 +1066,13 @@ class FlacVerifierApi:
         return {"ok": True, "offline_mode": flag, "settings": dict(self._settings)}
 
     def check_updates(self, force: bool = False) -> dict[str, Any]:
+        if sys.platform == "darwin":
+            return {
+                "ok": True,
+                "available": False,
+                "skipped": "unsupported_platform",
+                "message": "Automatic Windows installer updates are disabled on macOS.",
+            }
         offline = bool(self._settings.get("offline_mode")) and not bool(force)
         info = updater_mod.check_for_update(
             app_main.VERSION,
@@ -990,6 +1084,11 @@ class FlacVerifierApi:
         return info
 
     def install_update(self) -> dict[str, Any]:
+        if sys.platform == "darwin":
+            return {
+                "ok": False,
+                "error": "Automatic Windows installer updates are disabled on macOS.",
+            }
         info = self._update_info
         if not info or not info.get("available"):
             return {"ok": False, "error": "No update is currently available"}
@@ -1184,7 +1283,7 @@ def main(
     def _on_loaded() -> None:
         apply_dwm_titlebar(settings.get("theme", "dark"))
         _bind_native_dnd(window, api)
-        if not settings.get("offline_mode", False):
+        if sys.platform != "darwin" and not settings.get("offline_mode", False):
             def _bg_check() -> None:
                 try:
                     api.check_updates(force=False)

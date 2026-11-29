@@ -243,6 +243,8 @@ class ScanManager:
         self._lib_total_albums = 0
         self._lib_done_albums = 0
         self._lib_skipped_albums = 0
+        self._lib_total_tracks = 0
+        self._lib_done_tracks = 0
         self._lib_current_album = ""
         self._lib_current_album_path = ""
         self._lib_current_track_file = ""
@@ -258,6 +260,10 @@ class ScanManager:
         self._drop_cancel = threading.Event()
         self._drop_state = "idle"   # idle | running | finished | cancelled | error
         self._drop_last_results: dict[str, list[dict[str, Any]]] = {}
+        self._drop_last_targets: list[tuple[str, str]] = []
+        self._drop_last_mode = "full"
+        self._drop_last_no_cache = False
+        self._drop_last_workers = 0
         self._drop_last_pdfs: list[str] = []
 
     def _emit(self, payload: dict[str, Any]) -> None:
@@ -280,6 +286,22 @@ class ScanManager:
                 }
                 for t in list(self._lib_queue)[:25]
             ]
+            tracks_total = int(self._lib_total_tracks)
+            tracks_done = min(int(self._lib_done_tracks), tracks_total) if tracks_total > 0 else int(self._lib_done_tracks)
+            if tracks_total > 0:
+                progress_pct = round(min(100.0, max(0.0, (tracks_done / tracks_total) * 100.0)), 1)
+            elif self._lib_total_albums > 0:
+                alb_frac = (
+                    self._lib_done_albums
+                    + (
+                        self._lib_current_track_idx / self._lib_current_track_total
+                        if self._lib_current_track_total > 0
+                        else 0.0
+                    )
+                ) / self._lib_total_albums
+                progress_pct = round(min(100.0, max(0.0, alb_frac * 100.0)), 1)
+            else:
+                progress_pct = 0.0
             return {
                 "state": self._lib_state,
                 "paused": not self._lib_pause_gate.is_set(),
@@ -287,6 +309,9 @@ class ScanManager:
                 "total_albums": self._lib_total_albums,
                 "done_albums": self._lib_done_albums,
                 "skipped_albums": self._lib_skipped_albums,
+                "tracks_done": tracks_done,
+                "tracks_total": tracks_total,
+                "progress_pct": progress_pct,
                 "current_album": self._lib_current_album,
                 "current_album_path": self._lib_current_album_path,
                 "current_track_file": self._lib_current_track_file,
@@ -559,20 +584,25 @@ class ScanManager:
                 self._lib_total_albums = 0
                 self._lib_done_albums = 0
                 self._lib_skipped_albums = 0
+                self._lib_total_tracks = 0
+                self._lib_done_tracks = 0
                 self._lib_touched_roots.clear()
                 self._lib_cancel.clear()
                 self._lib_pause_gate.set()
 
             existing_keys = {ldb.path_key(t.folder_path) for t in self._lib_queue}
             added = 0
+            added_tracks = 0
             for task in tasks:
                 tkey = ldb.path_key(task.folder_path)
                 if tkey not in existing_keys:
                     self._lib_queue.append(task)
                     existing_keys.add(tkey)
                     added += 1
+                    added_tracks += len(task.flac_files)
 
             self._lib_total_albums += added
+            self._lib_total_tracks += added_tracks
             self._lib_skipped_albums += skipped
             if root_id is not None:
                 self._lib_touched_roots.add(int(root_id))
@@ -681,17 +711,36 @@ class ScanManager:
                     base_cmd=self._base_cmd,
                 )
 
+                expected_tracks = len(task.flac_files)
+
                 def _on_start(ev: dict[str, Any]) -> None:
                     with self._lib_lock:
-                        self._lib_current_track_total = int(
-                            ev.get("total") or self._lib_current_track_total
-                        )
+                        actual_total = int(ev.get("total") or 0)
+                        if actual_total > 0 and actual_total != self._lib_current_track_total:
+                            delta = actual_total - self._lib_current_track_total
+                            self._lib_current_track_total = actual_total
+                            self._lib_total_tracks = max(
+                                self._lib_done_tracks,
+                                self._lib_total_tracks + delta,
+                            )
+                        elif actual_total > 0:
+                            self._lib_current_track_total = actual_total
                         if ev.get("workers"):
                             self._lib_active_workers = int(ev.get("workers") or self._lib_active_workers)
+                        status = self.library_status()
+                    self._emit({
+                        "lane": "library",
+                        "event": "track_progress",
+                        "file": self._lib_current_track_file,
+                        **status,
+                    })
 
                 def _on_track(ev: dict[str, Any]) -> None:
                     with self._lib_lock:
                         self._lib_current_track_idx += 1
+                        self._lib_done_tracks += 1
+                        if self._lib_done_tracks > self._lib_total_tracks:
+                            self._lib_total_tracks = self._lib_done_tracks
                         self._lib_current_track_file = str(ev.get("archivo") or "")
                         status = self.library_status()
                     self._emit({
@@ -731,6 +780,13 @@ class ScanManager:
                     album_row = None
 
                 with self._lib_lock:
+                    # Reconcile global track count if the engine skipped a file or exited early.
+                    album_expected = max(self._lib_current_track_total, expected_tracks)
+                    shortfall = max(0, album_expected - self._lib_current_track_idx)
+                    if shortfall > 0:
+                        self._lib_done_tracks += shortfall
+                        if self._lib_done_tracks > self._lib_total_tracks:
+                            self._lib_total_tracks = self._lib_done_tracks
                     self._lib_done_albums += 1
                     status = self.library_status()
                 self._emit({
@@ -808,6 +864,13 @@ class ScanManager:
             self._drop_cancel.clear()
             self._drop_state = "running"
             self._drop_last_results = {}
+            self._drop_last_targets = [
+                (t, os.path.dirname(t) if os.path.isfile(t) else t)
+                for t in album_targets
+            ]
+            self._drop_last_mode = mode
+            self._drop_last_no_cache = bool(no_cache)
+            self._drop_last_workers = int(workers or 0)
             self._drop_last_pdfs = []
             job = QuickDropJob(
                 target_path=norm_target,
@@ -1048,6 +1111,107 @@ class ScanManager:
         if res.pdf_paths:
             return {"ok": True, "pdf_path": res.pdf_paths[0], "warnings": res.warnings}
         err = res.warnings[0] if res.warnings else (res.errors[0] if res.errors else "PDF report was not generated")
+        return {"ok": False, "error": err}
+
+    def generate_quick_drop_pdf(
+        self,
+        *,
+        pdf_dest_mode: str = "album",
+        custom_pdf_dir: str | None = None,
+        workers: int = 0,
+    ) -> dict[str, Any]:
+        """Generates PDF report(s) for the last Quick Drop without full re-scanning.
+
+        Reuses in-memory results directly whenever spectrograms are already on
+        disk (or when `--no-cache` was used / the source path is no longer
+        accessible). Otherwise invokes the engine with `--pdf` and cache
+        enabled so `METRICS_HIT_NEEDS_PNG` reuses cached forensic metrics and
+        only hydrates the PNG spectrograms required for the report.
+        """
+        with self._drop_lock:
+            snapshot = {k: list(v) for k, v in self._drop_last_results.items()}
+            targets = list(self._drop_last_targets)
+            last_mode = self._drop_last_mode or "full"
+            last_no_cache = bool(self._drop_last_no_cache)
+            last_workers = int(workers or self._drop_last_workers or 0)
+
+        if not snapshot:
+            return {"ok": False, "error": "No Quick Drop results available to export"}
+
+        clean_out: str | None = None
+        if pdf_dest_mode == "custom":
+            clean_out = ldb.normalize_path(custom_pdf_dir or "")
+            if not clean_out:
+                return {"ok": False, "error": "Select a custom destination folder for the PDF report"}
+
+        ordered_pairs: list[tuple[str, list[dict[str, Any]]]] = []
+        used_folders: set[str] = set()
+        for target_path, album_folder in targets:
+            res_list = snapshot.get(album_folder)
+            if res_list and album_folder not in used_folders:
+                ordered_pairs.append((target_path, res_list))
+                used_folders.add(album_folder)
+        for album_folder, res_list in snapshot.items():
+            if res_list and album_folder not in used_folders:
+                ordered_pairs.append((album_folder, res_list))
+                used_folders.add(album_folder)
+
+        if not ordered_pairs:
+            return {"ok": False, "error": "No Quick Drop results available to export"}
+
+        import motor_flac
+
+        pdf_paths: list[str] = []
+        warnings: list[str] = []
+        errors: list[str] = []
+
+        for target_path, results in ordered_pairs:
+            has_all_pngs = all(
+                bool(r.get("error"))
+                or bool(
+                    (r.get("esp") or {}).get("espectrograma")
+                    and os.path.isfile(str((r.get("esp") or {}).get("espectrograma")))
+                )
+                for r in results
+            )
+            generated: str | None = None
+            if not has_all_pngs and not last_no_cache and os.path.exists(target_path):
+                sub_res = self.generate_album_pdf(
+                    target_path,
+                    output_dir=clean_out,
+                    workers=last_workers,
+                    mode=last_mode,
+                )
+                if sub_res.get("ok") and sub_res.get("pdf_path"):
+                    generated = str(sub_res["pdf_path"])
+                elif sub_res.get("warnings"):
+                    warnings.extend(str(w) for w in sub_res["warnings"])
+
+            if not generated:
+                report = motor_flac.generate_pdf_report(
+                    target_path,
+                    results,
+                    mode=last_mode,
+                    output_dir=clean_out,
+                )
+                if report.get("ok") and report.get("ruta"):
+                    generated = str(report["ruta"])
+                else:
+                    errors.append(str(report.get("error") or "PDF report was not generated"))
+
+            if generated:
+                pdf_paths.append(generated)
+
+        if pdf_paths:
+            with self._drop_lock:
+                self._drop_last_pdfs = list(pdf_paths)
+            return {
+                "ok": True,
+                "pdf_path": pdf_paths[0],
+                "pdf_paths": pdf_paths,
+                "warnings": warnings,
+            }
+        err = errors[0] if errors else (warnings[0] if warnings else "PDF report was not generated")
         return {"ok": False, "error": err}
 
     # ── Clean shutdown ───────────────────────────────────────────────────────

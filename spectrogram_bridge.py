@@ -65,6 +65,84 @@ def _grid_cache_key(
     return hashlib.sha256(token.encode("utf-8")).hexdigest()[:20]
 
 
+def _expected_root_hint(file_path: str) -> str:
+    """Extracts a concise drive or share root hint for offline error messages."""
+    norm = normalize_path(file_path)
+    if not norm:
+        return ""
+    if norm.startswith("\\\\"):
+        parts = [p for p in norm.lstrip("\\").split("\\") if p]
+        if len(parts) >= 2:
+            return f"\\\\{parts[0]}\\{parts[1]}"
+        return f"\\\\{parts[0]}" if parts else norm
+    drive, _tail = os.path.splitdrive(norm)
+    if drive:
+        return drive + "\\"
+    if norm.startswith("/"):
+        parts = [p for p in norm.split("/") if p]
+        if len(parts) >= 2 and parts[0] in ("Volumes", "mnt", "media"):
+            return f"/{parts[0]}/{parts[1]}"
+        return f"/{parts[0]}" if parts else "/"
+    return os.path.dirname(norm) or norm
+
+
+def _resolve_offline_cached_grid(
+    file_path: str,
+    *,
+    cache_root: str,
+    width: int,
+    height: int,
+    cached_spec_path: str | None = None,
+    file_size: int | None = None,
+    file_mtime: float | None = None,
+) -> dict[str, Any] | None:
+    """Attempts to load a previously cached `.specz` grid when the audio file is offline."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: str | None) -> None:
+        if not candidate:
+            return
+        norm_c = normalize_path(candidate)
+        if not norm_c or not norm_c.lower().endswith(".specz"):
+            return
+        ckey = path_key(norm_c)
+        if ckey not in seen:
+            seen.add(ckey)
+            candidates.append(norm_c)
+
+    if cached_spec_path:
+        raw_spec = str(cached_spec_path).strip()
+        if raw_spec.lower().endswith(".specz"):
+            _add(raw_spec)
+            base = os.path.basename(raw_spec)
+            if base and cache_root:
+                _add(os.path.join(cache_root, base))
+
+    if (
+        cache_root
+        and isinstance(file_size, (int, float))
+        and int(file_size) > 0
+        and isinstance(file_mtime, (int, float))
+        and float(file_mtime) > 0.0
+    ):
+        size_i = int(file_size)
+        mtime_f = float(file_mtime)
+        ns_candidates = (
+            int(round(mtime_f * 1_000_000_000)),
+            int(mtime_f) * 1_000_000_000,
+        )
+        for ns in ns_candidates:
+            key = _grid_cache_key(file_path, size_i, ns, width, height)
+            _add(os.path.join(cache_root, f"{key}.specz"))
+
+    for cand in candidates:
+        cached = _read_cached_grid(cand)
+        if cached is not None:
+            return cached
+    return None
+
+
 def _read_cached_grid(cache_path: str) -> dict[str, Any] | None:
     if not os.path.isfile(cache_path):
         return None
@@ -519,21 +597,55 @@ def get_interactive_spectrogram(
     height: int = GRID_HEIGHT,
     use_cache: bool = True,
     cancel_event: threading.Event | None = None,
+    cached_spec_path: str | None = None,
+    file_size: int | None = None,
+    file_mtime: float | None = None,
 ) -> dict[str, Any]:
     """Returns a Canvas-ready interactive spectrogram payload for `file_path`.
 
-    Uses zlib-compressed disk cache under `<data_dir>/specs/<key>.specz`.
+    Uses zlib-compressed disk cache under `<data_dir>/specs/<key>.specz`. When
+    the source audio file is offline (e.g. disconnected external drive or SMB
+    share), falls back to any persisted `.specz` cache before reporting an
+    offline error with the expected root path.
     """
     norm = normalize_path(file_path)
+    root = normalize_path(cache_dir) if cache_dir else default_specs_dir()
     if not norm or not os.path.isfile(norm):
-        return {"ok": False, "error": "Audio file is offline or no longer accessible"}
+        if norm and use_cache:
+            offline_cached = _resolve_offline_cached_grid(
+                norm,
+                cache_root=root,
+                width=width,
+                height=height,
+                cached_spec_path=cached_spec_path,
+                file_size=file_size,
+                file_mtime=file_mtime,
+            )
+            if offline_cached is not None:
+                grid_bytes = offline_cached.pop("grid_bytes")
+                offline_cached["ok"] = True
+                offline_cached["offline_cache"] = True
+                offline_cached["grid_b64"] = base64.b64encode(grid_bytes).decode("ascii")
+                offline_cached["markers"] = extract_forensic_markers(result)
+                return offline_cached
+        root_hint = _expected_root_hint(norm) if norm else ""
+        msg = (
+            f"Audio file is offline or no longer accessible ({root_hint})"
+            if root_hint
+            else "Audio file is offline or no longer accessible"
+        )
+        return {
+            "ok": False,
+            "offline": True,
+            "expected_root": root_hint,
+            "error": msg,
+        }
 
     cache_path: str | None = None
     if use_cache:
         try:
             st = os.stat(norm)
             key = _grid_cache_key(norm, int(st.st_size), int(st.st_mtime_ns), width, height)
-            root = normalize_path(cache_dir) if cache_dir else default_specs_dir()
             cache_path = os.path.join(root, f"{key}.specz")
             cached = _read_cached_grid(cache_path)
             if cached is not None:

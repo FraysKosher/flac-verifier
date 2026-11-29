@@ -1721,6 +1721,24 @@ def analyze_file_data(path, mode="full", seconds=None, save_png=False,
 #   { tipo: "inicio"|"resultado"|"informe"|"aviso"|"fin"|"error" }
 # (_sanitize and _json_line live above, next to the cache, which also uses them.)
 
+_APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
+
+
+def _is_appledouble_stub(path: str) -> bool:
+    """True when `path` is a macOS AppleDouble resource-fork sidecar (`._*`).
+
+    Requires both the `._` filename prefix and the 4-byte AppleDouble magic
+    (`00 05 16 07`) so genuine corrupt `.flac` files are never hidden.
+    """
+    if not os.path.basename(str(path)).startswith("._"):
+        return False
+    try:
+        with open(_normalize_path_fs(path), "rb") as fh:
+            return fh.read(4) == _APPLEDOUBLE_MAGIC
+    except OSError:
+        return False
+
+
 def natural_sort_key(path_or_name: str) -> tuple:
     """Natural sort key so numbered tracks ('1', '2', ..., '10', ..., '100')
     appear in numeric order rather than ASCII lexicographical order."""
@@ -1812,9 +1830,11 @@ def main_cli(argv: "list[str] | None" = None) -> int:
                   flush=True)
             return 1
         files = [
-            os.path.join(path, f)
+            full
             for f in sorted(entries, key=natural_sort_key)
             if f.lower().endswith(".flac")
+            for full in (os.path.join(path, f),)
+            if not _is_appledouble_stub(full)
         ]
     else:
         print(_json_line({"tipo": StreamEvent.ERROR.value, "mensaje": "Invalid path"}), flush=True)

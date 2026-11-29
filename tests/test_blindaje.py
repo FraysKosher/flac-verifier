@@ -415,6 +415,42 @@ class TestTransientIoRetry(unittest.TestCase):
         remaining = buf.flush_remaining()
         self.assertEqual([item[0] for item in remaining], [files[3], files[4]])
 
+    def test_appledouble_stub_filter_in_engine_cli_keeps_real_corrupt_flacs(self):
+        """Engine CLI ignores macOS AppleDouble `._*.flac` stubs (00 05 16 07)
+        while still reporting genuine corrupt `.flac` files."""
+        import contextlib
+        import io
+        import json
+        import shutil
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            real_dst = os.path.join(folder, "01 - Clean.flac")
+            shutil.copy2(self.fx["ok16"], real_dst)
+            ad_stub = os.path.join(folder, "._01 - Clean.flac")
+            with open(ad_stub, "wb") as fh:
+                fh.write(b"\x00\x05\x16\x07" + b"\x00" * 64)
+            corrupt_dot = os.path.join(folder, "._02 - Broken.flac")
+            with open(corrupt_dot, "wb") as fh:
+                fh.write(b"NOT_FLAC_AND_NOT_APPLEDOUBLE")
+
+            self.assertTrue(engine._is_appledouble_stub(ad_stub))
+            self.assertFalse(engine._is_appledouble_stub(real_dst))
+            self.assertFalse(engine._is_appledouble_stub(corrupt_dot))
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = engine.main_cli(["--path", folder, "--mode", "center", "--workers", "1", "--no-cache"])
+            self.assertEqual(rc, 0)
+            events = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+            start_ev = next(e for e in events if e.get("tipo") == "inicio")
+            results = [e for e in events if e.get("tipo") == "resultado"]
+            self.assertEqual(start_ev["total"], 2)
+            by_name = {r["archivo"]: r for r in results}
+            self.assertEqual(set(by_name.keys()), {"01 - Clean.flac", "._02 - Broken.flac"})
+            self.assertNotIn("error", by_name["01 - Clean.flac"])
+            self.assertIn("Not a valid FLAC signature", by_name["._02 - Broken.flac"]["error"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

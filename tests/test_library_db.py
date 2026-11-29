@@ -549,6 +549,33 @@ class TestLibraryDB(unittest.TestCase):
         alb = self.db.query_albums()[0]
         self.assertIn("Upscaled Hi-Res album quorum", alb["coherence_summary"])
 
+    def test_discover_albums_ignores_appledouble_stubs_only(self) -> None:
+        """AppleDouble `._*.flac` sidecars (magic 00 05 16 07) are ignored while
+        genuine or corrupt `.flac` files without AppleDouble magic remain visible."""
+        alb_dir = os.path.join(self.tmp, "AppleDoubleAlbum")
+        os.makedirs(alb_dir, exist_ok=True)
+        real_track = os.path.join(alb_dir, "01 - Real.flac")
+        ad_stub = os.path.join(alb_dir, "._01 - Real.flac")
+        corrupt_dot = os.path.join(alb_dir, "._02 - Corrupt.flac")
+        with open(real_track, "wb") as fh:
+            fh.write(b"fLaC" + b"\x00" * 32)
+        with open(ad_stub, "wb") as fh:
+            fh.write(b"\x00\x05\x16\x07" + b"\x00" * 64)
+        with open(corrupt_dot, "wb") as fh:
+            fh.write(b"JUNK_NOT_APPLEDOUBLE")
+
+        self.assertTrue(ldb._is_appledouble_stub(ad_stub))
+        self.assertFalse(ldb._is_appledouble_stub(real_track))
+        self.assertFalse(ldb._is_appledouble_stub(corrupt_dot))
+
+        discovered = ldb.discover_albums(alb_dir)
+        self.assertEqual(len(discovered), 1)
+        names = [os.path.basename(p) for p in discovered[0]["flac_files"]]
+        self.assertIn("01 - Real.flac", names)
+        self.assertIn("._02 - Corrupt.flac", names)
+        self.assertNotIn("._01 - Real.flac", names)
+        self.assertEqual(ldb.discover_albums(ad_stub), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

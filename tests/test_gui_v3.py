@@ -371,6 +371,122 @@ class TestGuiV3Headless(unittest.TestCase):
         markers_ok = sb.extract_forensic_markers(res_analog_96)
         self.assertFalse(any(m["kind"] == "hires_ceiling" for m in markers_ok), markers_ok)
 
+    def test_startup_view_quick_drop_persistence_and_post_scan_pdf_event(self) -> None:
+        # Default startup_view is "auto"; valid choices persist and invalid ones are ignored.
+        self.assertEqual(gui_v3.load_v3_settings(self.data_dir)["startup_view"], "auto")
+        self.api.save_preferences({"startup_view": "drop"})
+        self.assertEqual(gui_v3.load_v3_settings(self.data_dir)["startup_view"], "drop")
+        self.api.save_preferences({"startup_view": "invalid_mode"})
+        self.assertEqual(gui_v3.load_v3_settings(self.data_dir)["startup_view"], "drop")
+        self.api.save_preferences({"startup_view": "albums"})
+        self.assertEqual(gui_v3.load_v3_settings(self.data_dir)["startup_view"], "albums")
+
+        # start_quick_drop persists PDF destination, custom folder, workers, and toggle.
+        alb_dir = os.path.join(self.tmp, "QdPersist")
+        out_dir = os.path.join(self.tmp, "QdPdfOut")
+        os.makedirs(alb_dir, exist_ok=True)
+        flac = os.path.join(alb_dir, "01.flac")
+        sf.write(flac, fx.full_band_noise(sr=44100, dur=1.0, seed=7), 44100, subtype="PCM_16")
+
+        with mock.patch.object(
+            self.scanner,
+            "start_quick_drop",
+            return_value={"target_path": alb_dir, "album_count": 1, "pdf": False, "pdf_dest_mode": "custom"},
+        ):
+            started = self.api.start_quick_drop(
+                alb_dir,
+                pdf=False,
+                pdf_dest_mode="custom",
+                custom_pdf_dir=out_dir,
+                workers=4,
+            )
+        self.assertTrue(started["ok"])
+        reloaded = gui_v3.load_v3_settings(self.data_dir)
+        self.assertEqual(reloaded["workers"], 4)
+        self.assertEqual(reloaded["pdf_dest_mode"], "custom")
+        self.assertEqual(reloaded["custom_pdf_dir"], out_dir)
+        self.assertFalse(reloaded["quick_drop_pdf"])
+
+        # Post-scan generate_quick_drop_pdf pushes `quick_drop_pdf_done` event.
+        import threading
+
+        done_ev = threading.Event()
+        captured: list[dict] = []
+
+        def _sink(ev: dict) -> None:
+            captured.append(ev)
+            if ev.get("event") == "quick_drop_pdf_done":
+                done_ev.set()
+
+        self.api._event_sink = _sink
+        fake_pdf = os.path.join(out_dir, "QdPersist_flac_verifier_report.pdf")
+        with mock.patch.object(
+            self.scanner,
+            "generate_quick_drop_pdf",
+            return_value={"ok": True, "pdf_path": fake_pdf, "pdf_paths": [fake_pdf], "warnings": []},
+        ):
+            res = self.api.generate_quick_drop_pdf("custom", out_dir)
+            self.assertTrue(res["ok"])
+            self.assertTrue(done_ev.wait(timeout=5.0))
+        pdf_ev = next(e for e in captured if e.get("event") == "quick_drop_pdf_done")
+        self.assertTrue(pdf_ev["ok"])
+        self.assertEqual(pdf_ev["pdf_path"], fake_pdf)
+
+    def test_offline_spectrogram_via_api_persists_and_reuses_db_spec_cache(self) -> None:
+        alb_dir = os.path.join(self.tmp, "OfflineApiAlb")
+        os.makedirs(alb_dir, exist_ok=True)
+        flac = os.path.join(alb_dir, "01 - Offline.flac")
+        sf.write(flac, fx.full_band_noise(sr=44100, dur=1.2, seed=13), 44100, subtype="PCM_16")
+
+        alb = self.db.upsert_album_results(
+            alb_dir,
+            [{
+                "archivo": "01 - Offline.flac",
+                "ruta": flac,
+                "meta": {"sample_rate": 44100, "bits_per_sample": 16, "canales": 2},
+                "md5": {"estado": "match"},
+                "dr": 11.0,
+                "bdi": {"aplica": False},
+                "esp": {"techo_hz": 21400.0, "nyquist": 22050},
+                "score": 0.98,
+                "veredicto": "GENUINE LOSSLESS",
+                "problemas": [],
+                "notes": [],
+            }],
+            motor_flac.ENGINE_VERSION,
+            read_tags=False,
+        )
+        tid = self.db.query_tracks(album_id=alb["id"])[0]["id"]
+
+        online = self.api.get_spectrogram(flac, track_id=tid)
+        self.assertTrue(online["ok"], online)
+        tr_after = self.db.get_track(tid, include_raw=False)
+        self.assertTrue(tr_after["spec_cache_path"] and tr_after["spec_cache_path"].endswith(".specz"))
+
+        # Remove source audio to simulate disconnected drive/SMB share.
+        os.unlink(flac)
+        offline = self.api.get_spectrogram(flac, track_id=tid)
+        self.assertTrue(offline["ok"], offline)
+        self.assertTrue(offline.get("offline_cache"))
+        self.assertEqual(offline["grid_b64"], online["grid_b64"])
+
+    def test_updater_disabled_on_darwin_and_check_updates_signature_preserved(self) -> None:
+        import inspect
+
+        sig = inspect.signature(gui_v3.FlacVerifierApi.check_updates)
+        self.assertEqual(list(sig.parameters.keys()), ["self", "force"])
+        self.assertIs(sig.parameters["force"].default, False)
+
+        with mock.patch.object(gui_v3.sys, "platform", "darwin"), \
+             mock.patch.object(gui_v3.updater_mod, "check_for_update") as mocked_check:
+            info = self.api.check_updates(force=True)
+            inst = self.api.install_update()
+        mocked_check.assert_not_called()
+        self.assertTrue(info["ok"])
+        self.assertFalse(info["available"])
+        self.assertEqual(info["skipped"], "unsupported_platform")
+        self.assertFalse(inst["ok"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

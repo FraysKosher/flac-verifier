@@ -104,6 +104,22 @@ _TRACK_SORT_COLUMNS: dict[str, str] = {
 _DRIVE_PREFIX_RE = re.compile(r"^([a-zA-Z]):([\\/]|$)")
 _TRACK_NUM_RE = re.compile(r"^\s*(\d+)")
 _YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
+_APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
+
+
+def _is_appledouble_stub(path: str) -> bool:
+    """True when `path` is a macOS AppleDouble resource-fork sidecar (`._*`).
+
+    Requires both the `._` basename prefix and the 4-byte AppleDouble magic
+    (`00 05 16 07`) so genuine corrupt `.flac` files are never hidden.
+    """
+    if not os.path.basename(str(path)).startswith("._"):
+        return False
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(4) == _APPLEDOUBLE_MAGIC
+    except OSError:
+        return False
 
 
 def utc_now_iso() -> str:
@@ -229,7 +245,7 @@ def discover_albums(root_path: str) -> list[dict[str, Any]]:
     if not norm_root or not os.path.exists(norm_root):
         return []
     if os.path.isfile(norm_root):
-        if not norm_root.lower().endswith(".flac"):
+        if not norm_root.lower().endswith(".flac") or _is_appledouble_stub(norm_root):
             return []
         parent = normalize_path(os.path.dirname(norm_root))
         return [{
@@ -252,18 +268,21 @@ def discover_albums(root_path: str) -> list[dict[str, Any]]:
             ),
             key=natural_sort_key,
         )
-        flacs = sorted(
-            (name for name in filenames if name.lower().endswith(".flac")),
-            key=natural_sort_key,
-        )
-        if flacs:
-            folder_norm = normalize_path(current_root)
+        folder_norm = normalize_path(current_root)
+        flac_files = [
+            full
+            for name in sorted(
+                (n for n in filenames if n.lower().endswith(".flac")),
+                key=natural_sort_key,
+            )
+            for full in (normalize_path(os.path.join(folder_norm, name)),)
+            if not _is_appledouble_stub(full)
+        ]
+        if flac_files:
             albums.append({
                 "folder_path": folder_norm,
                 "folder_key": path_key(folder_norm),
-                "flac_files": [
-                    normalize_path(os.path.join(folder_norm, name)) for name in flacs
-                ],
+                "flac_files": flac_files,
             })
     return albums
 
@@ -1302,7 +1321,15 @@ class LibraryDB:
                             smart_tags_json = excluded.smart_tags_json,
                             evidence_json = excluded.evidence_json,
                             raw_result_json = excluded.raw_result_json,
-                            spec_cache_path = excluded.spec_cache_path,
+                            spec_cache_path = COALESCE(
+                                excluded.spec_cache_path,
+                                CASE
+                                    WHEN tracks.file_size = excluded.file_size
+                                         AND ABS(tracks.file_mtime - excluded.file_mtime) <= 1e-3
+                                    THEN tracks.spec_cache_path
+                                    ELSE NULL
+                                END
+                            ),
                             reviewed = excluded.reviewed,
                             reviewed_note = excluded.reviewed_note,
                             reviewed_at = excluded.reviewed_at,
@@ -1405,6 +1432,22 @@ class LibraryDB:
                     (cover_hash, album_id),
                 )
                 self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def update_track_spec_cache(self, track_id: int, spec_cache_path: str | None) -> bool:
+        """Persists the `.specz` cache path for offline spectrogram reuse."""
+        clean = normalize_path(spec_cache_path) if spec_cache_path else None
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    "UPDATE tracks SET spec_cache_path = ? WHERE id = ?",
+                    (clean, int(track_id)),
+                )
+                self._conn.execute("COMMIT")
+                return cur.rowcount > 0
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise

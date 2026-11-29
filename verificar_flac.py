@@ -270,9 +270,13 @@ def execute_analysis(path, mode="full", seconds=None, save_png=False, save_pdf=F
         except OSError as exc:
             print(f"  ❌ Could not list folder: {exc}")
             return
-        files = [os.path.join(path, f)
-                    for f in sorted(entries, key=engine.natural_sort_key)
-                    if f.lower().endswith(".flac")]
+        files = [
+            full
+            for f in sorted(entries, key=engine.natural_sort_key)
+            if f.lower().endswith(".flac")
+            for full in (os.path.join(path, f),)
+            if not engine._is_appledouble_stub(full)
+        ]
         if not files:
             print("  No .flac files found in that folder.")
             return

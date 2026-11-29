@@ -419,6 +419,121 @@ class TestScanManager(unittest.TestCase):
         finally:
             mgr.shutdown()
 
+    def test_library_track_by_track_global_progress_and_workers(self) -> None:
+        alb1 = os.path.join(self.tmp, "ProgAlb1")
+        alb2 = os.path.join(self.tmp, "ProgAlb2")
+        os.makedirs(alb1, exist_ok=True)
+        os.makedirs(alb2, exist_ok=True)
+        for name in ("01.flac", "02.flac", "03.flac"):
+            open(os.path.join(alb1, name), "wb").close()
+        for name in ("01.flac", "02.flac"):
+            open(os.path.join(alb2, name), "wb").close()
+
+        def fake_popen(cmd, **_kwargs):
+            target = cmd[cmd.index("--path") + 1]
+            flacs = sorted(f for f in os.listdir(target) if f.endswith(".flac"))
+            lines = [json.dumps({"tipo": "inicio", "total": len(flacs), "workers": 3})]
+            for fname in flacs:
+                lines.append(json.dumps({
+                    "tipo": "resultado",
+                    "archivo": fname,
+                    "ruta": os.path.join(target, fname),
+                    "veredicto": "GENUINE LOSSLESS",
+                    "score": 0.97,
+                    "meta": {"sample_rate": 44100, "bits_per_sample": 16, "canales": 2, "duracion": 5.0},
+                    "md5": {"estado": "match"},
+                    "dr": 10.0,
+                    "bdi": {"aplica": False},
+                    "esp": {"techo_hz": 21500.0, "nyquist": 22050},
+                    "problemas": [],
+                    "notes": [],
+                }))
+            lines.append(json.dumps({"tipo": "fin"}))
+            return _FakeProcess(lines)
+
+        mgr = sm.ScanManager(
+            self.db,
+            engine_version="17.3",
+            covers_dir=self.covers_dir,
+            on_event=self.events.append,
+            popen_factory=fake_popen,
+        )
+        try:
+            queued = mgr.enqueue_albums([alb1, alb2], workers=3)
+            self.assertEqual(queued, 2)
+            self.assertTrue(mgr.wait_library(timeout=10.0))
+
+            progress_evs = [
+                e for e in self.events
+                if e.get("lane") == "library" and e.get("event") == "track_progress"
+            ]
+            # 2 `inicio` updates + 5 per-track updates = 7 events
+            self.assertEqual(len(progress_evs), 7)
+            per_track = [e for e in progress_evs if e.get("file")]
+            self.assertEqual([e["tracks_done"] for e in per_track], [1, 2, 3, 4, 5])
+            self.assertTrue(all(e["tracks_total"] == 5 for e in per_track))
+            self.assertEqual(
+                [e["progress_pct"] for e in per_track],
+                [20.0, 40.0, 60.0, 80.0, 100.0],
+            )
+            self.assertTrue(all(e["active_workers"] == 3 for e in progress_evs))
+            self.assertEqual(per_track[0]["current_track_file"], "01.flac")
+            self.assertEqual(per_track[-1]["current_track_file"], "02.flac")
+        finally:
+            mgr.shutdown()
+
+    @unittest.skipUnless(informe_pdf.available(), "reportlab not installed")
+    def test_quick_drop_post_scan_pdf_without_rescan(self) -> None:
+        alb_dir = os.path.join(self.tmp, "PostPdfAlbum")
+        custom_out = os.path.join(self.tmp, "PostPdfCustom")
+        os.makedirs(alb_dir, exist_ok=True)
+        flac_path = _write_test_flac(os.path.join(alb_dir, "01 - Track.flac"), seed=21)
+
+        mgr = sm.ScanManager(
+            self.db,
+            engine_version=motor_flac.ENGINE_VERSION,
+            covers_dir=self.covers_dir,
+            on_event=self.events.append,
+        )
+        try:
+            # Scan with pdf=False and no_cache=True so post-scan PDF MUST reuse
+            # in-memory results without spawning another engine subprocess.
+            mgr.start_quick_drop(
+                alb_dir,
+                pdf=False,
+                workers=1,
+                no_cache=True,
+                mode="center",
+            )
+            self.assertTrue(mgr.wait_quick_drop(timeout=60.0))
+            self.assertEqual(mgr.quick_drop_status()["pdf_paths"], [])
+            self.assertTrue(os.path.isfile(flac_path))
+
+            with mock.patch.object(
+                mgr, "generate_album_pdf", side_effect=AssertionError("must not re-scan")
+            ):
+                res_album = mgr.generate_quick_drop_pdf(pdf_dest_mode="album")
+            self.assertTrue(res_album["ok"], res_album)
+            self.assertTrue(os.path.isfile(res_album["pdf_path"]))
+            self.assertEqual(
+                os.path.dirname(res_album["pdf_path"]), ldb.normalize_path(alb_dir)
+            )
+            self.assertEqual(mgr.quick_drop_status()["pdf_paths"], [res_album["pdf_path"]])
+
+            with mock.patch.object(
+                mgr, "generate_album_pdf", side_effect=AssertionError("must not re-scan")
+            ):
+                res_custom = mgr.generate_quick_drop_pdf(
+                    pdf_dest_mode="custom", custom_pdf_dir=custom_out
+                )
+            self.assertTrue(res_custom["ok"], res_custom)
+            self.assertTrue(os.path.isfile(res_custom["pdf_path"]))
+            self.assertEqual(
+                os.path.dirname(res_custom["pdf_path"]), ldb.normalize_path(custom_out)
+            )
+        finally:
+            mgr.shutdown()
+
 
 class TestSpectrogramBridge(unittest.TestCase):
 
@@ -576,6 +691,70 @@ class TestSpectrogramBridge(unittest.TestCase):
         )
         self.assertFalse(cancelled["ok"])
         self.assertTrue(cancelled.get("cancelled"))
+
+    def test_offline_spectrogram_reuses_specz_cache_and_reports_root_hint(self) -> None:
+        audio_path = _write_test_flac(
+            os.path.join(self.tmp, "offline_track.flac"),
+            sr=44100,
+            dur=1.5,
+            cutoff_hz=16000,
+            seed=17,
+        )
+        st = os.stat(audio_path)
+        res_stub = {
+            "meta": {"sample_rate": 44100},
+            "esp": {"corte_artificial": True, "frecuencia_corte": 16000.0, "techo_hz": 16000.0},
+        }
+        first = sb.get_interactive_spectrogram(
+            audio_path, result=res_stub, cache_dir=self.specs_dir
+        )
+        self.assertTrue(first["ok"])
+        saved_cache_path = first["cache_path"]
+        self.assertTrue(saved_cache_path and os.path.isfile(saved_cache_path))
+
+        # Simulate disconnected drive / offline file by deleting source audio.
+        os.unlink(audio_path)
+
+        # 1) Offline lookup via persisted spec_cache_path succeeds.
+        offline_by_path = sb.get_interactive_spectrogram(
+            audio_path,
+            result=res_stub,
+            cache_dir=self.specs_dir,
+            cached_spec_path=saved_cache_path,
+        )
+        self.assertTrue(offline_by_path["ok"], offline_by_path)
+        self.assertTrue(offline_by_path["from_cache"])
+        self.assertTrue(offline_by_path["offline_cache"])
+        self.assertEqual(offline_by_path["grid_b64"], first["grid_b64"])
+
+        # 2) Offline lookup via basename inside moved portable specs_dir also succeeds.
+        offline_portable = sb.get_interactive_spectrogram(
+            audio_path,
+            result=res_stub,
+            cache_dir=self.specs_dir,
+            cached_spec_path=os.path.join("X:\\OldLocation\\specs", os.path.basename(saved_cache_path)),
+        )
+        self.assertTrue(offline_portable["ok"], offline_portable)
+        self.assertEqual(offline_portable["grid_b64"], first["grid_b64"])
+
+        # 3) Offline lookup when no cache exists reports expected drive/share root.
+        os.unlink(saved_cache_path)
+        missing_offline = sb.get_interactive_spectrogram(
+            audio_path,
+            result=res_stub,
+            cache_dir=self.specs_dir,
+            file_size=int(st.st_size),
+            file_mtime=float(st.st_mtime),
+        )
+        self.assertFalse(missing_offline["ok"])
+        self.assertTrue(missing_offline.get("offline"))
+        self.assertTrue(missing_offline.get("expected_root"))
+        self.assertIn(missing_offline["expected_root"], missing_offline["error"])
+
+        # Verify expected root hints for mapped drives and UNC shares.
+        if os.name == "nt":
+            self.assertEqual(sb._expected_root_hint(r"Z:\Music\Album\01.flac"), "Z:\\")
+            self.assertEqual(sb._expected_root_hint(r"\\NAS\Music\Album\01.flac"), r"\\NAS\Music")
 
 
 if __name__ == "__main__":

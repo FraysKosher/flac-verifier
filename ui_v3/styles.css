@@ -430,6 +430,21 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   min-width: 0;
   flex: 1;
 }
+.idx-pct {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.idx-track-line {
+  margin-top: 2px;
+  padding-left: 13px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .indexer-subrow {
   margin-top: 3px;
   margin-bottom: 6px;
@@ -482,7 +497,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 .indexer-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
 
 .progress-track {
-  height: 2px;
+  height: 3px;
   background: var(--border-hairline);
   border-radius: 2px;
   overflow: hidden;
@@ -491,7 +506,23 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   height: 100%;
   background: var(--accent);
   width: 100%;
-  transition: width 240ms var(--ease-out);
+  border-radius: 2px;
+  position: relative;
+  transition: width 320ms var(--ease-out);
+}
+.progress-fill.scanning {
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    var(--accent-hover) 50%,
+    var(--accent) 100%
+  );
+  background-size: 200% 100%;
+  animation: progressShimmer 1.6s linear infinite;
+}
+@keyframes progressShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
 }
 
 .db-caption {
@@ -1416,6 +1447,28 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 .recent-row:last-child { border-bottom: none; }
 .recent-row:hover { background: var(--bg-hover); }
 
+.drop-library-card {
+  margin-top: 16px;
+  padding: 12px 15px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.drop-library-title {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-primary);
+}
+.drop-library-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
 /* ==========================================================================
    FORENSIC INSPECTOR
    ========================================================================== */
@@ -2039,6 +2092,41 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   opacity: 1;
   transform: translateX(-50%) translateY(0);
   pointer-events: auto;
+}
+.toast-msg {
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.toast-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.toast-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  transition: background 110ms, border-color 110ms;
+}
+.toast-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+.toast-btn.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--on-accent);
+}
+.toast-btn.primary:hover {
+  background: var(--accent-hover);
 }
 
 .tooltip-float {

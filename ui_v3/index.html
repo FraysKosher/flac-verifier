@@ -22,7 +22,7 @@
         <polyline points="42,56 48,62 62,48" stroke="#5cb2bc" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <span class="brand-name">FLAC Verifier</span>
-      <span class="brand-ver" id="brand-ver">3.0.0</span>
+      <span class="brand-ver" id="brand-ver">3.0.1</span>
     </div>
 
     <div class="sidebar-scroll">
@@ -103,7 +103,9 @@
         <div class="indexer-top">
           <span class="pulse-dot" id="idx-dot"></span>
           <span class="idx-album-line" id="idx-album">Library up to date</span>
+          <span class="idx-pct mono" id="idx-pct" hidden></span>
         </div>
+        <div class="idx-track-line" id="idx-track" hidden></div>
         <div class="indexer-subrow">
           <span class="idx-detail-line" id="idx-detail">Ready</span>
           <div class="indexer-actions">
@@ -334,6 +336,19 @@
     <div class="settings-body">
       <div class="settings-row">
         <div>
+          <div class="settings-label">Startup view</div>
+          <div class="settings-sub">Choose which screen opens when launching FLAC Verifier.</div>
+        </div>
+        <div class="opt-select" style="margin-left:0">
+          <select id="sel-settings-startup-view">
+            <option value="auto">Auto (Quick Drop when library is empty)</option>
+            <option value="drop">Quick Drop</option>
+            <option value="albums">Albums</option>
+          </select>
+        </div>
+      </div>
+      <div class="settings-row">
+        <div>
           <div class="settings-label">Default workers</div>
           <div class="settings-sub">Applied to Library scans and Quick Drop (2–4 recommended over Wi-Fi/SMB).</div>
         </div>
@@ -444,7 +459,7 @@
   <div class="drop-scrim-card">
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
     <div class="drop-scrim-title" id="drop-scrim-title">Drop to run Quick Forensic Audit</div>
-    <div class="drop-scrim-sub">Supports single .flac files, albums, or multi-album root folders</div>
+    <div class="drop-scrim-sub">One-off audit only — does not index your full library · supports .flac files, albums, or folders</div>
   </div>
 </div>
 

@@ -47,16 +47,18 @@ const VIEW_TITLES = {
 };
 
 const state = {
-  appVersion: "3.0.0",
+  appVersion: "3.0.1",
   engineVersion: "17.3",
   portable: false,
   theme: "dark",
   cpuCount: 8,
   settings: {
     theme: "dark",
+    startup_view: "auto",
     workers: 0,
     pdf_dest_mode: "album",
     custom_pdf_dir: "",
+    quick_drop_pdf: false,
     offline_mode: false,
     albums_view: "grid",
     albums_sort: "artist",
@@ -74,7 +76,9 @@ const state = {
   bannerDismissed: false,
   libraryStatus: {
     state: "idle", paused: false, queued_albums: 0,
-    total_albums: 0, done_albums: 0, current_album: "",
+    total_albums: 0, done_albums: 0,
+    tracks_done: 0, tracks_total: 0, progress_pct: 0,
+    current_album: "",
     current_album_path: "", current_track_file: "",
     current_track_index: 0, current_track_total: 0,
     active_workers: 0, up_next: [],
@@ -121,6 +125,7 @@ const state = {
 
   // Quick Drop state
   dropRunning: false,
+  dropPdfGenerating: false,
   dropTarget: "",
   dropTotalAlbums: 0,
   dropCurrentAlbumIdx: 0,
@@ -186,12 +191,64 @@ function shortVerdictLabel(t) {
   return "Indeterminate";
 }
 
-function showToast(msg, duration = 2800) {
+function showToast(msg, durationOrOpts = 2800) {
   const el = $("#toast");
-  el.textContent = msg;
+  const opts = typeof durationOrOpts === "object" && durationOrOpts !== null
+    ? durationOrOpts
+    : { duration: Number(durationOrOpts) || 2800, actions: [] };
+  const duration = Number(opts.duration) || 2800;
+  const actions = Array.isArray(opts.actions) ? opts.actions : [];
+
+  el.innerHTML = "";
+  const msgSpan = document.createElement("span");
+  msgSpan.className = "toast-msg";
+  msgSpan.textContent = String(msg ?? "");
+  msgSpan.title = String(msg ?? "");
+  el.appendChild(msgSpan);
+
+  if (actions.length) {
+    const wrap = document.createElement("span");
+    wrap.className = "toast-actions";
+    actions.forEach((act) => {
+      if (!act || !act.label) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `toast-btn${act.primary ? " primary" : ""}`;
+      btn.textContent = act.label;
+      btn.onclick = () => {
+        el.classList.remove("show");
+        clearTimeout(showToast._timer);
+        if (typeof act.onClick === "function") act.onClick();
+      };
+      wrap.appendChild(btn);
+    });
+    el.appendChild(wrap);
+  }
+
   el.classList.add("show");
   clearTimeout(showToast._timer);
   showToast._timer = setTimeout(() => el.classList.remove("show"), duration);
+}
+
+function showPdfSavedToast(pdfPath, extraCount = 0) {
+  if (!pdfPath) return;
+  const filename = String(pdfPath).split(/[\\/]/).pop() || "PDF report";
+  const suffix = extraCount > 0 ? ` (+${extraCount} more)` : "";
+  showToast(`Saved ${filename}${suffix}`, {
+    duration: 7500,
+    actions: [
+      {
+        label: "Open PDF",
+        primary: true,
+        onClick: () => { if (api()) api().open_external_path(pdfPath); },
+      },
+      {
+        label: "Show in folder",
+        primary: false,
+        onClick: () => { if (api()) api().reveal_in_explorer(pdfPath); },
+      },
+    ],
+  });
 }
 
 function annotateTechnicalTerms(htmlText) {
@@ -288,7 +345,7 @@ function renderSidebarChrome() {
   $("#engine-ver-footer").textContent = `Engine ${state.engineVersion}`;
   $("#db-mode-label").textContent = state.portable ? "Portable · SQLite" : "library.db · SQLite";
 
-  $("#brand-ver").textContent = String(state.appVersion || "3.0.0");
+  $("#brand-ver").textContent = String(state.appVersion || "3.0.1");
 
   // Active nav highlighting
   $$(".nav-item").forEach((btn) => {
@@ -379,47 +436,116 @@ function renderSidebarChrome() {
   renderIndexerFooter();
 }
 
+function computeLibraryProgress(st) {
+  const tracksTotal = Number(st.tracks_total || 0);
+  const tracksDone = Number(st.tracks_done || 0);
+  const albumsTotal = Math.max(1, Number(st.total_albums || 1));
+  const albumsDone = Number(st.done_albums || 0);
+  const curIdx = Number(st.current_track_index || 0);
+  const curTot = Math.max(1, Number(st.current_track_total || 1));
+
+  let rawPct = 0;
+  if (tracksTotal > 0) {
+    rawPct = (Math.min(tracksDone, tracksTotal) / tracksTotal) * 100;
+  } else if (typeof st.progress_pct === "number" && Number.isFinite(st.progress_pct)) {
+    rawPct = st.progress_pct;
+  } else {
+    rawPct = ((albumsDone + Math.min(curIdx, curTot) / curTot) / albumsTotal) * 100;
+  }
+  const clamped = Math.min(99.9, Math.max(0, rawPct));
+  const barPct = clamped > 0 ? Math.max(2, clamped) : 1.5;
+  const label = clamped > 0 && clamped < 10
+    ? `${clamped.toFixed(1)}%`
+    : `${Math.round(clamped)}%`;
+  return {
+    rawPct: clamped,
+    barPct,
+    label,
+    tracksDone,
+    tracksTotal,
+    albumsDone,
+    albumsTotal,
+    curIdx,
+    curTot,
+  };
+}
+
 function renderIndexerFooter() {
   const st = state.libraryStatus || {};
   const dot = $("#idx-dot");
   const albEl = $("#idx-album");
+  const pctEl = $("#idx-pct");
+  const trkEl = $("#idx-track");
   const detEl = $("#idx-detail");
   const btn = $("#idx-btn");
   const cancelBtn = $("#idx-cancel");
   const bar = $("#idx-bar");
 
   dot.classList.remove("scanning", "paused");
+  bar.classList.remove("scanning");
   if (st.state === "scanning" || st.state === "pausing") {
     dot.classList.add("scanning");
-    const total = Math.max(1, Number(st.total_albums || 1));
-    const done = Number(st.done_albums || 0);
-    const tTot = Math.max(1, Number(st.current_track_total || 1));
-    const tCur = Number(st.current_track_index || 0);
-    const pct = Math.min(99, Math.max(4, Math.round(((done + tCur / tTot) / total) * 100)));
-    bar.style.width = `${pct}%`;
+    bar.classList.add("scanning");
+    const prog = computeLibraryProgress(st);
+    const workers = Number(st.active_workers || state.settings.workers || Math.min(8, state.cpuCount));
+    bar.style.width = `${prog.barPct.toFixed(1)}%`;
     albEl.textContent = st.current_album || "Scanning library…";
     albEl.title = st.current_album_path || st.current_album || "";
+    if (pctEl) {
+      pctEl.textContent = prog.label;
+      pctEl.hidden = false;
+    }
+    if (trkEl) {
+      const trackFile = st.current_track_file ? ` · ${st.current_track_file}` : "";
+      trkEl.textContent = `Track ${Math.min(prog.curIdx, prog.curTot)}/${prog.curTot}${trackFile}`;
+      trkEl.title = st.current_track_file || "";
+      trkEl.hidden = false;
+    }
+    const globalPart = prog.tracksTotal > 0
+      ? `${prog.tracksDone}/${prog.tracksTotal} trk`
+      : `Alb ${Math.min(prog.albumsDone + 1, prog.albumsTotal)}/${prog.albumsTotal}`;
     detEl.textContent = st.state === "pausing"
-      ? `Pausing · Album ${Math.min(done + 1, total)}/${total}`
-      : `Album ${Math.min(done + 1, total)}/${total} · Track ${Math.min(tCur, tTot)}/${tTot}`;
+      ? `Pausing · ${globalPart}`
+      : `${globalPart} · ${workers}w`;
+    detEl.title = `Album ${Math.min(prog.albumsDone + 1, prog.albumsTotal)} of ${prog.albumsTotal} · ${workers} active worker${workers === 1 ? "" : "s"}`;
     btn.textContent = st.state === "pausing" ? "Pausing" : "Pause";
     cancelBtn.hidden = false;
   } else if (st.state === "paused") {
     dot.classList.add("paused");
-    const total = Math.max(1, Number(st.total_albums || 1));
-    const done = Number(st.done_albums || 0);
-    bar.style.width = `${Math.round((done / total) * 100)}%`;
+    const prog = computeLibraryProgress(st);
+    bar.style.width = `${prog.barPct.toFixed(1)}%`;
     albEl.textContent = st.current_album || "Scan paused";
-    detEl.textContent = `Paused · ${done}/${total} albums`;
+    albEl.title = st.current_album_path || "";
+    if (pctEl) {
+      pctEl.textContent = prog.label;
+      pctEl.hidden = false;
+    }
+    if (trkEl) {
+      trkEl.hidden = true;
+      trkEl.textContent = "";
+    }
+    detEl.textContent = prog.tracksTotal > 0
+      ? `Paused · ${prog.tracksDone}/${prog.tracksTotal} trk`
+      : `Paused · ${prog.albumsDone}/${prog.albumsTotal} albums`;
+    detEl.title = "";
     btn.textContent = "Resume";
     cancelBtn.hidden = false;
   } else {
     bar.style.width = "100%";
     albEl.textContent = state.counts.albums ? "Library up to date" : "Ready to index";
     albEl.title = "";
+    if (pctEl) {
+      pctEl.hidden = true;
+      pctEl.textContent = "";
+    }
+    if (trkEl) {
+      trkEl.hidden = true;
+      trkEl.textContent = "";
+    }
     detEl.textContent = state.counts.albums
       ? `${state.counts.albums} album${state.counts.albums === 1 ? "" : "s"} · ${state.counts.tracks} tracks`
       : "No active scan";
+    detEl.title = "";
     btn.textContent = "Rescan";
     cancelBtn.hidden = true;
   }
@@ -945,6 +1071,11 @@ function renderQuickDrop() {
   const workerOpts = buildWorkerOptionsHTML(state.dropWorkers);
 
   const hasResults = state.dropResults.length > 0;
+  const pdfBtnHTML = !state.dropRunning && hasResults
+    ? (state.dropPdfs.length
+      ? `<button class="btn-secondary" id="btn-drop-open-pdf">Open PDF</button>`
+      : `<button class="btn-secondary" id="btn-drop-gen-pdf" ${state.dropPdfGenerating ? "disabled" : ""}>${state.dropPdfGenerating ? "Generating PDF…" : "Generate PDF"}</button>`)
+    : "";
   const batchHTML = (state.dropRunning || hasResults) ? `
     <div class="live-batch-box">
       <div class="live-batch-head">
@@ -954,7 +1085,7 @@ function renderQuickDrop() {
         <div class="live-batch-actions">
           <span class="mono" style="color:var(--text-tertiary)">${state.dropResults.length} track${state.dropResults.length === 1 ? "" : "s"}</span>
           ${state.dropRunning ? `<button class="btn-ghost" id="btn-drop-cancel">Cancel</button>` : ""}
-          ${!state.dropRunning && state.dropPdfs.length ? `<button class="btn-secondary" id="btn-drop-open-pdf">Open PDF</button>` : ""}
+          ${pdfBtnHTML}
           ${!state.dropRunning && hasResults ? `<button class="btn-primary" id="btn-drop-promote">Add to Library</button>` : ""}
         </div>
       </div>
@@ -967,6 +1098,15 @@ function renderQuickDrop() {
           <span class="mono" style="width:30px;text-align:right">${t.score != null ? Math.round(t.score) : "—"}</span>
         </button>
       `).join("")}
+    </div>` : "";
+
+  const libraryHintHTML = state.counts.albums === 0 ? `
+    <div class="drop-library-card">
+      <div style="min-width:0">
+        <div class="drop-library-title">Want to index a full collection?</div>
+        <div class="drop-library-sub">Optionally connect a root music folder to browse albums offline and track flagged files — Quick Drop never indexes your library automatically.</div>
+      </div>
+      <button class="btn-secondary" id="btn-drop-add-lib" style="flex-shrink:0">Add Library Folder…</button>
     </div>` : "";
 
   const recentHTML = state.recentQuickDrops.length ? `
@@ -990,7 +1130,7 @@ function renderQuickDrop() {
     <div class="drop-wrap">
       <div class="drop-header">
         <h2>Quick Forensic Drop</h2>
-        <p>Audit a single FLAC file, album, or multi-album root folder without adding it to your persistent library.</p>
+        <p>Run a one-off audit on a single FLAC file, album, or multi-album folder without indexing your persistent library.</p>
       </div>
 
       <div class="drop-zone" id="drop-zone">
@@ -998,7 +1138,7 @@ function renderQuickDrop() {
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
         </div>
         <div class="drop-title">Drop a .flac file, album, or multi-album folder here</div>
-        <div class="drop-sub">Runs Engine ${esc(state.engineVersion)} in parallel streaming mode · leaves source files untouched</div>
+        <div class="drop-sub">One-off audit only · does not index your library · leaves source files untouched</div>
         <div class="drop-actions">
           <button class="btn-primary" id="btn-drop-browse-dir">Browse folder…</button>
           <button class="btn-secondary" id="btn-drop-browse-file">Browse .flac…</button>
@@ -1035,6 +1175,7 @@ function renderQuickDrop() {
       ` : ""}
 
       ${batchHTML}
+      ${libraryHintHTML}
       ${recentHTML}
     </div>`;
 
@@ -1050,6 +1191,8 @@ function renderQuickDrop() {
   };
   $("#chk-drop-pdf").onchange = (e) => {
     state.dropPdf = e.target.checked;
+    state.settings.quick_drop_pdf = state.dropPdf;
+    if (api()) api().save_preferences({ quick_drop_pdf: state.dropPdf });
     renderQuickDrop();
   };
   $("#chk-drop-nocache").onchange = (e) => {
@@ -1057,12 +1200,14 @@ function renderQuickDrop() {
   };
   $("#sel-drop-workers").onchange = (e) => {
     state.dropWorkers = Number(e.target.value || 0);
+    state.settings.workers = state.dropWorkers;
     if (api()) api().save_preferences({ workers: state.dropWorkers });
   };
 
   $$("input[name='pdf-dest']").forEach((r) => {
     r.onchange = (e) => {
       state.dropPdfDest = e.target.value;
+      state.settings.pdf_dest_mode = state.dropPdfDest;
       if (api()) api().save_preferences({ pdf_dest_mode: state.dropPdfDest });
       renderQuickDrop();
     };
@@ -1071,6 +1216,7 @@ function renderQuickDrop() {
   if (inpDir) {
     inpDir.onchange = (e) => {
       state.dropCustomPdfDir = e.target.value.trim();
+      state.settings.custom_pdf_dir = state.dropCustomPdfDir;
       if (api()) api().save_preferences({ custom_pdf_dir: state.dropCustomPdfDir });
     };
   }
@@ -1081,6 +1227,7 @@ function renderQuickDrop() {
       const picked = await api().pick_folder(state.dropCustomPdfDir);
       if (picked.ok && picked.path) {
         state.dropCustomPdfDir = picked.path;
+        state.settings.custom_pdf_dir = picked.path;
         await api().save_preferences({ custom_pdf_dir: picked.path });
         renderQuickDrop();
       }
@@ -1092,6 +1239,10 @@ function renderQuickDrop() {
     cancelBtn.onclick = async () => {
       if (api()) await api().cancel_quick_drop();
     };
+  }
+  const genPdfBtn = $("#btn-drop-gen-pdf");
+  if (genPdfBtn) {
+    genPdfBtn.onclick = () => generateQuickDropPdf();
   }
   const openPdfBtn = $("#btn-drop-open-pdf");
   if (openPdfBtn) {
@@ -1107,9 +1258,14 @@ function renderQuickDrop() {
       if (res.ok) {
         state.counts = res.counts || state.counts;
         renderSidebarChrome();
+        renderQuickDrop();
         showToast(`Added ${res.added_albums} album${res.added_albums === 1 ? "" : "s"} to Library`);
       }
     };
+  }
+  const addLibBtn = $("#btn-drop-add-lib");
+  if (addLibBtn) {
+    addLibBtn.onclick = () => triggerAddLibraryFolder();
   }
 
   $$("[data-drop-idx]").forEach((btn) => {
@@ -1121,6 +1277,25 @@ function renderQuickDrop() {
   $$("[data-recent-path]").forEach((btn) => {
     btn.onclick = () => launchQuickDrop(btn.dataset.recentPath);
   });
+}
+
+async function generateQuickDropPdf() {
+  if (!api() || state.dropPdfGenerating || state.dropRunning || !state.dropResults.length) return;
+  state.dropPdfGenerating = true;
+  if (state.view === "drop") renderQuickDrop();
+  showToast("Generating PDF report from audit results…");
+  const destMode = state.dropPdfDest === "custom" ? "custom" : "album";
+  const customDir = state.dropCustomPdfDir || state.settings.custom_pdf_dir || "";
+  const res = await api().generate_quick_drop_pdf(destMode, customDir);
+  if (!res || res.cancelled || !res.ok) {
+    state.dropPdfGenerating = false;
+    if (state.view === "drop") renderQuickDrop();
+    if (res && !res.cancelled && res.error) showToast(res.error);
+  } else if (res.settings) {
+    state.settings = { ...state.settings, ...res.settings };
+    state.dropPdfDest = state.settings.pdf_dest_mode || "album";
+    state.dropCustomPdfDir = state.settings.custom_pdf_dir || "";
+  }
 }
 
 async function launchQuickDrop(targetPath) {
@@ -1135,6 +1310,7 @@ async function launchQuickDrop(targetPath) {
   state.dropTarget = targetPath;
   state.dropResults = [];
   state.dropPdfs = [];
+  state.dropPdfGenerating = false;
   state.dropRunning = true;
   renderSidebarChrome();
   $("#subbar").style.display = "none";
@@ -1451,6 +1627,9 @@ async function loadAndDrawSpectrogram(track) {
     overlay: state.specOverlay,
     axes: false,
   });
+  if (res.offline_cache && cursor) {
+    cursor.textContent = "Hover to inspect Hz / dBFS (offline cache)";
+  }
   prefetchNextTrackSpectrogram(track);
 }
 
@@ -1535,6 +1714,9 @@ window.__flacOnEvent = async (ev) => {
       queued_albums: ev.queued_albums ?? state.libraryStatus.queued_albums,
       total_albums: ev.total_albums ?? state.libraryStatus.total_albums,
       done_albums: ev.done_albums ?? state.libraryStatus.done_albums,
+      tracks_done: ev.tracks_done ?? state.libraryStatus.tracks_done,
+      tracks_total: ev.tracks_total ?? state.libraryStatus.tracks_total,
+      progress_pct: ev.progress_pct ?? state.libraryStatus.progress_pct,
       current_album: ev.current_album ?? state.libraryStatus.current_album,
       current_album_path: ev.current_album_path ?? state.libraryStatus.current_album_path,
       current_track_file: ev.current_track_file ?? ev.file ?? state.libraryStatus.current_track_file,
@@ -1576,8 +1758,11 @@ window.__flacOnEvent = async (ev) => {
         renderQuickDrop();
       }
       if (ev.event === "finished") {
-        const pdfNote = state.dropPdfs.length ? ` · ${state.dropPdfs.length} PDF saved` : "";
-        showToast(`Audit finished · ${ev.track_count || 0} tracks${pdfNote}`);
+        if (state.dropPdfs.length) {
+          showPdfSavedToast(state.dropPdfs[0], state.dropPdfs.length - 1);
+        } else {
+          showToast(`Audit finished · ${ev.track_count || 0} tracks`);
+        }
       } else if (ev.event === "cancelled") {
         showToast("Quick Drop cancelled");
       } else if (ev.errors && ev.errors.length) {
@@ -1586,9 +1771,21 @@ window.__flacOnEvent = async (ev) => {
     }
   } else if (ev.lane === "pdf" && ev.event === "pdf_done") {
     if (ev.ok && ev.pdf_path) {
-      showToast(`Saved ${ev.pdf_path.split(/[\\/]/).pop()}`);
-      if (api()) api().open_external_path(ev.pdf_path);
+      showPdfSavedToast(ev.pdf_path);
     } else {
+      showToast(ev.error || "Could not generate PDF report");
+    }
+  } else if (ev.lane === "pdf" && ev.event === "quick_drop_pdf_done") {
+    state.dropPdfGenerating = false;
+    const paths = Array.isArray(ev.pdf_paths) && ev.pdf_paths.length
+      ? ev.pdf_paths
+      : (ev.pdf_path ? [ev.pdf_path] : []);
+    if (ev.ok && paths.length) {
+      state.dropPdfs = paths;
+      if (state.view === "drop") renderQuickDrop();
+      showPdfSavedToast(paths[0], paths.length - 1);
+    } else {
+      if (state.view === "drop") renderQuickDrop();
       showToast(ev.error || "Could not generate PDF report");
     }
   } else if (ev.lane === "updater") {
@@ -1759,13 +1956,10 @@ function renderScanActivityModal() {
     actStop.hidden = true;
   }
 
-  const total = Math.max(1, Number(st.total_albums || 1));
-  const done = Number(st.done_albums || 0);
-  const tTot = Math.max(1, Number(st.current_track_total || 1));
-  const tCur = Number(st.current_track_index || 0);
-  const pct = active
-    ? Math.min(99, Math.max(4, Math.round(((done + tCur / tTot) / total) * 100)))
-    : 100;
+  const prog = computeLibraryProgress(st);
+  const pctLabel = active ? prog.label : "100%";
+  const barWidth = active ? `${prog.barPct.toFixed(1)}%` : "100%";
+  const barCls = st.state === "scanning" || st.state === "pausing" ? "progress-fill scanning" : "progress-fill";
   const upNext = Array.isArray(st.up_next) ? st.up_next : [];
   const workers = Number(st.active_workers || state.settings.workers || Math.min(8, state.cpuCount));
 
@@ -1776,13 +1970,14 @@ function renderScanActivityModal() {
       ${st.current_album_path ? `<div class="act-path" title="${esc(st.current_album_path)}">${esc(st.current_album_path)}</div>` : ""}
       <div class="act-track-row">
         <span class="act-track-name" title="${esc(st.current_track_file || "")}">
-          Track ${Math.min(tCur, tTot)}/${tTot}${st.current_track_file ? ` · ${esc(st.current_track_file)}` : ""}
+          Track ${Math.min(prog.curIdx, prog.curTot)}/${prog.curTot}${st.current_track_file ? ` · ${esc(st.current_track_file)}` : ""}
         </span>
-        <span>${pct}%</span>
+        <span>${pctLabel}</span>
       </div>
-      <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+      <div class="progress-track"><div class="${barCls}" style="width:${barWidth}"></div></div>
       <div class="act-meta-pills">
-        <span class="act-pill">Album ${Math.min(done + 1, total)} of ${total}</span>
+        ${prog.tracksTotal > 0 ? `<span class="act-pill">${prog.tracksDone}/${prog.tracksTotal} tracks</span>` : ""}
+        <span class="act-pill">Album ${Math.min(prog.albumsDone + 1, prog.albumsTotal)} of ${prog.albumsTotal}</span>
         <span class="act-pill">${workers} worker${workers === 1 ? "" : "s"}</span>
         <span class="act-pill">${upNext.length} queued</span>
       </div>
@@ -1818,6 +2013,11 @@ function closeSettings() {
 }
 
 function renderSettingsModal() {
+  const startupSel = $("#sel-settings-startup-view");
+  if (startupSel) {
+    const sv = state.settings.startup_view;
+    startupSel.value = ["auto", "drop", "albums"].includes(sv) ? sv : "auto";
+  }
   $("#sel-settings-workers").innerHTML = buildWorkerOptionsHTML(state.settings.workers);
   $("#chk-settings-lib-pdf").checked = Boolean(state.settings.library_pdf);
   const dest = state.settings.pdf_dest_mode === "custom" ? "custom" : "album";
@@ -2047,6 +2247,14 @@ function bindStaticEvents() {
   $("#btn-confirm-add-root").onclick = confirmAddLibraryFolder;
 
   // Settings modal preferences bindings
+  const startupSel = $("#sel-settings-startup-view");
+  if (startupSel) {
+    startupSel.onchange = async (e) => {
+      const val = ["auto", "drop", "albums"].includes(e.target.value) ? e.target.value : "auto";
+      state.settings.startup_view = val;
+      if (api()) await api().save_preferences({ startup_view: val });
+    };
+  }
   $("#sel-settings-workers").onchange = async (e) => {
     const val = Number(e.target.value || 0);
     state.settings.workers = val;
@@ -2150,8 +2358,10 @@ function bindStaticEvents() {
       await api().generate_album_pdf(t.album_id, "album", "");
     } else if (state.dropPdfs[0]) {
       await api().open_external_path(state.dropPdfs[0]);
+    } else if (state.dropResults.length && !state.dropRunning) {
+      await generateQuickDropPdf();
     } else {
-      showToast("Enable 'Generate PDF report' in Quick Drop to export PDFs");
+      showToast("Wait for the Quick Drop audit to finish to export PDFs");
     }
   };
 
@@ -2298,11 +2508,21 @@ async function initApp() {
       state.updateInfo = boot.update_info || null;
 
       state.dropWorkers = Number(state.settings.workers || 0);
+      state.dropPdf = Boolean(state.settings.quick_drop_pdf);
       state.dropPdfDest = state.settings.pdf_dest_mode || "album";
       state.dropCustomPdfDir = state.settings.custom_pdf_dir || "";
       state.albumsView = state.settings.albums_view === "list" ? "list" : "grid";
       state.albumsSort = state.settings.albums_sort || "artist";
       state.albumsSortDesc = Boolean(state.settings.albums_sort_desc);
+
+      const startupPref = state.settings.startup_view || "auto";
+      if (startupPref === "drop") {
+        state.view = "drop";
+      } else if (startupPref === "albums") {
+        state.view = "albums";
+      } else {
+        state.view = Number(state.counts.albums || 0) === 0 ? "drop" : "albums";
+      }
 
       applyThemeUI(boot.theme || "dark");
 
