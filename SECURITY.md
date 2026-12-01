@@ -6,7 +6,7 @@ Security fixes and forensic false-positive/false-negative patches are provided f
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| `4.0.x` | Yes | Active pure-Rust / Tauri v2 / WASM SIMD128 release series (current: `4.0.0`) |
+| `4.0.x` | Yes | Active pure-Rust / Tauri v2 / WASM SIMD128 release series (current: `4.0.1`) |
 | `3.0.x` | Archived | Frozen Python codebase preserved on branch `v3-python-legacy`; upgrade to `4.0.x` |
 | `< 3.0` | No | Unsupported; upgrade to the latest `4.0.x` release |
 
@@ -40,12 +40,12 @@ Always verify downloaded release assets against the unified `SHA256SUMS.txt` fil
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\FLAC_Verifier_Setup_4.0.0-win64.exe -Algorithm SHA256
-Get-FileHash .\FLAC_Verifier_4.0.0-win64-portable.zip -Algorithm SHA256
+Get-FileHash .\FLAC_Verifier_Setup_4.0.1-win64.exe -Algorithm SHA256
+Get-FileHash .\FLAC_Verifier_4.0.1-win64-portable.zip -Algorithm SHA256
 ```
 
 ```bash
 # macOS / Linux
-shasum -a 256 FLAC_Verifier_4.0.0-macos-universal.dmg
-sha256sum FLAC_Verifier_4.0.0-x86_64-linux.AppImage FLAC_Verifier_4.0.0-x86_64-linux.deb
+shasum -a 256 FLAC_Verifier_4.0.1-macos-universal.dmg
+sha256sum FLAC_Verifier_4.0.1-x86_64-linux.AppImage FLAC_Verifier_4.0.1-x86_64-linux.deb
 ```

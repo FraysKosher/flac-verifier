@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 #[cfg(windows)]
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flac_verifier_core::cache::Sha256Hasher;
@@ -21,7 +21,17 @@ use serde_json::{json, Value};
 
 use crate::paths::is_portable_mode;
 
-pub const APP_VERSION: &str = "4.0.0";
+pub const APP_VERSION: &str = "4.0.1";
+
+/// Windows `CreateProcessW` flags for spawning the hidden `powershell.exe`
+/// updater wrapper (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`).
+///
+/// `DETACHED_PROCESS` (`0x0000_0008`) must NEVER be combined here: it conflicts
+/// with `CREATE_NO_WINDOW` and denies Windows PowerShell 5.1's `ConsoleHost` a
+/// console, causing `powershell.exe` to exit silently with status `0` before
+/// executing `-Command`.
+#[cfg(windows)]
+pub const POWERSHELL_LAUNCHER_CREATION_FLAGS: u32 = 0x0000_0200 | 0x0800_0000;
 pub const REPO_PATH_PREFIX: &str = "/FraysKosher/flac-verifier/";
 pub const RELEASES_BASE_URL: &str = "https://github.com/FraysKosher/flac-verifier/releases";
 pub const LATEST_JSON_URL: &str =
@@ -1034,7 +1044,7 @@ where
     let cur_ver = update_info
         .get("current_version")
         .and_then(|v| v.as_str())
-        .unwrap_or("4.0.0");
+        .unwrap_or(APP_VERSION);
 
     let mut file = match OpenOptions::new().write(true).create_new(true).open(&target_path) {
         Ok(f) => f,
@@ -1147,13 +1157,17 @@ pub fn launch_installer(
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         if let Some(pid) = wait_pid.filter(|&p| p > 0) {
             let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
             let ps_exe = format!(r"{sys_root}\System32\WindowsPowerShell\v1.0\powershell.exe");
             let script = build_powershell_launch_script(pid);
             let mut cmd = Command::new(&ps_exe);
+            // Do NOT set `DETACHED_PROCESS` when launching `powershell.exe`:
+            // `DETACHED_PROCESS` conflicts with `CREATE_NO_WINDOW` and causes
+            // PowerShell 5.1 `ConsoleHost` to exit silently with code 0 without
+            // running `-Command`. `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`
+            // gives PowerShell a hidden console host and survives parent exit.
             cmd.args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1164,13 +1178,17 @@ pub fn launch_installer(
             ])
             .env("FV_UPD_PATH", installer_path)
             .env("FV_UPD_SHA", &expected_sha)
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(POWERSHELL_LAUNCHER_CREATION_FLAGS);
             if cmd.spawn().is_ok() {
                 return json!({ "ok": true });
             }
         }
 
-        // Direct fallback path: unconditionally re-verify SHA-256 right before spawning.
+        // Direct fallback path (GUI Inno Setup executable): unconditionally
+        // re-verify SHA-256 right before spawning.
         let actual_sha = match compute_file_sha256(inst_path) {
             Ok(s) => s,
             Err(e) => return json!({ "ok": false, "error": e }),
@@ -1185,6 +1203,9 @@ pub fn launch_installer(
 
         match Command::new(installer_path)
             .args(inno_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
             .spawn()
         {
@@ -1253,37 +1274,37 @@ mod tests {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(
             windows_installer_filename(APP_VERSION),
-            "FLAC_Verifier_Setup_4.0.0-win64.exe"
+            "FLAC_Verifier_Setup_4.0.1-win64.exe"
         );
         assert_eq!(
             windows_portable_filename(APP_VERSION),
-            "FLAC_Verifier_4.0.0-win64-portable.zip"
+            "FLAC_Verifier_4.0.1-win64-portable.zip"
         );
         assert_eq!(SHA256SUMS_FILENAME, "SHA256SUMS.txt");
 
         let valid_sha = "a".repeat(64);
-        let setup_name = windows_installer_filename("4.0.0");
-        let port_name = windows_portable_filename("4.0.0");
+        let setup_name = windows_installer_filename("4.0.1");
+        let port_name = windows_portable_filename("4.0.1");
         let raw = format!(
             r#"{{
-                "version": "4.0.0",
-                "release_url": "https://github.com/FraysKosher/flac-verifier/releases/tag/v4.0.0",
+                "version": "4.0.1",
+                "release_url": "https://github.com/FraysKosher/flac-verifier/releases/tag/v4.0.1",
                 "installer": {{
                     "filename": "{setup_name}",
-                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.0.0/{setup_name}",
+                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.0.1/{setup_name}",
                     "sha256": "{valid_sha}",
-                    "size": 14000000
+                    "size": 5608457
                 }},
                 "portable": {{
                     "filename": "{port_name}",
-                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.0.0/{port_name}",
+                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.0.1/{port_name}",
                     "sha256": "{valid_sha}",
-                    "size": 14000000
+                    "size": 5376588
                 }}
             }}"#
         );
         let parsed = parse_manifest(raw.as_bytes()).expect("valid manifest");
-        assert_eq!(parsed["version"], "4.0.0");
+        assert_eq!(parsed["version"], "4.0.1");
         assert_eq!(parsed["installer"]["filename"], setup_name);
         assert_eq!(parsed["installer"]["sha256"], valid_sha);
         assert_eq!(parsed["portable"]["filename"], port_name);

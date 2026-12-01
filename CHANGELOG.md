@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.1] - 2026-11-30
+
+### Fixed
+
+- **Windows 1-click auto-updater silent launcher failure (`crates/flac-verifier-desktop/src/updater.rs`):**
+  - Removed the conflicting `DETACHED_PROCESS` (`0x0000_0008`) `CreateProcessW` flag when spawning the hidden `powershell.exe` PID-wait wrapper (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` with `Stdio::null()` is now used exclusively, while keeping `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` only for the direct GUI Inno Setup fallback).
+  - Previously, combining `DETACHED_PROCESS` with `CREATE_NO_WINDOW` denied Windows PowerShell 5.1's `ConsoleHost` a console host, causing `powershell.exe` to exit silently with status `0` before executing `-Command` — leaving the verified installer on disk without installing the update.
+  - Added a real Windows integration regression test (`windows_powershell_launcher_executes_script_with_spaces_in_path` in `crates/flac-verifier-desktop/tests/updater_security.rs`) that executes `powershell.exe` with the exact production creation flags over a temp directory containing spaces and verifies SHA-256 handoff via `FV_UPD_PATH` / `FV_UPD_SHA`.
+  - *Upgrade note:* users upgrading from `v3.0.2` or `v4.0.0` (which both shipped with the `DETACHED_PROCESS` launcher bug) must run `FLAC_Verifier_Setup_4.0.1-win64.exe` manually once; 1-click silent auto-updates work automatically from `v4.0.1` onward (preserving `%APPDATA%\FLAC Verifier\library.db` with zero re-scans).
+
 ## [4.0.0] - 2026-11-30
 
 ### Added

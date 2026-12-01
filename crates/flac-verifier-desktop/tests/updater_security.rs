@@ -142,3 +142,86 @@ fn launch_installer_enforces_mandatory_valid_and_matching_sha256() {
     let r_missing = launch_installer(&missing.to_string_lossy(), &actual_sha, None);
     assert_eq!(r_missing["ok"], false);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_powershell_launcher_executes_script_with_spaces_in_path() {
+    use std::fs;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    use flac_verifier_desktop::updater::POWERSHELL_LAUNCHER_CREATION_FLAGS;
+
+    // Guard against reintroducing `DETACHED_PROCESS` (0x0000_0008), which
+    // conflicts with `CREATE_NO_WINDOW` and causes PowerShell 5.1 ConsoleHost
+    // to exit silently with code 0 before executing `-Command`.
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    assert_eq!(
+        POWERSHELL_LAUNCHER_CREATION_FLAGS & DETACHED_PROCESS,
+        0,
+        "POWERSHELL_LAUNCHER_CREATION_FLAGS must never include DETACHED_PROCESS"
+    );
+    assert_eq!(
+        POWERSHELL_LAUNCHER_CREATION_FLAGS,
+        CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    );
+
+    // Stage a dummy payload inside a directory whose name contains spaces
+    // (simulating user profiles like `C:\Users\Jane Doe\AppData\Local\...`).
+    let dir = TempTestDir::new("upd_ps_space");
+    let spaced_dir = dir.path().join("fv_upd space test");
+    fs::create_dir_all(&spaced_dir).expect("create spaced temp dir");
+    let fake_installer = spaced_dir.join("FLAC_Verifier_Setup_4.0.1-win64.exe");
+    fs::write(&fake_installer, b"verified-installer-payload-v4.0.1").expect("write payload");
+    let expected_sha = compute_file_sha256(&fake_installer).expect("compute payload sha256");
+    let marker = spaced_dir.join("ps_executed.marker");
+
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let ps_exe = format!(r"{sys_root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+
+    // Mirrors the production `build_powershell_launch_script` flow: env-var path
+    // handoff (zero quoting interpolation), SHA-256 verification via `-LiteralPath`,
+    // and writing a marker file in the spaced folder to prove `-Command` actually ran.
+    let script = "\
+        $ErrorActionPreference = 'Stop'; \
+        $p = $env:FV_UPD_PATH; \
+        $exp = $env:FV_UPD_SHA; \
+        $out = $env:FV_TEST_MARKER; \
+        if ([string]::IsNullOrEmpty($p) -or [string]::IsNullOrEmpty($exp) -or [string]::IsNullOrEmpty($out)) { exit 1 }; \
+        $got = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant(); \
+        if ($got -ne $exp) { exit 2 }; \
+        Set-Content -LiteralPath $out -Value $got -NoNewline -Encoding ASCII";
+
+    let status = Command::new(&ps_exe)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("FV_UPD_PATH", &fake_installer)
+        .env("FV_UPD_SHA", &expected_sha)
+        .env("FV_TEST_MARKER", &marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(POWERSHELL_LAUNCHER_CREATION_FLAGS)
+        .status()
+        .expect("spawn powershell.exe with production updater flags");
+
+    assert!(
+        status.success(),
+        "powershell.exe exited unsuccessfully: {status}"
+    );
+    assert!(
+        marker.is_file(),
+        "PowerShell script exited without executing `-Command` (marker missing at {})",
+        marker.display()
+    );
+    let written = fs::read_to_string(&marker).expect("read marker");
+    assert_eq!(written, expected_sha);
+}
