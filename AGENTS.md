@@ -80,6 +80,6 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 
 ## Known state
 
-- App version is **`4.0.1`**, `ENGINE_VERSION = "17.3"`, native Rust test suite is
-  **94 tests** on Windows / **93 tests** on Unix (`cargo test --workspace --release`),
+- App version is **`4.0.2`**, `ENGINE_VERSION = "17.3"`, native Rust test suite is
+  **95 tests** on Windows / **94 tests** on Unix (`cargo test --workspace --release`),
   and the Web test suite is **22 Node/WASM tests** (`npm --prefix web test`).

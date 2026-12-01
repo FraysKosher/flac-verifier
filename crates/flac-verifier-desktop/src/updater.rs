@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use crate::paths::is_portable_mode;
 
-pub const APP_VERSION: &str = "4.0.1";
+pub const APP_VERSION: &str = "4.0.2";
 
 /// Windows `CreateProcessW` flags for spawning the hidden `powershell.exe`
 /// updater wrapper (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`).
@@ -130,7 +130,13 @@ fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
     {
         return Err(format!("Malformed release URL: {clean:?}"));
     }
-    let rest = if clean.len() >= 8 && clean[..8].eq_ignore_ascii_case("https://") {
+    // Compare as raw bytes before slicing `&str` at byte 8 so non-ASCII URLs
+    // with multi-byte UTF-8 characters straddling byte 8 never panic.
+    let rest = if clean
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
         &clean[8..]
     } else {
         return Err(format!("Only HTTPS release URLs are permitted: {clean:?}"));
@@ -1273,6 +1279,8 @@ mod tests {
         assert!(validate_release_url("https://github.com:8443/FraysKosher/flac-verifier/releases").is_err());
         assert!(validate_release_url("https://github.com/FraysKosher/flac-verifier/../../evil/repo/releases").is_err());
         assert!(validate_release_url("https://github.com/FraysKosher/flac-verifier/%2e%2e/evil").is_err());
+        assert!(validate_release_url("abcdef\u{2019}ghi").is_err());
+        assert!(validate_release_url("http://\u{2019}evil.example/setup.exe").is_err());
         assert!(validate_release_page_url("https://github.com/FraysKosher/flac-verifier/releases/tag/v4.0.0").is_ok());
         assert!(validate_release_page_url("https://objects.githubusercontent.com/foo").is_err());
     }
@@ -1282,37 +1290,37 @@ mod tests {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(
             windows_installer_filename(APP_VERSION),
-            "FLAC_Verifier_Setup_4.0.1-win64.exe"
+            "FLAC_Verifier_Setup_4.0.2-win64.exe"
         );
         assert_eq!(
             windows_portable_filename(APP_VERSION),
-            "FLAC_Verifier_4.0.1-win64-portable.zip"
+            "FLAC_Verifier_4.0.2-win64-portable.zip"
         );
         assert_eq!(SHA256SUMS_FILENAME, "SHA256SUMS.txt");
 
         let valid_sha = "a".repeat(64);
-        let setup_name = windows_installer_filename("4.0.1");
-        let port_name = windows_portable_filename("4.0.1");
+        let setup_name = windows_installer_filename("4.0.2");
+        let port_name = windows_portable_filename("4.0.2");
         let raw = format!(
             r#"{{
-                "version": "4.0.1",
-                "release_url": "https://github.com/FraysKosher/flac-verifier/releases/tag/v4.0.1",
+                "version": "4.0.2",
+                "release_url": "https://github.com/FraysKosher/flac-verifier/releases/tag/v4.0.2",
                 "installer": {{
                     "filename": "{setup_name}",
-                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.0.1/{setup_name}",
+                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.0.2/{setup_name}",
                     "sha256": "{valid_sha}",
-                    "size": 5608457
+                    "size": 5608220
                 }},
                 "portable": {{
                     "filename": "{port_name}",
-                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.0.1/{port_name}",
+                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.0.2/{port_name}",
                     "sha256": "{valid_sha}",
-                    "size": 5376588
+                    "size": 5375929
                 }}
             }}"#
         );
         let parsed = parse_manifest(raw.as_bytes()).expect("valid manifest");
-        assert_eq!(parsed["version"], "4.0.1");
+        assert_eq!(parsed["version"], "4.0.2");
         assert_eq!(parsed["installer"]["filename"], setup_name);
         assert_eq!(parsed["installer"]["sha256"], valid_sha);
         assert_eq!(parsed["portable"]["filename"], port_name);

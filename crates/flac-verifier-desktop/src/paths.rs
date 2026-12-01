@@ -79,7 +79,15 @@ pub fn normalize_path(raw: &str) -> String {
         return String::new();
     }
 
-    if clean.len() >= 8 && clean[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    // Compare as raw bytes before slicing `&str` at byte 8: `\\?\UNC\` is pure
+    // ASCII, so a byte match guarantees index 8 is a valid UTF-8 char boundary
+    // even when unrelated paths contain multi-byte characters (e.g. `’` U+2019)
+    // straddling byte 8.
+    if clean
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
         clean = format!(r"\\{}", &clean[8..]);
     } else if let Some(rest) = clean.strip_prefix(r"\\?\") {
         clean = rest.to_string();
@@ -438,6 +446,37 @@ mod tests {
             );
             assert_eq!(normalize_path(r"\\NAS\Audio"), r"\\NAS\Audio");
             assert_eq!(path_key(r"D:\Music\Album"), path_key(r"d:/music/album/"));
+        }
+    }
+
+    #[test]
+    fn normalize_path_handles_multibyte_utf8_across_byte_8_boundary() {
+        // Exact repro of multi-byte UTF-8 characters (3-byte `’` U+2019 at
+        // bytes 6..9, CJK, and 4-byte emoji) straddling byte index 8.
+        let samples = [
+            "D:\\Bob\u{2019}s\\Album\\01.flac",
+            "M:\\80s\u{2019} Hits\\Track.flac",
+            "/mnt/a\u{2019}b/Album/01.flac",
+            "D:\\\u{65e5}\u{672c}\u{8a9e}\\Track.flac",
+            "D:\\ab\u{1f3b5}cd\\Track.flac",
+            "\\\\?\\UNC\\nas\\Bob\u{2019}s\\Album",
+        ];
+        for s in samples {
+            let norm = normalize_path(s);
+            assert!(!norm.is_empty(), "normalize_path returned empty for {s:?}");
+            let key = path_key(&norm);
+            assert!(!key.is_empty(), "path_key returned empty for {s:?}");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_path("D:\\Bob\u{2019}s\\Album\\01.flac"),
+                "D:\\Bob\u{2019}s\\Album\\01.flac"
+            );
+            assert_eq!(
+                normalize_path("\\\\?\\UNC\\nas\\Bob\u{2019}s\\Album"),
+                "\\\\nas\\Bob\u{2019}s\\Album"
+            );
         }
     }
 

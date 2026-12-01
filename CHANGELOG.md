@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.2] - 2026-12-01
+
+### Fixed
+
+- **UTF-8 char-boundary panic on Unicode library paths (`crates/flac-verifier-desktop/src/paths.rs`, `updater.rs`):**
+  - Fixed a panic in `normalize_path()` (`end byte index 8 is not a char boundary`) triggered when scanning libraries containing paths where a multi-byte UTF-8 character (such as a typographic apostrophe `’` `U+2019`, CJK characters, or emoji) straddles byte index `8` (for example `D:\Bob’s\...` or `M:\80s’ Hits\...`).
+  - Replaced raw `&str` prefix slicing (`clean[..8]`) with raw-byte comparison (`clean.as_bytes().get(..8)`) before slicing in both `paths.rs` (`\\?\UNC\`) and `updater.rs` (`https://`).
+  - Added Unicode multi-byte boundary regression tests (`normalize_path_handles_multibyte_utf8_across_byte_8_boundary` in `paths.rs` and non-ASCII URL prefix checks in `updater.rs`).
+
 ## [4.0.1] - 2026-11-30
 
 ### Fixed
