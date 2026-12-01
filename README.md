@@ -397,7 +397,9 @@ cargo build --release -p flac-verifier-cli
 
 ## Community & Acknowledgments
 
-FLAC VERIFIER has been directly improved by community bug reports, forensic edge-case testing, and honest UX feedback:
+<p align="center">
+  <img src="docs/screenshots/community_banner.png" alt="FLAC Verifier Community & Acknowledgments — Magma Spectrogram Banner" width="900">
+</p>
 
 | Contributor | Contribution | Impact |
 |---|---|---|
