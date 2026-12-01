@@ -333,11 +333,13 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$APP_TAG" >/dev/null 2>&1; then
-            gh release upload "$APP_TAG" release-assets/* --clobber
+          if gh release view "$APP_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$APP_TAG" release-assets/* --repo "$GH_REPO" --clobber
           else
             gh release create "$APP_TAG" release-assets/* \
+              --repo "$GH_REPO" \
               --draft \
               --title "FLAC VERIFIER ${APP_TAG}" \
               --generate-notes
