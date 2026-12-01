@@ -2,8 +2,6 @@ name: Release Tri-OS & WASM
 
 on:
   push:
-    branches:
-      - "v4-rust"
     tags:
       - "v*"
   workflow_dispatch:
