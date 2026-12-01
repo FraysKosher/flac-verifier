@@ -1,9 +1,14 @@
-; FLAC VERIFIER — Per-User Windows Installer (Inno Setup 6)
+; FLAC VERIFIER v4.0.0 — Per-User Windows Installer (Inno Setup 6)
 ; Zero administrator privileges required: installs into {localappdata}\Programs\FLAC Verifier
-; Preserves %APPDATA%\FLAC Verifier\library.db across upgrades and silent auto-updates.
+; Packages the single native Rust + Tauri v2 executable (FLAC_Verifier.exe) with LZMA2 compression.
+; Preserves %APPDATA%\FLAC Verifier\library.db across upgrades and silent 1-click auto-updates.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.0.2"
+  #define MyAppVersion "4.0.0"
+#endif
+
+#ifndef MyAppBinary
+  #define MyAppBinary "..\dist\FLAC_Verifier\FLAC_Verifier.exe"
 #endif
 
 #define MyAppName "FLAC Verifier"
@@ -30,7 +35,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
 OutputBaseFilename=FLAC_Verifier_Setup_{#MyAppVersion}-win64
-SetupIconFile=..\Logo\icono_app.ico
+SetupIconFile=..\crates\flac-verifier-desktop\icons\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
 SolidCompression=yes
@@ -44,8 +49,16 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; Clean up obsolete v3.0.x PyInstaller runtime artifacts during in-place upgrades to v4.0.0+.
+; User data under %APPDATA%\FLAC Verifier\ (library.db, covers, settings) is never touched.
+Type: filesandordirs; Name: "{app}\_internal"
+Type: files; Name: "{app}\flac_motor.exe"
+Type: files; Name: "{app}\FLAC_Verifier.exe.config"
+
 [Files]
-Source: "..\dist\FLAC_Verifier\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "portable.flag"
+Source: "{#MyAppBinary}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
