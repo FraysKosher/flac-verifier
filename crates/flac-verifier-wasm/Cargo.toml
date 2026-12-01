@@ -1,0 +1,14 @@
+[package]
+name = "flac-verifier-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "WebAssembly SIMD128 Engine 17.3 binding for FLAC VERIFIER Web"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+flac-verifier-core = { path = "../flac-verifier-core" }
+serde_json.workspace = true

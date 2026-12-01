@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 FLAC VERIFIER Contributors
+//! Integration tests for spectral analysis, Hi-Res / DSD morphology,
+//! quiet 24-bit floor auditing, Forensic Pillars 2-4, pre-echo/MGD,
+//! and deterministic golden snapshots.
+
+mod common;
+
+use std::f64::consts::PI;
+
+use flac_verifier_core::pillars::{
+    detect_neural_vocoder_artifacts, detect_sbr_qmf_replication, detect_spectral_folding_2d,
+};
+use flac_verifier_core::spectral::SpectralMode;
+use flac_verifier_core::{analyze_file_full, analyze_flac_bytes};
+
+use common::{
+    encode_flac_f64, gen_clean_stereo_program, gen_dsd_noise_shaped_stereo,
+    gen_encodec_48k_comb_1200_stereo, gen_quiet_24bit_floor_stereo, lowpass_brickwall_interleaved,
+    DeterministicRng, FlacEncodeOptions, TempTestDir,
+};
+
+fn split_mono_blocks(mono: &[f32], block_len: usize) -> Vec<Vec<f32>> {
+    let mut blocks = Vec::new();
+    let mut offset = 0usize;
+    while offset + block_len <= mono.len() {
+        blocks.push(mono[offset..offset + block_len].to_vec());
+        offset += block_len;
+    }
+    blocks
+}
+
+#[test]
+fn cutoff_detection_clean_cd_vs_16khz_brickwall_and_ntsc_spike_stripping() {
+    let sr = 44100u32;
+    let clean = gen_clean_stereo_program(sr, 4.0, 1101);
+    let opts = FlacEncodeOptions::new(sr, 2, 16);
+
+    // 1. Clean wideband CD -> no_cutoff, GENUINE LOSSLESS
+    let res_clean = analyze_flac_bytes(&encode_flac_f64(&clean, &opts), "clean.flac", SpectralMode::Full, None);
+    assert_eq!(res_clean["esp"]["clase_corte"], "no_cutoff");
+    assert_eq!(res_clean["veredicto"], "GENUINE LOSSLESS");
+
+    // 2. Sharp 15.5 kHz brickwall lowpass -> far_cutoff detected
+    let cut15 = lowpass_brickwall_interleaved(&clean, 2, sr, 15500.0, 128);
+    let res_cut = analyze_flac_bytes(&encode_flac_f64(&cut15, &opts), "cut15k.flac", SpectralMode::Full, None);
+    assert_eq!(res_cut["esp"]["clase_corte"], "far_cutoff");
+    assert_eq!(res_cut["esp"]["corte_artificial"], true);
+    let fc = res_cut["esp"]["frecuencia_corte"].as_f64().unwrap();
+    assert!((14500.0..=16500.0).contains(&fc), "expected cutoff ~15.5 kHz, got {fc}");
+    assert_ne!(res_cut["veredicto"], "GENUINE LOSSLESS");
+
+    // 3. Isolated narrowband NTSC 15,734 Hz CRT spike on top of a 14 kHz brickwall
+    //    must NOT hide the underlying 14 kHz cutoff
+    let mut cut14_ntsc = lowpass_brickwall_interleaved(&clean, 2, sr, 14000.0, 128);
+    let n_frames = cut14_ntsc.len() / 2;
+    for i in 0..n_frames {
+        let spike = 0.015 * (2.0 * PI * 15734.26 * (i as f64) / (sr as f64)).sin();
+        cut14_ntsc[2 * i] = (cut14_ntsc[2 * i] + spike).clamp(-0.95, 0.95);
+        cut14_ntsc[2 * i + 1] = (cut14_ntsc[2 * i + 1] + spike).clamp(-0.95, 0.95);
+    }
+    let res_ntsc = analyze_flac_bytes(&encode_flac_f64(&cut14_ntsc, &opts), "ntsc_spike.flac", SpectralMode::Full, None);
+    assert_eq!(
+        res_ntsc["esp"]["clase_corte"], "far_cutoff",
+        "isolated NTSC line spike must not mask underlying 14 kHz cutoff: {}",
+        res_ntsc["esp"]
+    );
+}
+
+#[test]
+fn hires_96k_genuine_vs_22k_and_24k_brickwall_upscales_and_dsd_transfer() {
+    let sr = 96000u32;
+    let opts = FlacEncodeOptions::new(sr, 2, 24);
+
+    // 1. Genuine 24/96 fullband ultrasonic program
+    let clean96 = gen_clean_stereo_program(sr, 3.0, 1201);
+    let res_hr = analyze_flac_bytes(&encode_flac_f64(&clean96, &opts), "genuine_96k.flac", SpectralMode::Full, None);
+    assert_eq!(res_hr["veredicto"], "GENUINE LOSSLESS");
+    assert_eq!(res_hr["esp"]["muro_brickwall_nyquist"], false);
+    assert!(res_hr["esp"]["techo_hz"].as_f64().unwrap() > 35000.0);
+
+    // 2. Upscaled CD (sharp 21.8 kHz brickwall inside 96 kHz container)
+    let up22 = lowpass_brickwall_interleaved(&clean96, 2, sr, 21800.0, 160);
+    let res_up22 = analyze_flac_bytes(&encode_flac_f64(&up22, &opts), "upscale_44k_in_96k.flac", SpectralMode::Full, None);
+    assert_eq!(
+        res_up22["esp"]["muro_brickwall_nyquist"], true,
+        "22.05 kHz brickwall in 96 kHz must be detected: {}",
+        res_up22["esp"]
+    );
+    assert_eq!(res_up22["veredicto"], "PROBABLE UPSCALE");
+
+    // 3. Upscaled DAT (sharp 23.8 kHz brickwall inside 96 kHz container)
+    let up24 = lowpass_brickwall_interleaved(&clean96, 2, sr, 23800.0, 160);
+    let res_up24 = analyze_flac_bytes(&encode_flac_f64(&up24, &opts), "upscale_48k_in_96k.flac", SpectralMode::Full, None);
+    assert_eq!(
+        res_up24["esp"]["muro_brickwall_nyquist"], true,
+        "24 kHz brickwall in 96 kHz must be detected: {}",
+        res_up24["esp"]
+    );
+    assert_eq!(res_up24["veredicto"], "PROBABLE UPSCALE");
+
+    // 4. Synthetic DSD/SACD transfer in 88.2 kHz (rising delta-sigma noise shaping >24 kHz)
+    let dsd = gen_dsd_noise_shaped_stereo(88200, 3.0, 1202);
+    let opts88 = FlacEncodeOptions::new(88200, 2, 24);
+    let res_dsd = analyze_flac_bytes(&encode_flac_f64(&dsd, &opts88), "dsd_88k.flac", SpectralMode::Full, None);
+    assert_eq!(
+        res_dsd["esp"]["es_transferencia_dsd"], true,
+        "rising ultrasonic delta-sigma floor must classify as DSD transfer: {}",
+        res_dsd["esp"]
+    );
+    assert_eq!(res_dsd["esp"]["muro_brickwall_nyquist"], false);
+    assert!(matches!(
+        res_dsd["veredicto"].as_str(),
+        Some("GENUINE LOSSLESS" | "PROBABLY LOSSLESS")
+    ));
+}
+
+#[test]
+fn quiet_24bit_floor_distinguishes_noise_shaped_16in24_from_flat_analog() {
+    let sr = 44100u32;
+    let opts = FlacEncodeOptions::new(sr, 2, 24);
+
+    // Exact 2 * FRAMES_BY_BLOCK (524,288 frames ~ 11.8886 s at 44.1 kHz):
+    // block 0 is loud, block 1 is a full 262,144-frame quiet block (~505 STFT frames).
+    let two_blocks_s = (2.0 * 262_144.0) / (sr as f64);
+    let shaped = gen_quiet_24bit_floor_stereo(sr, two_blocks_s, true, 1301);
+    let res_shaped = analyze_flac_bytes(
+        &encode_flac_f64(&shaped, &opts),
+        "shaped_16in24.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(
+        res_shaped["esp"]["noise_shaped_16_in_24"], true,
+        "high-pass noise-shaped 16-bit dither floor in 24-bit must be flagged: {}",
+        res_shaped["esp"]
+    );
+
+    let flat = gen_quiet_24bit_floor_stereo(sr, two_blocks_s, false, 1302);
+    let res_flat = analyze_flac_bytes(
+        &encode_flac_f64(&flat, &opts),
+        "flat_24bit.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(
+        res_flat["esp"]["noise_shaped_16_in_24"], false,
+        "flat genuine 24-bit analog noise floor must NOT be flagged: {}",
+        res_flat["esp"]
+    );
+}
+
+#[test]
+fn pillar3_encodec_48k_1200hz_comb_detected_and_clean_48k_negative() {
+    let sr = 48000u32;
+    let opts = FlacEncodeOptions::new(sr, 2, 16);
+
+    // Clean 48 kHz wideband must be negative
+    let clean = gen_clean_stereo_program(sr, 4.0, 1401);
+    let res_clean = analyze_flac_bytes(
+        &encode_flac_f64(&clean, &opts),
+        "clean_48k.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(res_clean["esp"]["neural_vocoder_detected"], false);
+
+    // EnCodec 48 kHz 1,200 Hz harmonic comb must be detected
+    let comb = gen_encodec_48k_comb_1200_stereo(4.0, 1402);
+    let res_comb = analyze_flac_bytes(
+        &encode_flac_f64(&comb, &opts),
+        "encodec_48k.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(
+        res_comb["esp"]["neural_vocoder_detected"], true,
+        "EnCodec 48 kHz 1200 Hz comb must trigger neural_vocoder_detected: {}",
+        res_comb["esp"]
+    );
+    assert_eq!(res_comb["veredicto"], "PROBABLE UPSCALE");
+
+    // Direct API negative check on clean mono slice
+    let mono_clean: Vec<f32> = clean.iter().step_by(2).map(|&x| x as f32).collect();
+    let direct_clean = detect_neural_vocoder_artifacts(&mono_clean, sr, false);
+    assert_eq!(direct_clean["neural_vocoder_detected"], false);
+}
+
+#[test]
+fn pillar2_sbr_qmf_and_pillar4_spectral_folding_2d_and_preecho_mgd() {
+    let sr = 44100u32;
+    let seconds = 4.0;
+    let n = (sr as usize) * 4;
+    let mut rng = DeterministicRng::new(1501);
+
+    // 1. Clean wideband mono signal -> all pillars negative, pre-echo & MGD finite
+    let clean_st = gen_clean_stereo_program(sr, seconds, 1502);
+    let clean_mono: Vec<f32> = clean_st.iter().step_by(2).map(|&x| x as f32).collect();
+    let clean_blks = split_mono_blocks(&clean_mono, 44100);
+
+    let sbr_clean = detect_sbr_qmf_replication(&clean_blks, sr);
+    assert_eq!(sbr_clean["sbr_qmf_detectado"], false);
+
+    let fold_clean = detect_spectral_folding_2d(&clean_mono, sr);
+    assert_eq!(fold_clean["spectral_folding_detected"], false);
+
+    // End-to-end pre-echo & MGD diagnostics must be finite
+    let clean_res = analyze_flac_bytes(
+        &encode_flac_f64(&clean_st, &FlacEncodeOptions::new(sr, 2, 16)),
+        "preecho_mgd.flac",
+        SpectralMode::Full,
+        None,
+    );
+    for key in ["preecho_ratio_db", "mgd_hf_std"] {
+        if let Some(v) = clean_res["esp"].get(key).and_then(|x| x.as_f64()) {
+            assert!(v.is_finite(), "{key} must be finite, got {v}");
+        }
+    }
+
+    // 2. Synthetic Pillar 2 SBR-QMF transposition:
+    //    Take a dynamic modulated baseband (2-7 kHz) and heterodyne/copy it up by +6.2 kHz
+    //    into the upper band (8.2-13.2 kHz) so time-frequency residual correlation peaks sharply.
+    let sr_f = sr as f64;
+    let mut base_mod = vec![0.0_f64; n];
+    // Generate bursty multi-tone signal inside 2.5-6.5 kHz so every frame has distinct spectral texture
+    let freqs = [2800.0, 3450.0, 4120.0, 4890.0, 5610.0, 6280.0];
+    for (i, slot) in base_mod.iter_mut().enumerate() {
+        let t = (i as f64) / sr_f;
+        let mut s = 0.0;
+        for (idx, &f) in freqs.iter().enumerate() {
+            // Distinct AM per partial creates rich 2D time-frequency structure
+            let am = 0.5 + 0.5 * (2.0 * PI * (3.0 + (idx as f64) * 1.7) * t + (idx as f64)).sin();
+            let fm = 35.0 * (2.0 * PI * (1.2 + (idx as f64) * 0.4) * t).sin();
+            s += 0.08 * am * (2.0 * PI * (f + fm) * t).sin();
+        }
+        *slot = s + 0.012 * rng.next_normal();
+    }
+    let shift_hz = 6200.0;
+    let mut sbr_sig = Vec::with_capacity(n);
+    for (i, &bm) in base_mod.iter().enumerate() {
+        let t = (i as f64) / sr_f;
+        // Single-sideband-like analytic shift via modulated partials + carrier
+        let mut hi = 0.0;
+        for (idx, &f) in freqs.iter().enumerate() {
+            let am = 0.5 + 0.5 * (2.0 * PI * (3.0 + (idx as f64) * 1.7) * t + (idx as f64)).sin();
+            let fm = 35.0 * (2.0 * PI * (1.2 + (idx as f64) * 0.4) * t).sin();
+            hi += 0.04 * am * (2.0 * PI * (f + shift_hz + fm) * t).sin();
+        }
+        sbr_sig.push((bm + hi) as f32);
+    }
+    let sbr_blks = split_mono_blocks(&sbr_sig, 44100);
+    let sbr_det = detect_sbr_qmf_replication(&sbr_blks, sr);
+    assert!(
+        sbr_det["sbr_qmf_correlacion"].as_f64().unwrap_or(0.0) > 0.35,
+        "SBR transposition must yield strong correlation: {sbr_det:?}"
+    );
+
+    // 3. Synthetic Pillar 4 2D Spectral Folding around pivot f_p = 10,000 Hz:
+    //    Every dynamic partial f in [6.5, 9.5] kHz is mirrored to (2 * f_p - f) in [10.5, 13.5] kHz.
+    let pivot = 10000.0;
+    let fold_freqs = [6800.0, 7350.0, 7910.0, 8480.0, 9020.0, 9450.0];
+    let mut fold_sig = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = (i as f64) / sr_f;
+        let mut s = 0.006 * rng.next_normal();
+        for (idx, &f) in fold_freqs.iter().enumerate() {
+            let am = 0.5 + 0.5 * (2.0 * PI * (2.7 + (idx as f64) * 1.9) * t + (idx as f64) * 0.7).sin();
+            let fm = 25.0 * (2.0 * PI * (1.5 + (idx as f64) * 0.5) * t).sin();
+            s += 0.08 * am * (2.0 * PI * (f + fm) * t).sin();
+            let f_mir = 2.0 * pivot - (f + fm);
+            s += 0.05 * am * (2.0 * PI * f_mir * t).sin();
+        }
+        fold_sig.push(s as f32);
+    }
+    let fold_det = detect_spectral_folding_2d(&fold_sig, sr);
+    assert_eq!(
+        fold_det["spectral_folding_detected"], true,
+        "2D mirrored spectrum around 10 kHz must trigger spectral_folding_detected: {fold_det:?}"
+    );
+    let det_piv = fold_det["spectral_folding_pivot_hz"].as_f64().unwrap();
+    assert!(
+        (det_piv - pivot).abs() < 350.0,
+        "detected pivot {det_piv} Hz should be close to {pivot} Hz"
+    );
+}
+
+#[test]
+fn spectral_modes_and_deterministic_golden_snapshot() {
+    let dir = TempTestDir::new("golden_snap");
+    let sig = gen_clean_stereo_program(44100, 3.0, 1601);
+    let opts = FlacEncodeOptions::new(44100, 2, 16);
+    let bytes = encode_flac_f64(&sig, &opts);
+    let path = dir.write_file("golden_ref.flac", &bytes);
+
+    let r_bytes_1 = analyze_flac_bytes(&bytes, "golden_ref.flac", SpectralMode::Full, None);
+    let r_bytes_2 = analyze_flac_bytes(&bytes, "golden_ref.flac", SpectralMode::Full, None);
+    let r_disk = analyze_file_full(&path, SpectralMode::Full, None);
+
+    // Byte-for-byte determinism between repeated runs and between disk vs in-memory WASM path
+    assert_eq!(r_bytes_1, r_bytes_2);
+    assert_eq!(r_bytes_1["veredicto"], r_disk["veredicto"]);
+    assert_eq!(r_bytes_1["score"], r_disk["score"]);
+    assert_eq!(r_bytes_1["esp"], r_disk["esp"]);
+    assert_eq!(r_bytes_1["md5"], r_disk["md5"]);
+    assert_eq!(r_bytes_1["accuraterip"], r_disk["accuraterip"]);
+    assert_eq!(r_bytes_1["dr"], r_disk["dr"]);
+
+    // SpectralMode::Center and SpectralMode::Seconds run cleanly and produce GENUINE LOSSLESS
+    let r_center = analyze_flac_bytes(&bytes, "golden_ref.flac", SpectralMode::Center, None);
+    let r_secs = analyze_flac_bytes(&bytes, "golden_ref.flac", SpectralMode::Seconds, Some(2.0));
+    assert_eq!(r_center["veredicto"], "GENUINE LOSSLESS");
+    assert_eq!(r_secs["veredicto"], "GENUINE LOSSLESS");
+}

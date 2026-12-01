@@ -1,0 +1,28 @@
+[package]
+name = "flac-verifier-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "FLAC VERIFIER v4 desktop shell built with Tauri v2, SQLite WAL, and pure-Rust Engine 17.3"
+
+[[bin]]
+name = "flac-verifier-desktop"
+path = "src/main.rs"
+# All desktop tests live in `src/lib.rs` and `tests/`; disabling the GUI binary
+# test harness avoids Windows `0xc0000142` (WebView2 DLL init) in headless CI.
+test = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+flac-verifier-core = { path = "../flac-verifier-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tauri = { version = "2", features = ["custom-protocol"] }
+tauri-plugin-dialog = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }

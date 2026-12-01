@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/flac-verifier-core",
+    "crates/flac-verifier-cli",
+    "crates/flac-verifier-wasm",
+    "crates/flac-verifier-desktop",
+]
+
+[workspace.package]
+version = "4.0.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+authors = ["FLAC VERIFIER Contributors"]
+
+[workspace.dependencies]
+claxon = "0.4"
+md-5 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[profile.dev.package.libsqlite3-sys]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

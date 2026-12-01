@@ -1,18 +1,41 @@
-# ─── Build artefacts ─────────────────────────────────────────────────────────
-# `python build.py` regenerates them; they are not versioned (dist/ is ~200 MB).
-# The release ZIP (~90 MB) is attached to the GitHub release, not to the repository.
+# ─── Rust / Cargo / Tauri / WASM ─────────────────────────────────────────────
+/target/
+crates/*/target/
+crates/flac-verifier-desktop/gen/
+**/*.rs.bk
+*.pdb
+*.d
+
+# ─── Build & Packaging Artifacts (Inno Setup / Portable / Releases) ───────────
 build/
 dist/
+*.exe
+*.msi
+*.dmg
+*.AppImage
+*.deb
 *.zip
-*.spec.bak
+*.tar.gz
+SHA256SUMS*.txt
+latest.json
+portable.flag
 
-# ─── Analysis cache and results ──────────────────────────────────────────────
-# The spectrograms and the report are program output, not sources.
+# ─── Local Databases, Caches & Analysis Outputs ──────────────────────────────
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 _spectrograms/
 _espectrogramas/
 flac_verifier_report.pdf
 
-# ─── Python ──────────────────────────────────────────────────────────────────
+# ─── Web Build & Node ────────────────────────────────────────────────────────
+web/_site/
+web/.fixtures/
+web/node_modules/
+
+# ─── Python / Auxiliary Tooling ──────────────────────────────────────────────
 __pycache__/
 *.py[cod]
 *$py.class
@@ -23,45 +46,34 @@ venv/
 env/
 .python-version
 
-# ─── Tools and editors ───────────────────────────────────────────────────────
+# ─── Tools & Editors ─────────────────────────────────────────────────────────
 .pytest_cache/
 .mypy_cache/
 .coverage
 htmlcov/
-.Rhistory
-.RData
 .idea/
 .vscode/
 *.swp
 *~
 
-# ─── System ──────────────────────────────────────────────────────────────────
+# ─── OS & Local Audit Environment ────────────────────────────────────────────
 Thumbs.db
 desktop.ini
 .DS_Store
-
-# ─── Local audit environment ─────────────────────────────────────────────────
-# Per-project directories used to isolate LOCALAPPDATA/TEMP while verifying.
 .localappdata/
 .tmp/
 .local_corpus.json
 
-# ─── Test audio ──────────────────────────────────────────────────────────────
-# The tests generate their own fixtures in a temporary directory, so no .flac
-# should ever reach the repository.
+# ─── Audio Files (never commit private audio) ────────────────────────────────
 *.flac
 *.wav
 *.mp3
 *.m4a
-!tests/fixtures_*.flac
+*.ogg
+*.opus
 
-# ─── Loose debug output ──────────────────────────────────────────────────────
+# ─── Debug Logs & Temporary Exports ──────────────────────────────────────────
 *.log
 _salida*.txt
-# Temporary dumps of a script's own output: never part of the project.
 _*.txt
-
-# ─── Old exports ─────────────────────────────────────────────────────────────
-# README.html is a stale render of the README (it said "54 tests"): README.md is
-# the real one, so the HTML is not published.
 README.html

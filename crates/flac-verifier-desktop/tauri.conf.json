@@ -1,0 +1,58 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FLAC Verifier",
+  "version": "4.0.0",
+  "identifier": "com.flacverifier.desktop",
+  "build": {
+    "frontendDist": "./ui_v3"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "title": "FLAC Verifier",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 980,
+        "minHeight": 640,
+        "resizable": true,
+        "dragDropEnabled": true,
+        "backgroundColor": "#0d0f11"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' http://fvcover.localhost fvcover: data: blob:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "dmg",
+      "appimage",
+      "deb"
+    ],
+    "copyright": "Copyright (C) 2026 FLAC VERIFIER Contributors",
+    "license": "AGPL-3.0-or-later",
+    "category": "Music",
+    "shortDescription": "Forensic FLAC authenticity verifier (Engine 17.3)",
+    "longDescription": "Open-source forensic audio verifier that detects lossy transcodes (MP3, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural upscales, upscaled Hi-Res, and fake 24/32-bit FLAC containers with a persistent SQLite library, interactive Canvas spectrograms, and pure-Rust PDF reports.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
+    "linux": {
+      "deb": {
+        "section": "sound"
+      }
+    }
+  }
+}

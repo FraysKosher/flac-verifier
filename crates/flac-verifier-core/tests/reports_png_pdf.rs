@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 FLAC VERIFIER Contributors
+//! Strict specification compliance tests for the pure-Rust Magma PNG encoder
+//! and the pure-Rust PDF 1.4 forensic report generator.
+
+mod common;
+
+use std::fs;
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+use flate2::read::ZlibDecoder;
+use serde_json::json;
+
+use flac_verifier_core::report_pdf::{
+    generate_pdf_report, generate_pdf_report_cancellable, report_path,
+};
+use flac_verifier_core::report_png::{
+    encode_png_rgb, render_spectrogram_rgb, save_spectrogram_png,
+};
+use flac_verifier_core::spectrogram::SpectrogramGrid;
+
+use common::{encode_flac_f64, gen_clean_stereo_program, FlacEncodeOptions, TempTestDir};
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Validates PNG signature, every chunk's IEEE CRC-32, IHDR fields, IDAT zlib
+/// decompression + Sub unfiltering, and IEND termination.
+fn validate_and_decode_png_rgb(png: &[u8]) -> (usize, usize, Vec<u8>) {
+    assert!(png.len() >= 8 + 25 + 12);
+    assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut pos = 8usize;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut idat_all = Vec::new();
+    let mut saw_ihdr = false;
+    let mut saw_iend = false;
+
+    while pos < png.len() {
+        assert!(pos + 12 <= png.len(), "truncated PNG chunk at offset {pos}");
+        let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+        let ctype = &png[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start + len;
+        assert!(data_end + 4 <= png.len(), "truncated PNG chunk payload");
+        let payload = &png[data_start..data_end];
+        let stored_crc = u32::from_be_bytes(png[data_end..data_end + 4].try_into().unwrap());
+        let calc_crc = crc32_ieee(&png[pos + 4..data_end]);
+        assert_eq!(
+            stored_crc,
+            calc_crc,
+            "CRC-32 mismatch on PNG chunk {:?}",
+            String::from_utf8_lossy(ctype)
+        );
+
+        match ctype {
+            b"IHDR" => {
+                assert_eq!(len, 13);
+                width = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+                height = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
+                assert_eq!(payload[8], 8, "bit depth must be 8");
+                assert_eq!(payload[9], 2, "color type must be RGB (2)");
+                assert_eq!(payload[10], 0, "compression method must be 0");
+                assert_eq!(payload[11], 0, "filter method must be 0");
+                assert_eq!(payload[12], 0, "interlace must be 0");
+                saw_ihdr = true;
+            }
+            b"IDAT" => idat_all.extend_from_slice(payload),
+            b"IEND" => {
+                assert_eq!(len, 0);
+                saw_iend = true;
+            }
+            _ => {}
+        }
+        pos = data_end + 4;
+    }
+
+    assert!(saw_ihdr && saw_iend, "PNG must contain IHDR and IEND");
+    assert_eq!(pos, png.len());
+
+    let mut raw = Vec::new();
+    ZlibDecoder::new(&idat_all[..])
+        .read_to_end(&mut raw)
+        .expect("IDAT must be valid zlib stream");
+    let stride = width * 3;
+    assert_eq!(raw.len(), height * (stride + 1));
+
+    // Unfilter every scanline (supports filter 0 None and filter 1 Sub)
+    let mut rgb = vec![0u8; height * stride];
+    for y in 0..height {
+        let row = &raw[y * (stride + 1)..(y + 1) * (stride + 1)];
+        let dst = &mut rgb[y * stride..(y + 1) * stride];
+        match row[0] {
+            0 => dst.copy_from_slice(&row[1..]),
+            1 => {
+                for i in 0..stride {
+                    let left = if i >= 3 { dst[i - 3] } else { 0 };
+                    dst[i] = row[i + 1].wrapping_add(left);
+                }
+            }
+            other => panic!("unexpected PNG scanline filter type {other}"),
+        }
+    }
+    (width, height, rgb)
+}
+
+#[test]
+fn png_magma_encoder_roundtrip_crc_sub_filter_overlays_and_disk_save() {
+    let dir = TempTestDir::new("png_spec");
+
+    // 1. Direct RGB round-trip through PNG Sub filter + zlib + IEEE CRC-32
+    let mut src_rgb = Vec::with_capacity(64 * 32 * 3);
+    for y in 0..32u8 {
+        for x in 0..64u8 {
+            src_rgb.push(x.wrapping_mul(4));
+            src_rgb.push(y.wrapping_mul(8));
+            src_rgb.push(x ^ y);
+        }
+    }
+    let png = encode_png_rgb(64, 32, &src_rgb).expect("encode_png_rgb");
+    let (w, h, decoded_rgb) = validate_and_decode_png_rgb(&png);
+    assert_eq!((w, h), (64, 32));
+    assert_eq!(decoded_rgb, src_rgb, "unfiltered PNG pixels must match source RGB bit-for-bit");
+
+    // 2. Spectrogram rendering with forensic overlay markers changes pixels vs clean render
+    let grid = SpectrogramGrid {
+        width: 180,
+        height: 90,
+        sample_rate: 44100,
+        nyquist_hz: 22050.0,
+        duration_s: 120.0,
+        min_db: -130.0,
+        max_db: 0.0,
+        grid_bytes: (0..(180 * 90)).map(|i| ((i * 7) % 256) as u8).collect(),
+    };
+    let clean_render = render_spectrogram_rgb(&grid, None);
+    let overlaid_res = json!({
+        "esp": {
+            "muro_brickwall_nyquist": true,
+            "techo_hz": 16000.0,
+            "gradiente_nyquist_db_khz": 48.0,
+            "mdct_lattice_detected": true,
+            "mdct_lattice_family": "PQMF-576 (MP3)",
+            "mdct_lattice_snr": 15.2,
+            "sbr_qmf_detectado": true,
+            "sbr_qmf_z": 11.4,
+            "spectral_folding_detected": true,
+            "spectral_folding_pivot_hz": 10000.0,
+            "neural_vocoder_detected": true,
+            "vocoder_hf_comb_z": 18.0
+        }
+    });
+    let marked_render = render_spectrogram_rgb(&grid, Some(&overlaid_res));
+    assert_eq!(clean_render.width, marked_render.width);
+    assert_eq!(clean_render.height, marked_render.height);
+    assert_ne!(
+        clean_render.rgb, marked_render.rgb,
+        "forensic overlay markers must visibly draw onto the spectrogram canvas"
+    );
+    let marked_png = encode_png_rgb(marked_render.width, marked_render.height, &marked_render.rgb).unwrap();
+    let (mw, mh, _) = validate_and_decode_png_rgb(&marked_png);
+    assert_eq!((mw, mh), (marked_render.width, marked_render.height));
+
+    // 3. save_spectrogram_png writes valid PNG atomically to `<album>/_spectrograms/`
+    let sig = gen_clean_stereo_program(44100, 1.5, 3001);
+    let flac_path = dir.write_file(
+        "01 - SaveTest.flac",
+        &encode_flac_f64(&sig, &FlacEncodeOptions::new(44100, 2, 16)),
+    );
+    let saved = save_spectrogram_png(&flac_path, Some(&overlaid_res), None)
+        .expect("save_spectrogram_png");
+    assert!(saved.exists());
+    let saved_bytes = fs::read(&saved).unwrap();
+    let (sw, sh, _) = validate_and_decode_png_rgb(&saved_bytes);
+    assert!(sw > 700 && sh > 300);
+}
+
+#[test]
+fn pdf_14_strict_spec_xref_flate_streams_escaping_unicode_and_pagination() {
+    let dir = TempTestDir::new("pdf_strict");
+    let album_dir = dir.path().join("Album (日本語) [한국어] Кириллица 🎵");
+    fs::create_dir_all(&album_dir).unwrap();
+
+    // Track 0 has 30 issues with parentheses, backslashes, WinAnsi symbols, CJK, Cyrillic, and emoji
+    let issues: Vec<String> = (1..=30)
+        .map(|i| {
+            format!(
+                "Finding ({i}) \\ path\\to\\file: σ ≥ 12.0 ≤ 18.5 — €50 日本語 한국어 Кириллица 🔥"
+            )
+        })
+        .collect();
+
+    let mut tracks = Vec::with_capacity(55);
+    tracks.push(json!({
+        "indice_original": 0,
+        "archivo": "01 - Track (Mix \\ Rev) 日本語 한국어 🎵.flac",
+        "veredicto": "PROBABLE UPSCALE",
+        "score": 0.0,
+        "meta": {"sample_rate": 96000, "bits_per_sample": 24, "canales": 2, "duracion": 215.4},
+        "md5": {"estado": "match"},
+        "dr": 8.4,
+        "esp": {"techo_hz": 22050.0, "clase_corte": "far_cutoff", "frecuencia_corte": 22000.0},
+        "problemas": issues,
+        "notes": ["Note with (nested (parens)) and \\\\ trailing slash \\"]
+    }));
+    for i in 1..55 {
+        tracks.push(json!({
+            "indice_original": i,
+            "archivo": format!("{:02} - Track (Part {}) [€100].flac", i + 1, i),
+            "veredicto": if i % 7 == 0 { "SUSPICIOUS" } else { "GENUINE LOSSLESS" },
+            "score": if i % 7 == 0 { 0.55 } else { 0.96 },
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16, "canales": 2, "duracion": 190.0},
+            "md5": {"estado": "match"},
+            "dr": 11.2,
+            "esp": {"techo_hz": 22050.0, "clase_corte": "no_cutoff"},
+            "problemas": [],
+            "notes": []
+        }));
+    }
+
+    let grid = SpectrogramGrid {
+        width: 100,
+        height: 50,
+        sample_rate: 96000,
+        nyquist_hz: 48000.0,
+        duration_s: 215.4,
+        min_db: -130.0,
+        max_db: 0.0,
+        grid_bytes: vec![120u8; 100 * 50],
+    };
+
+    let outcome = generate_pdf_report(&album_dir, &tracks, Some(dir.path()), |r| {
+        if r["indice_original"].as_u64() == Some(0) {
+            Some(grid.clone())
+        } else {
+            None
+        }
+    });
+    assert!(outcome.ok, "PDF generation failed: {:?}", outcome.error);
+    // Cover (1) + Track 0 (>=2 pages for 30 issues + spectrogram) + 54 tracks + >=2 summary pages
+    assert!(outcome.paginas >= 59, "got {} pages", outcome.paginas);
+
+    let pdf_path = PathBuf::from(outcome.ruta.unwrap());
+    let bytes = fs::read(&pdf_path).unwrap();
+
+    // 1. Strict PDF 1.4 binary header
+    assert!(bytes.starts_with(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n"));
+
+    // 2. Exact xref offset, startxref, and strict 20-byte xref entries pointing to valid objects
+    let xref_pos = bytes
+        .windows(6)
+        .rposition(|w| w == b"\nxref\n")
+        .map(|p| p + 1)
+        .expect("xref section");
+    let expected_tail = format!("startxref\n{xref_pos}\n%%EOF\n");
+    assert!(
+        bytes.ends_with(expected_tail.as_bytes()),
+        "startxref must match exact byte offset of xref"
+    );
+
+    let after_xref = &bytes[xref_pos + 5..];
+    let nl = after_xref.iter().position(|&b| b == b'\n').unwrap();
+    let hdr_line = std::str::from_utf8(&after_xref[..nl]).unwrap();
+    let obj_count: usize = hdr_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert!(obj_count > 60);
+
+    let entries = &after_xref[nl + 1..];
+    let mut flate_streams_verified = 0usize;
+    let mut page_streams_verified = 0usize;
+
+    for obj_id in 0..obj_count {
+        let entry = &entries[obj_id * 20..(obj_id + 1) * 20];
+        assert_eq!(entry.len(), 20);
+        if obj_id == 0 {
+            assert_eq!(entry, b"0000000000 65535 f\r\n");
+            continue;
+        }
+        assert!(entry.ends_with(b" 00000 n\r\n"), "bad xref entry #{obj_id}");
+        let off: usize = std::str::from_utf8(&entry[..10]).unwrap().parse().unwrap();
+        let prefix = format!("{obj_id} 0 obj\n");
+        assert!(
+            bytes[off..].starts_with(prefix.as_bytes()),
+            "xref offset {off} does not start with `{}`",
+            prefix.trim()
+        );
+
+        // Locate endobj and verify any /FlateDecode stream decompresses cleanly
+        let end_rel = bytes[off..]
+            .windows(7)
+            .position(|w| w == b"\nendobj")
+            .expect("object endobj");
+        let obj_slice = &bytes[off..off + end_rel];
+        if obj_slice.windows(12).any(|w| w == b"/FlateDecode") {
+            let st_rel = obj_slice
+                .windows(7)
+                .position(|w| w == b"stream\n")
+                .expect("stream start");
+            let en_rel = obj_slice
+                .windows(10)
+                .rposition(|w| w == b"\nendstream")
+                .expect("stream end");
+            let compressed = &obj_slice[st_rel + 7..en_rel];
+            let mut decompressed = Vec::new();
+            ZlibDecoder::new(compressed)
+                .read_to_end(&mut decompressed)
+                .unwrap_or_else(|e| panic!("FlateDecode failed on obj #{obj_id}: {e}"));
+            flate_streams_verified += 1;
+
+            // For page content streams (not /Image XObjects), check balanced PDF string escaping
+            if !obj_slice.windows(15).any(|w| w == b"/Subtype /Image") {
+                page_streams_verified += 1;
+                // Walk PDF literal strings `(...)` respecting `\` escapes to prove zero syntax corruption
+                let mut in_str = false;
+                let mut depth = 0i32;
+                let mut escaped = false;
+                for &b in &decompressed {
+                    if !in_str {
+                        if b == b'(' {
+                            in_str = true;
+                            depth = 1;
+                        }
+                    } else if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            in_str = false;
+                        }
+                    }
+                }
+                assert!(
+                    !in_str && depth == 0 && !escaped,
+                    "unbalanced PDF literal string in content stream of obj #{obj_id}"
+                );
+            }
+        }
+    }
+
+    assert!(flate_streams_verified >= 60);
+    assert!(page_streams_verified >= 59);
+
+    // 3. report_path sanitization strips forbidden Windows filename characters
+    let weird = dir.path().join("A<B>:C|D");
+    let rp = report_path(&weird, Some(dir.path()));
+    let fname = rp.file_name().unwrap().to_string_lossy();
+    assert!(!fname.contains('<') && !fname.contains('>') && !fname.contains(':') && !fname.contains('|'));
+
+    // 4. Cancelled generation does not write a file
+    let cancel = AtomicBool::new(true);
+    let aborted = generate_pdf_report_cancellable(
+        &album_dir,
+        &tracks[..1],
+        Some(dir.path()),
+        Some(&cancel),
+        |_| None,
+    );
+    assert!(!aborted.ok);
+    assert!(aborted.ruta.is_none());
+}

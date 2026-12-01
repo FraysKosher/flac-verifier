@@ -1,0 +1,15 @@
+[package]
+name = "flac-verifier-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Multi-OS CLI for FLAC VERIFIER (Engine 17.3)"
+
+[[bin]]
+name = "flac-verifier-rs"
+path = "src/main.rs"
+
+[dependencies]
+flac-verifier-core = { path = "../flac-verifier-core" }
+serde_json.workspace = true
