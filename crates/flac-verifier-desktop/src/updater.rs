@@ -1118,7 +1118,11 @@ fn build_powershell_launch_script(pid: u32) -> String {
          $p = $env:FV_UPD_PATH; \
          $exp = $env:FV_UPD_SHA; \
          if ([string]::IsNullOrEmpty($p) -or [string]::IsNullOrEmpty($exp)) {{ exit 1 }}; \
-         $got = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant(); \
+         $fs = [System.IO.File]::OpenRead($p); \
+         try {{ $sha = [System.Security.Cryptography.SHA256]::Create(); \
+           try {{ $got = ([System.BitConverter]::ToString($sha.ComputeHash($fs))).Replace('-','').ToLowerInvariant() }} \
+           finally {{ $sha.Dispose() }} }} \
+         finally {{ $fs.Dispose() }}; \
          if ($got -ne $exp) {{ Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; exit 1 }}; \
          Start-Process -FilePath $p -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/SP-')"
     )
@@ -1168,6 +1172,9 @@ pub fn launch_installer(
             // PowerShell 5.1 `ConsoleHost` to exit silently with code 0 without
             // running `-Command`. `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`
             // gives PowerShell a hidden console host and survives parent exit.
+            // Clear inherited `PSModulePath` so Windows PowerShell 5.1 never
+            // loads incompatible PowerShell 7 (.NET 8+) modules when the app
+            // was launched from `pwsh.exe`.
             cmd.args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1176,6 +1183,7 @@ pub fn launch_installer(
                 "-Command",
                 &script,
             ])
+            .env_remove("PSModulePath")
             .env("FV_UPD_PATH", installer_path)
             .env("FV_UPD_SHA", &expected_sha)
             .stdin(Stdio::null())

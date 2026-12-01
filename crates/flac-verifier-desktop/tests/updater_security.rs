@@ -177,22 +177,35 @@ fn windows_powershell_launcher_executes_script_with_spaces_in_path() {
     fs::write(&fake_installer, b"verified-installer-payload-v4.0.1").expect("write payload");
     let expected_sha = compute_file_sha256(&fake_installer).expect("compute payload sha256");
     let marker = spaced_dir.join("ps_executed.marker");
+    let err_log = spaced_dir.join("ps_error.log");
 
     let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let ps_exe = format!(r"{sys_root}\System32\WindowsPowerShell\v1.0\powershell.exe");
 
     // Mirrors the production `build_powershell_launch_script` flow: env-var path
-    // handoff (zero quoting interpolation), SHA-256 verification via `-LiteralPath`,
-    // and writing a marker file in the spaced folder to prove `-Command` actually ran.
+    // handoff (zero quoting interpolation), pure .NET SHA-256 verification
+    // (immune to `PSModulePath` / ExecutionPolicy), and writing a marker file in
+    // the spaced folder to prove `-Command` actually ran.
     let script = "\
-        $ErrorActionPreference = 'Stop'; \
-        $p = $env:FV_UPD_PATH; \
-        $exp = $env:FV_UPD_SHA; \
-        $out = $env:FV_TEST_MARKER; \
-        if ([string]::IsNullOrEmpty($p) -or [string]::IsNullOrEmpty($exp) -or [string]::IsNullOrEmpty($out)) { exit 1 }; \
-        $got = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant(); \
-        if ($got -ne $exp) { exit 2 }; \
-        Set-Content -LiteralPath $out -Value $got -NoNewline -Encoding ASCII";
+        try { \
+          $ErrorActionPreference = 'Stop'; \
+          Wait-Process -Id 999999 -Timeout 1 -ErrorAction SilentlyContinue; \
+          Start-Sleep -Milliseconds 50; \
+          $p = $env:FV_UPD_PATH; \
+          $exp = $env:FV_UPD_SHA; \
+          $out = $env:FV_TEST_MARKER; \
+          if ([string]::IsNullOrEmpty($p) -or [string]::IsNullOrEmpty($exp) -or [string]::IsNullOrEmpty($out)) { exit 1 }; \
+          $fs = [System.IO.File]::OpenRead($p); \
+          try { $sha = [System.Security.Cryptography.SHA256]::Create(); \
+            try { $got = ([System.BitConverter]::ToString($sha.ComputeHash($fs))).Replace('-','').ToLowerInvariant() } \
+            finally { $sha.Dispose() } } \
+          finally { $fs.Dispose() }; \
+          if ($got -ne $exp) { exit 2 }; \
+          [System.IO.File]::WriteAllText($out, $got) \
+        } catch { \
+          [System.IO.File]::WriteAllText($env:FV_TEST_ERR, $_.Exception.ToString()); \
+          exit 99 \
+        }";
 
     let status = Command::new(&ps_exe)
         .args([
@@ -203,9 +216,11 @@ fn windows_powershell_launcher_executes_script_with_spaces_in_path() {
             "-Command",
             script,
         ])
+        .env_remove("PSModulePath")
         .env("FV_UPD_PATH", &fake_installer)
         .env("FV_UPD_SHA", &expected_sha)
         .env("FV_TEST_MARKER", &marker)
+        .env("FV_TEST_ERR", &err_log)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -213,13 +228,14 @@ fn windows_powershell_launcher_executes_script_with_spaces_in_path() {
         .status()
         .expect("spawn powershell.exe with production updater flags");
 
+    let diag_err = fs::read_to_string(&err_log).unwrap_or_default();
     assert!(
         status.success(),
-        "powershell.exe exited unsuccessfully: {status}"
+        "powershell.exe exited unsuccessfully: {status}; error_log={diag_err}"
     );
     assert!(
         marker.is_file(),
-        "PowerShell script exited without executing `-Command` (marker missing at {})",
+        "PowerShell script exited without executing `-Command` (marker missing at {}); error_log={diag_err}",
         marker.display()
     );
     let written = fs::read_to_string(&marker).expect("read marker");
