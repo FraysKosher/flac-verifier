@@ -5,84 +5,81 @@ Orientation for coding agents working in this repository. `README.md` and
 what an agent gets wrong when it starts cold.
 
 Chat language is the user's (Spanish is fine). Every text that lands in the repository —
-code, comments, docstrings, docs, commit messages — is **English**.
+code, comments, docstrings, docs, workflows, commit messages — is **English**.
 
 ## Project
 
-FLAC VERIFIER: a Python tool (engine + CLI + GUI + PDF report) that decides whether a FLAC
-file is genuine lossless or a lossy transcode. Architecture is deliberately flat.
+FLAC VERIFIER (`v4.0.0`, `ENGINE_VERSION = "17.3"`): a pure-Rust forensic audio tool
+(core engine + Tri-OS Tauri v2 desktop studio + multi-OS CLI + WebAssembly SIMD128 web
+app) that decides whether a FLAC file is genuine lossless or a lossy transcode / fake
+Hi-Res / fake 24-bit container.
 
-| Module | Responsibility |
+The legacy Python `v3.0.2` codebase is archived untouched on the `v3-python-legacy` branch.
+
+| Crate / Directory | Responsibility |
 |---|---|
-| `motor_flac.py` | Engine facade (process pool, JSON protocol, CLI) over `_motor_bits.py` (MD5, clipping, DR, 24/32-bit lattice), `_motor_espectral.py` (streaming STFT, filterbank/SBR & Hi-Res/DSD detectors), `_motor_veredicto.py` (scoring, verdicts, album coherence) and `_motor_cache.py` (per-track cache I/O) |
-| `library_db.py`, `covers.py` | Persistent SQLite WAL library store and offline `320×320` WebP album cover cache |
-| `scan_manager.py`, `spectrogram_bridge.py` | Background Library/Quick Drop NDJSON orchestrator and on-demand interactive Canvas spectrogram grid |
-| `gui_v3.py`, `ui_v3/` | Default Edge WebView2 desktop shell and frontend (presentation only) |
-| `updater.py`, `installer/` | Strict HTTPS + SHA-256 GitHub Releases auto-updater and Inno Setup 6 installer script |
-| `verificar_flac.py` | CLI presentation only |
-| `gui.py` | Legacy CustomTkinter fallback (`--legacy-gui`, source only) |
-| `informe_pdf.py` | PDF only |
-| `main.py` | Thin flag dispatcher. Nothing else |
-| `build.py`, `comprobar_ejecutable.py` | Packaging (`--release-assets`) and post-build verification |
+| `crates/flac-verifier-core` | Pure-Rust Engine `17.3` library (zero C/DSP deps, native 8/16/24/32-bit RFC 9639 FLAC streaming, runtime AVX2+FMA FFT/STFT, filterbank/SBR/neural/Hi-Res/DSD detectors, scoring, album coherence, LPT parallel pool, `cache_rs` per-track cache, pure-Rust PDF 1.4 & Magma PNG generators) |
+| `crates/flac-verifier-cli` | Multi-OS standalone CLI (`flac-verifier-rs`, ~2 MB) implementing the `motor_flac.py`-compatible NDJSON protocol (`--path`, `--analyze`, `--batch`, `--pdf`, `--png`, `--version`) |
+| `crates/flac-verifier-wasm` | `wasm32-unknown-unknown` SIMD128 engine binding (~301 KB gzip) over in-memory byte slices for `web/` |
+| `crates/flac-verifier-desktop` | Tri-OS Tauri v2 desktop studio (`ui_v3/` presentation, SQLite WAL `library_db.rs`, `.jpg`/`.webp` `covers.rs`, `scan_manager.rs`, `spectrogram_bridge.rs`, strict WinHTTP + SHA-256 `updater.rs`) |
+| `web/` | 100% static GitHub Pages frontend hosting `flac_verifier_wasm.wasm` (SIMD128), Web Workers, Canvas Magma spectrograms, and SEO metadata |
+| `installer/` | Inno Setup 6 per-user Windows installer (`flac_verifier.iss`) packaging the single `FLAC_Verifier.exe` binary |
 
 ## Commands
 
 ```bash
-.venv/Scripts/python.exe -m unittest discover -s tests        # ~520 tests; run this first
-.venv/Scripts/python.exe -m unittest tests.test_veredictos     # one module
-FLAC_VERIFIER_SIN_GUI=1 python -m unittest discover -s tests   # no desktop (skips Tk tests)
-python build.py --release-assets                               # package .exe, portable ZIP & Inno Setup
-python comprobar_ejecutable.py --album "<folder>"              # verify the built .exe
+cargo test --workspace --release                          # 93 native Rust tests (run first)
+cargo clippy --workspace --all-targets -- -D warnings     # strict zero-warning lint gate
+RUSTFLAGS="-C target-feature=+simd128" cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
+RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
+npm --prefix web test                                     # 22 Node & WASM integration tests
 ```
 
-Tests need no extra dependencies (stdlib `unittest`); FLAC fixtures are generated at run
-time. Python is 3.10.11 in `.venv`; CI also runs 3.12 on Ubuntu and Windows.
+Native Rust tests need no external audio files or `ffmpeg`; synthetic FLAC fixtures are
+generated in memory or temporary directories. CI runs on `windows-latest`, `ubuntu-22.04`,
+and `macos-14`, plus a dedicated `wasm32` SIMD128 job.
 
 ## Invariants (tests fail if you break these)
 
-1. **Analysis logic lives only in `motor_flac.py`.** Never reimplement a measurement in
-   the CLI, the GUI or the PDF. `tests/test_estructura.py` catches it.
-2. `multiprocessing.freeze_support()` stays the **first statement** of the `__main__`
-   block in `main.py` (`tests/test_empaquetado.py`).
-3. **Raise `ENGINE_VERSION`** (currently `"17.3"` in `motor_flac.py`) whenever any
-   analysis calculation changes: it is what invalidates existing caches.
-4. No new runtime dependencies without discussing it. `numpy`, `scipy`, `soundfile`,
-   `mutagen`, `pillow` are required; `pywebview`, `reportlab`, and legacy
-   `customtkinter`/`tkinterdnd2` must stay optional and degrade with a clear message.
-5. The analysis is a single streaming pass with bounded memory. Materialising a whole
-   track again is a regression; the README performance tables are part of the contract.
-6. Any change to scoring, thresholds or spectral analysis needs a measurement (fixture,
-   real file, before/after table) in the same change.
+1. **Analysis logic lives only in `crates/flac-verifier-core`.** Never reimplement a
+   measurement, score, or threshold in `ui_v3/`, `web/`, or the desktop shell.
+   `crates/flac-verifier-core/tests/architecture_and_hygiene.rs` catches it.
+2. **Raise `ENGINE_VERSION`** (currently `"17.3"` in `crates/flac-verifier-core/src/lib.rs`)
+   whenever any forensic calculation changes: it is what invalidates existing caches and
+   triggers library re-verification prompts.
+3. **Zero heavy external C/DSP dependencies.** `flac-verifier-core` must compile cleanly
+   for native Tri-OS targets AND `wasm32-unknown-unknown`.
+4. **Single bounded-memory streaming pass.** Materialising a whole track in RAM is a
+   regression (`MAX_FLAC_FRAME_BYTES = 16 MiB` guards frame memory; Mega-Arena peak RSS
+   is `3.09 GB` across 30 threads).
+5. **Updater & asset contract alignment.** `updater::windows_installer_filename`
+   (`FLAC_Verifier_Setup_<ver>-win64.exe`), `updater::windows_portable_filename`
+   (`FLAC_Verifier_<ver>-win64-portable.zip`), `installer/flac_verifier.iss`, and
+   `.github/workflows/release.yml` must match character-for-character, and `offline_mode = true`
+   must short-circuit before any platform/network code on every OS.
+6. Any change to scoring, thresholds, or spectral analysis needs a measurement (fixture,
+   real corpus, before/after table) in the same change.
 
-## Tests
+## Style & Language
 
-- Deterministic and fast: synthesise signals via `tests/fixtures.py`, never commit audio.
-  Keep each test at a second or two.
-- `self.skipTest("reason")` only when the case genuinely cannot run (no display, no
-  `ffmpeg`, no process permissions), and say why. Never hide a failure with a skip.
-- If you add a test module, update the tests table in `README.md` and the count.
-
-## Style
-
-- No formatter configured: match the surrounding code. Four spaces, `snake_case`,
-  `UPPER_CASE` constants, type hints where they help.
-- Module headers explain **why** the code is the way it is, not what it does line by line.
-- **Python identifiers are English**: functions, classes, constants, variables,
-  parameters and attributes. The only Spanish names left are the **JSON protocol keys**
-  (`tipo`, `veredicto`, `archivo`, `coherencia_album`, `esp`, `bdi`, …), the reportlab
-  style names and a few argparse destinations; they are the public contract and must not
-  be renamed. Spanish **prose** anywhere is not allowed; `tests/test_idioma.py`
-  enforces it.
-- Honest wording over marketing: if a change removes a documented limitation, justify it.
+- Match surrounding Rust idioms (`cargo clippy --workspace --all-targets -- -D warnings`
+  must exit 0).
+- **All code, identifiers, comments, docstrings, docs, and commit messages are English.**
+  The only Spanish identifiers kept are the **public JSON NDJSON protocol keys** (`tipo`,
+  `veredicto`, `archivo`, `coherencia_album`, `esp`, `bdi`, …); they are the public
+  contract and must not be renamed. `architecture_and_hygiene.rs` enforces English-only
+  production Rust sources.
+- Honest wording over marketing: document limitations and clean-control trade-offs plainly.
 
 ## Git
 
-- Conventional Commits in English, with a scope when it helps:
-  `feat(psychoacoustic): …`, `fix(verdict): …`, `docs(verdict): …`, `chore: …`.
-- One topic per commit. Never commit `build/`, `dist/`, `__pycache__/`, `_spectrograms/`,
-  PDFs or private audio.
+- Conventional Commits in English, with scope when helpful:
+  `feat(desktop): …`, `fix(updater): …`, `ci(release): …`, `docs: …`, `chore: …`.
+- One topic per commit. Never commit `target/`, `dist/`, `build/`, `*.exe`, `*.db`,
+  `portable.flag`, `_spectrograms/`, PDFs, or private audio.
 
-## Known doc drift (trust the code, not the doc)
+## Known state
 
-- The suite is **520 tests**, app version is **`3.0.2`**, and `ENGINE_VERSION = "17.3"`;
-  `README.md` and `CONTRIBUTING.md` agree. Keep the number you touch in sync.
+- App version is **`4.0.0`**, `ENGINE_VERSION = "17.3"`, native Rust test suite is
+  **93 tests** (`cargo test --workspace --release`), and the Web test suite is
+  **22 Node/WASM tests** (`npm --prefix web test`).

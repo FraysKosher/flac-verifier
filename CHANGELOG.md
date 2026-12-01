@@ -5,6 +5,43 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.0] - 2026-11-30
+
+### Added
+
+- **Pure-Rust Engine 17.3 (`crates/flac-verifier-core`)**:
+  - Complete native rewrite of FLAC VERIFIER Engine `17.3` with **zero external DSP or C dependencies** (preserving all Engine `17.3` scoring formulas, thresholds, and JSON protocol keys 1:1).
+  - Native **RFC 9639 8/16/24/32-bit integer FLAC** streaming decoder without `ffmpeg`, including a bounded `MAX_FLAC_FRAME_BYTES` (`16 MiB`) frame memory guard against crafted streams.
+  - Runtime **AVX2 + FMA** accelerated real FFT/STFT and lapped-transform lattice inversion (`PQMF-576`, `MDCT-1024` Vorbis/AAC KBD, `MDCT-2048` WMAv2, `MDCT-512` AC-3/E-AC-3, `PQMF-32`, `CELT-960`), neural vocoder / 2D spectral-folding BWE detectors, and seamless QMF SBR.
+  - Pure-Rust **PDF 1.4 archival report generator** (`report_pdf.rs`) and **Magma PNG spectrogram encoder** (`report_png.rs`) with zero `reportlab` or `Pillow` runtime dependency.
+  - Isolated per-track JSON cache under `cache_rs` and an LPT-scheduled multi-threaded worker pool (`batch.rs`).
+- **Tri-OS Tauri v2 Desktop Studio (`crates/flac-verifier-desktop`)**:
+  - Single native executable (~14 MB on Windows vs ~32.5 MB PyInstaller bundle), reusing `ui_v3/` over native OS WebViews with zero Python runtime or `flac_motor.exe` subprocess.
+  - Tri-OS packaging via GitHub Actions (`.github/workflows/release.yml`): **Windows x64** per-user Inno Setup 6 installer (`FLAC_Verifier_Setup_4.0.0-win64.exe`, auto-cleaning obsolete v3 PyInstaller files on upgrade) + Portable ZIP (`FLAC_Verifier_4.0.0-win64-portable.zip`), **macOS Universal** `.dmg` (Apple Silicon + Intel, CI-built/unsigned), and **Linux x86_64** `.AppImage` + `.deb` (CI-built/unsigned).
+  - Seamless **zero-rescan migration from v3.0.x**: reuses existing `%APPDATA%\FLAC Verifier\library.db` SQLite WAL database directly and reads v3 `.webp` cached album covers backwards-compatibly while writing new v4 thumbnails as `.jpg`.
+- **Multi-OS Native CLI (`crates/flac-verifier-cli`)**:
+  - Standalone ~2 MB `flac-verifier-rs` binary for Windows, macOS (`aarch64` & `x86_64`), and Linux (`x86_64`) implementing the full `motor_flac.py` NDJSON streaming protocol (`--path`, `--mode`, `--workers`, `--no-cache`, `--png`, `--pdf`, `--output-dir`, `--version`).
+- **Rust WebAssembly SIMD128 Web App (`crates/flac-verifier-wasm`, `web/`)**:
+  - Replaced the ~33 MB Pyodide + Emscripten `flac32` runtime with a ~301 KB gzip (`~892 KB` raw) pure-Rust `wasm32-unknown-unknown` SIMD128 build with native 16/24/32-bit RFC 9639 FLAC decoding, WASM album coherence, Canvas Magma spectrograms, upfront SIMD128 feature detection, and content-hashed Service Worker caching.
+- **Tri-OS CI & Draft Release automation (`.github/workflows/`)**:
+  - Added cross-platform CI (`windows-latest`, `ubuntu-22.04`, `macos-14`) running `cargo test --workspace --release` and `cargo clippy --workspace --all-targets -- -D warnings`, a dedicated `wasm32` size/test job, static Rust/WASM GitHub Pages deploy, and a unified `SHA256SUMS.txt` + Draft Release workflow.
+
+### Security
+
+- **Hardened WinHTTP & IPC boundaries (`crates/flac-verifier-desktop`)**:
+  - Zero external HTTP/TLS crates: Windows auto-updater uses native WinHTTP (Schannel/CryptoAPI) with fail-closed `WINHTTP_OPTION_REDIRECT_POLICY_NEVER`, per-hop strict HTTPS port-443 validation against the official GitHub Releases allowlist, RFC 3986 relative redirect resolution, and CRL/OCSP revocation checking.
+  - Constant-time streaming SHA-256 verification before launching the installer, plus a detached PowerShell PID-wait wrapper that receives paths and digests solely via environment variables (`FV_UPD_PATH`, `FV_UPD_SHA`) — immune to quote/command injection — and deletes tampered files on mismatch.
+  - Strict Tauri IPC path authorization (`is_authorized_external_pdf`, UNC share root checks, `validate_release_page_url` allowlist), `offline_mode = true` enforced on all platforms (Windows, macOS, Linux), and multi-candidate isolated WebView2 profiles.
+
+### Fixed
+
+- **Silent NumPy numerical/platform quirk eliminated vs v3.0.2**:
+  - Replaced implicit NumPy `dtype` / platform-dependent integer casting (such as 64-bit vs 32-bit `reduceat` bin edges and silent floating-point/clipping edge behavior in Python/NumPy) with explicitly typed Rust arithmetic, IEEE-754 round-half-to-even parity, and explicit finite-value JSON sanitization — achieving **340/340** exact verdict parity on the validation benchmark and **99.92%–100.00%** track-by-track parity across the 11,508-file Mega-Arena (with 1 fewer false positive on `01_ORIGINAL` [`99.36%` vs `99.20%`] and +1 AI catch in Round 1A [`97.80%` vs `97.70%`]).
+
+### Legacy
+
+- The final Python implementation (`v3.0.2`) is preserved untouched on the archived **`v3-python-legacy`** branch.
+
 ## [3.0.2] - 2026-11-29
 
 ### Fixed

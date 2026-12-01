@@ -311,69 +311,63 @@ memory (`FRAMES_BY_BLOCK = 262144` (`1 << 18`), `SPECTRO_SECONDS = 45`):
 Working PNG spectrograms and per-track cache entries live outside the music
 folder by default inside a centralized OS user cache bucket keyed by a 16-char
 SHA-256 hash of the normalized album directory (`FLAC_VERIFIER_CACHE_DIR`
-overrides the root):
+overrides the root). Since `v4.0.0`, the Rust engine stores its per-track cache
+under an isolated `cache_rs` subdirectory so it never collides with legacy
+Python v3 caches:
 
-- Windows: `%LOCALAPPDATA%\FLAC_Verifier\cache\<bucket_hash>\_cache\<file>.<mode>.json`
-- macOS: `~/Library/Caches/FLAC_Verifier/cache/<bucket_hash>/_cache/<file>.<mode>.json`
-- Linux / POSIX: `$XDG_CACHE_HOME/flac-verifier/cache/<bucket_hash>/_cache/<file>.<mode>.json` (or `~/.cache/flac-verifier/cache/...`)
+- Windows: `%LOCALAPPDATA%\FLAC_Verifier\cache_rs\<bucket_hash>\_cache\<file>.<mode>.json`
+- macOS: `~/Library/Caches/FLAC_Verifier/cache_rs/<bucket_hash>/_cache/<file>.<mode>.json`
+- Linux / POSIX: `$XDG_CACHE_HOME/flac-verifier/cache_rs/<bucket_hash>/_cache/<file>.<mode>.json` (or `~/.cache/flac-verifier/cache_rs/...`)
 
 An entry is reused only if all three fingerprints match:
 
 | Key component | Fields checked |
 |---|---|
 | File identity | Size + modification time (`mtime_ns`) + **STREAMINFO MD5** |
-| Analysis parameters | `ENGINE_VERSION` (`"17.3"`), `CACHE_SCHEMA_VERSION` (`"2.10.0"`), analysis window parameters |
-| Render fingerprint | `render_fingerprint()` and on-disk PNG existence |
+| Analysis parameters | `ENGINE_VERSION` (`"17.3"`), `CACHE_SCHEMA_VERSION`, analysis window parameters |
+| Render fingerprint | `render_fingerprint()` (`v17.3-rust`) and on-disk PNG existence |
 
 ---
 
-### Windows packaging and verification
+## Tri-OS packaging and verification (`v4.0.0+`)
 
-```powershell
-python build.py                                     # cleans, builds and verifies dist/FLAC_Verifier
-python build.py --release-assets                    # builds folder, portable ZIP, Inno Setup installer, SHA256SUMS & latest.json
-python comprobar_ejecutable.py                      # 12 checks across 8 steps
-python comprobar_ejecutable.py --album "D:\Album"   # verify against a specific folder
+```bash
+# Run full workspace release tests and strict Clippy
+cargo test --workspace --release
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Build release Desktop and CLI binaries
+cargo build --release -p flac-verifier-desktop
+cargo build --release -p flac-verifier-cli
+
+# Build SIMD128 WebAssembly module
+RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm \
+  --target wasm32-unknown-unknown --profile wasm-release
 ```
 
-### Desktop shell, persistent library and portable mode (v3.0.0+)
+### Desktop shell, persistent library, and v3.0.x migration (`v4.0.0+`)
 
-- **Default desktop UI:** `main.py` launches `gui_v3.py` (Edge WebView2 via
-  `pywebview` serving static `ui_v3/` assets over a local Bottle WSGI bridge).
-  CustomTkinter, `tkinterdnd2`, and Tcl/Tk are excluded from the frozen Windows
-  executable; `gui.py` remains available from source via `--legacy-gui`.
-- **Data directory & portable mode:** `library_db.py` resolves its data folder
-  to `%APPDATA%\FLAC Verifier\` (storing `library.db`, `settings.json`,
-  `covers/*.webp`, and `specs/*.specz`), unless a `portable.flag` file exists
-  next to the executable (included in `FLAC_Verifier_<ver>-win64-portable.zip`),
-  in which case all state is stored locally in `<app_dir>\data\`.
-- **Per-user installer & auto-updater:** `installer/flac_verifier.iss` builds a
-  per-user Inno Setup 6 installer (`{localappdata}\Programs\FLAC Verifier`,
-  `PrivilegesRequired=lowest`) that preserves `%APPDATA%\FLAC Verifier\library.db`
-  across upgrades and silent 1-click updates verified by `updater.py` via strict
-  HTTPS allowlist + mandatory `SHA-256` digest check against `latest.json`.
+- **Single native desktop executable:** `crates/flac-verifier-desktop` builds a
+  single Tauri v2 binary (`FLAC_Verifier.exe`, ~14 MB on Windows) linking
+  `flac-verifier-core` directly in-process — eliminating the PyInstaller
+  `_internal/` runtime folder, `flac_motor.exe` subprocess, and
+  `FLAC_Verifier.exe.config`.
+- **Data directory & portable mode:** `paths.rs` resolves the data folder to
+  `%APPDATA%\FLAC Verifier\` on Windows (`~/Library/Application Support/FLAC Verifier`
+  on macOS, `$XDG_DATA_HOME/flac-verifier` on Linux), unless a `portable.flag`
+  file exists beside the executable, in which case all state is stored locally
+  in `<app_dir>/data/`.
+- **Zero-rescan v3.0.x migration:** `library_db.rs` preserves the exact SQLite
+  WAL schema and normalized path keys from `v3.0.2`, so existing `library.db`
+  collections open immediately with **0 rescans**. New album cover thumbnails
+  are encoded as `.jpg`, while legacy v3 `.webp` covers remain readable
+  backwards-compatibly.
+- **Per-user Windows installer & auto-updater:** `installer/flac_verifier.iss`
+  builds a per-user Inno Setup 6 installer (`FLAC_Verifier_Setup_<ver>-win64.exe`,
+  `PrivilegesRequired=lowest`) that cleans up obsolete v3 PyInstaller files on
+  upgrade while preserving `%APPDATA%\FLAC Verifier\library.db`. Automatic
+  updates use native Windows WinHTTP + strict GitHub Releases allowlist +
+  constant-time SHA-256 verification against `latest.json`. macOS Universal
+  (`.dmg`) and Linux (`.AppImage`, `.deb`) desktop builds are CI-built,
+  unsigned, and community-tested; updates on macOS/Linux link to GitHub Releases.
 
-### Why there are two executables
-
-A windowed executable (`FLAC_Verifier.exe`, `--noconsole`) has no `stdout` pipe
-on Windows. The engine is therefore packaged alongside it as `flac_motor.exe`
-(with a console pipe, launched with `CREATE_NO_WINDOW`), and `main.py` also
-supports `--motor-cli` as a fallback that reconstructs the standard streams.
-
-### `multiprocessing.freeze_support()`
-
-`main.py` calls `multiprocessing.freeze_support()` as the very first statement
-of its `__main__` block (`tests/test_empaquetado.py` enforces this) so child
-worker processes in the frozen build do not spawn extra GUI windows.
-
-### Windows Mandatory Integrity Control (MIC) and Antivirus
-
-- `build.py` and `comprobar_ejecutable.py` normalise the mandatory integrity
-  label of `dist/FLAC_Verifier` to `Medium` so a workspace that inherited a
-  `Low` label can still write PDF reports and spectrograms into normal user
-  folders.
-- Unsigned PyInstaller bundles can trigger false-positive heuristics in Windows
-  Defender or third-party antivirus software. The spec disables UPX
-  (`upx=False`) and embeds version resources (`version_info.txt`) and icons to
-  minimise false positives; if flagged, add the `FLAC_Verifier` folder to your
-  antivirus exclusion list.

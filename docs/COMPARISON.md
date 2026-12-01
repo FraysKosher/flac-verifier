@@ -3,81 +3,69 @@
 Both **FLAC VERIFIER** and **[FLAC Detective](https://github.com/Guillain-RDCDE/FLAC_Detective)**
 answer the same question (*is this lossless file genuinely lossless, or a lossy
 transcode / inflated container in disguise?*) from two different engineering
-philosophies. This page compares **FLAC VERIFIER `v3.0.2`** (`Engine 17.3`, pure
-DSP without ML) and **FLAC Detective `v2.6.1`** (`--deep` + PyTorch CNN),
-including a large-scale head-to-head evaluation over **18,257 real FLAC files**,
-so you can choose the tool that fits your workflow (or use both).
+philosophies. This page compares **FLAC VERIFIER `v4.0.0`** (`Engine 17.3`, pure
+Rust DSP without ML) and **FLAC Detective `v2.6.1`** (`--deep` + PyTorch CNN),
+including a large-scale 3-way evaluation (**FV Rust 17.3 vs FV Python 17.3 vs
+FLAC Detective 2.6.1 +ML**) over **11,508 identical real FLAC files** (plus the
+earlier 18,257-file `Engine 17.1` baseline), so you can choose the tool that
+fits your workflow (or use both).
 
 - **FLAC Detective** is a Python package, CLI and library scanner meant to be
   installed via `pip`/`pipx`/Docker, scripted across a multi-format music
   library, or integrated into `beets`, with an optional PySide6 GUI and an
   optional stereo PyTorch CNN.
-- **FLAC VERIFIER** is a native Windows desktop studio (Edge WebView2 + SQLite
-  WAL library + offline `320x320` WebP cover cache + `720x320` interactive Magma
-  Canvas spectrograms + per-user SHA-256 auto-updater), a local WebAssembly
-  browser app, and a CLI / NDJSON engine. It requires no Python or `ffmpeg` on
-  the target machine, verifies bit-exact `STREAMINFO MD5` integrity alongside
-  orthogonal lapped-transform, neural-vocoder, seamless SBR, and 24/32-bit
-  algebraic forensics in a single bounded-memory streaming pass, and exports
-  archival per-album PDF reports with matching full-track `-130..0 dBFS`
-  spectrograms.
+- **FLAC VERIFIER `v4.0.0`** is a native **pure-Rust** forensic verifier
+  shipping as a **Tri-OS Tauri v2 Desktop Studio** (Windows, macOS Universal,
+  Linux — ~14 MB single binary with SQLite WAL library, offline cover cache,
+  `720x320` interactive Magma Canvas spectrograms, pure-Rust PDF 1.4 reports,
+  and SHA-256 verified Windows auto-updates), a **~2 MB Multi-OS CLI**, and a
+  **~301 KB gzip WebAssembly SIMD128 browser app**. It requires zero Python,
+  zero external C DSP libraries, and zero `ffmpeg` (native 8/16/24/32-bit
+  RFC 9639 FLAC decoding), verifies bit-exact `STREAMINFO MD5` integrity in a
+  single bounded-memory streaming pass (`3.09 GB` peak RSS at 30 threads), and
+  preserves exact `Engine 17.3` forensic parity.
 
 ---
 
 ## Side by side
 
-| Dimension | FLAC Detective (`v2.6.0` / `v2.6.1`) | FLAC VERIFIER (`v3.0.2`, `Engine 17.3`) |
+| Dimension | FLAC Detective (`v2.6.0` / `v2.6.1`) | FLAC VERIFIER (`v4.0.0`, `Engine 17.3` · Pure Rust) |
 |---|---|---|
-| **Primary shape** | Python library + CLI + `beets` plugin + optional PySide6 GUI | Native Windows desktop studio (Edge WebView2 + SQLite WAL library), local WebAssembly web app (Pyodide), `uv`/`pipx` CLI & NDJSON engine |
-| **Installation** | `pip install flac-detective` (`[gui]`, `[ml]`, `[beets]`), Docker (`amd64`/`arm64`), built-in `--update` | Per-user Windows installer (`FLAC_Verifier_Setup_3.0.2-win64.exe`, no admin, SHA-256 verified 1-click updates), Portable Windows ZIP (SMB/NAS ready), local browser app, or `pip install -r requirements.txt` |
-| **Desktop & library UX** | Windows Explorer right-click menu (`--install-context-menu`), optional PySide6 GUI | Multi-root SQLite WAL library, incremental rescans, Grid/List views, global forensic filters, `Ctrl+K` Command Palette, native drag-and-drop Quick Drop, offline `.specz` & WebP cover cache, live Dark/Light theme |
-| **Input formats** | FLAC (8/16/24/32-bit), WAV, ALAC (`.m4a`), APE (`.ape`), Musepack | FLAC (8/16/24/32-bit, CD and Hi-Res up to 192 kHz) |
+| **Primary shape** | Python library + CLI + `beets` plugin + optional PySide6 GUI | Tri-OS Tauri v2 Desktop Studio (Windows, macOS Universal, Linux), ~2 MB standalone CLI (`flac-verifier-rs`), and ~301 KB gzip local WebAssembly SIMD128 web app |
+| **Installation** | `pip install flac-detective` (`[gui]`, `[ml]`, `[beets]`), Docker (`amd64`/`arm64`), built-in `--update` | Windows per-user Inno Setup installer (`FLAC_Verifier_Setup_4.0.0-win64.exe`, ~14 MB, SHA-256 verified 1-click updates), Portable Windows ZIP, macOS Universal `.dmg` (CI-built, unsigned), Linux `.AppImage` / `.deb` (CI-built, unsigned), Multi-OS CLI, or local browser app |
+| **Desktop & library UX** | Windows Explorer right-click menu (`--install-context-menu`), optional PySide6 GUI | Multi-root SQLite WAL library (zero-rescan v3.0.x upgrade), incremental rescans, Grid/List views, global forensic filters, `Ctrl+K` Command Palette, native drag-and-drop Quick Drop, offline `.specz` & `.jpg`/`.webp` cover cache, live Dark/Light theme |
+| **Input formats** | FLAC (8/16/24/32-bit via `ffmpeg`), WAV, ALAC (`.m4a`), APE (`.ape`), Musepack | FLAC (native 8/16/24/32-bit RFC 9639 without `ffmpeg`, CD and Hi-Res up to 192 kHz) |
 | **Bit-exact integrity (`STREAMINFO MD5`)** | Not checked (`0` matches in `src/`); offers a separate FLAC stream repair tool (`flac_detective.repair`) | Reconstructs decoded PCM bytes and verifies the 128-bit `STREAMINFO MD5` in the same pass; mismatch is a hard error outside scoring |
-| **Transcode & AI forensics** | 18 rules across independent evidence families: spectral cliff, MP3/Vorbis/Opus MDCT frame-alignment grids (including Vorbis block switching & CELT de-emphasis undo), HE-AAC QMF phase coherence (`Rule 17`), Side-channel step (`Rule 18`), plus optional stereo PyTorch CNN (`Rule 12`) | Pure deterministic DSP (no ML weights): orthogonal lapped-transform & subband inversion (`MDCT-1024` Vorbis + MPEG-4 AAC `KBD` $\alpha=4$ 128-subgrid + sub-splice `3.5-14.8 kHz`, `MDCT-2048` WMAv2 Sine window, `PQMF-576` MP3, `MDCT-512` AC-3/E-AC-3, `PQMF-32` Musepack, `CELT-960` Opus with unclipped-block fallback, plus Hi-Res `88.2-192 kHz` decimation bridge and vintage passband adaptation) + neural vocoder comb/phase (`50-250 Hz` & `1,200 Hz` EnCodec stride comb) & 2D spectral-folding BWE detectors + seamless QMF SBR (`44.1-192 kHz`) + inter-channel `MSC`/`IPD` stereo phase coupling + stationarity guard |
+| **Transcode & AI forensics** | 18 rules across independent evidence families: spectral cliff, MP3/Vorbis/Opus MDCT frame-alignment grids (including Vorbis block switching & CELT de-emphasis undo), HE-AAC QMF phase coherence (`Rule 17`), Side-channel step (`Rule 18`), plus optional stereo PyTorch CNN (`Rule 12`) | Pure deterministic Rust DSP (AVX2+FMA, no ML weights): orthogonal lapped-transform & subband inversion (`MDCT-1024` Vorbis + MPEG-4 AAC `KBD` $\alpha=4$ 128-subgrid + sub-splice `3.5-14.8 kHz`, `MDCT-2048` WMAv2 Sine window, `PQMF-576` MP3, `MDCT-512` AC-3/E-AC-3, `PQMF-32` Musepack, `CELT-960` Opus with unclipped-block fallback, plus Hi-Res `88.2-192 kHz` decimation bridge and vintage passband adaptation) + neural vocoder comb/phase (`50-250 Hz` & `1,200 Hz` EnCodec stride comb) & 2D spectral-folding BWE detectors + seamless QMF SBR (`44.1-192 kHz`) + inter-channel `MSC`/`IPD` stereo phase coupling + stationarity guard |
 | **24-bit & Hi-Res upscale forensics** | Separate `hires_verdict` axis (`GENUINE_HIRES`, `UPSAMPLED`, `PADDED_DEPTH`): trailing-zero bit check across 8 windows + Welch cliff at `22.05/24/44.1/48 kHz` above a `-70 dB` void | Integrated full-stream modulo-256 LSB8 & 32-bit audit (`es_padded_16_en_24`, `es_16bit_dither_en_24` micro-dither, `noise_shaped_16_in_24` quiet-block guard, `es_24bit_escalado_en_peine` gain comb, DoP markers), `native_24bit_hf_tail` on `44.1-48 kHz` masters, `22.05/24.0 kHz` Nyquist brickwall, `23-29 kHz` aliasing mirror, DSD64/Scarlet/DSD128 ramp recognition, honest `44.1/48 kHz` source-Nyquist vs lossy attribution, and smooth vintage/analogue roll-off protection |
 | **Album-level context** | Per-file independent evaluation | Album-level master coherence (`coherencia_album`: standard, pure-acoustic clean quorum, and Hi-Res brickwall quorum), plus natural numeric track ordering (`1, 2, ..., 10, ..., 100`) |
 | **Verdict model** | Two axes: transcode (`AUTHENTIC` / `WARNING` / `SUSPICIOUS` / `FAKE_CERTAIN`, 0-150 pts, conviction requires 2 evidence families) + `hires_verdict` | Single unified verdict (`GENUINE LOSSLESS` / `PROBABLY LOSSLESS` / `SUSPICIOUS` / `PROBABLE UPSCALE` / `indeterminate`), positive evidence minus confirmed defects; `PROBABLE UPSCALE` requires multi-family corroboration or deterministic filterbank/cutoff/bit-depth proof |
-| **Reports & spectrograms** | Text, CSV, JSON and self-contained HTML triage report with spectrum curves | Interactive `720x320` Magma Canvas Inspector & Lightbox (`-130..0 dBFS`, `Full`/`Upper` zoom, forensic markers), matching full-track archival PDF report (`flac_verifier_report.pdf`), CSV/JSON audit exports, and NDJSON stream |
-| **Parallelism & memory** | Process pool (`cli/pool.py`) and in-run audio/window cache (loads full tracks in RAM; OOM observed at 24 workers on 32 GB RAM) | Bounded-memory single-pass streaming process pool (0 OOM across 24-30 workers on 32 GB RAM) + persistent on-disk JSON track cache & SQLite WAL index |
-| **Codebase size** | 89 Python files, 18,873 lines in `src/` (`v2.6.0`) | 16 application modules (25,342 lines), or 18 root modules (26,397 lines including build/verification scripts) + `ui_v3/` & `web/` |
-| **Automated tests** | 772 test functions across 82 files (`pytest`, `v2.6.0`) | 520 Python unit tests across 18 files (`unittest`, zero external audio) + 12 Python & 22 Node web tests + 340-track real-encoder benchmark + 13-check frozen `.exe` gate |
-| **Version checked** | `v2.6.0` (code stats, `52c51a5`) & `v2.6.1` (`--deep` + ML, Mega-Arena) | `v3.0.2` (`ENGINE_VERSION = "17.3"`, 2026-11-29) |
+| **Reports & spectrograms** | Text, CSV, JSON and self-contained HTML triage report with spectrum curves | Interactive `720x320` Magma Canvas Inspector & Lightbox (`-130..0 dBFS`, `Full`/`Upper` zoom, forensic markers), matching full-track pure-Rust archival PDF 1.4 report (`flac_verifier_report.pdf`), CSV/JSON audit exports, and NDJSON stream |
+| **Parallelism & memory** | Process pool (`cli/pool.py`) and in-run audio/window cache (loads full tracks in RAM; OOM observed at 24 workers on 32 GB RAM) | Bounded-memory single-pass streaming LPT thread pool (**3.09 GB peak RSS** at 30 threads, **0 OOM**) + isolated `cache_rs` per-track JSON cache & SQLite WAL index |
+| **Speed (11,508 FLACs, 32 vCPUs)** | 114.07 min | **19.73 min** (**5.78×** faster than FD; **2.37×** faster than FV Python 17.3 at 46.81 min) |
+| **Version checked** | `v2.6.0` (code stats, `52c51a5`) & `v2.6.1` (`--deep` + ML, Mega-Arena) | `v4.0.0` (`ENGINE_VERSION = "17.3"`, 2026-11-30) |
 | **Licence** | MIT | AGPL-3.0-or-later |
 
 ---
 
-## Large-scale head-to-head evaluation (Mega-Arena, 18,257 real FLAC files)
+## Large-scale 3-way evaluation (Mega-Arena, 11,508 real FLAC files)
 
-Between **2026-11-25 and 2026-11-27**, both tools were evaluated head-to-head on
-identical real-music corpora on Google Cloud (`n2-highcpu-32`, 32 vCPUs, 32 GB
-RAM). Copyrighted commercial recordings are kept private off-repository; the
-tables below report the exact counts recorded from the evaluation logs:
+All three engines — **FLAC VERIFIER v4.0.0 Rust (`Engine 17.3`)**, **FLAC VERIFIER v3.0.2 Python (`Engine 17.3`)**, and **FLAC Detective `2.6.1` (`--deep` + PyTorch CNN)** — were evaluated head-to-head on identical frozen splits on Google Cloud (`n2-highcpu-32`, 32 vCPUs, 32 GB RAM). Copyrighted commercial recordings are kept private off-repository; the tables below report exact counts from the evaluation logs:
 
-- **Full 3-round head-to-head (`n = 18,257` FLAC files, 36,514 complete forensic
-  runs):** FLAC VERIFIER `2.13.1` (`Engine 17.1`, pure DSP) vs **FLAC Detective
-  `2.6.1` (`--deep` + PyTorch CNN)**.
-- **`Engine 17.3` (current `v3.0.2`) verification (`n = 11,508` FLAC files):**
-  re-evaluated on the exact same frozen splits for Round 1A (`1,250` neural
-  holdout clips), Round 1B (`290` full-length academic tracks), and Round 2
-  (`9,968` tracks across 46 physical CDs, including the `2,864`-file frozen
-  blind holdout), with **0 regressions** vs `Engine 17.2` and major recall gains
-  over `Engine 17.1` on EnCodec (`+9.60 pp`), Vocos (`+7.20 pp`), WMA 192
-  (`+4.82 pp`), 96 kHz upscales (`+2.73 pp`), and Opus (`+2.09 pp`).
+### Executive summary (n = 11,508 FLACs on `n2-highcpu-32`)
 
-### Executive summary
+| Benchmark scope | FV Rust `v4.0.0` (`Engine 17.3`) | FV Python `v3.0.2` (`Engine 17.3`) | FLAC Detective `2.6.1 (+ML)` | Delta (Rust vs FD) |
+|---|---:|---:|---:|---:|
+| **Round 1A: Blind AI / neural attacks (`n = 1,000`)** | **978 / 1,000 (97.80%)** | 977 / 1,000 (97.70%) | 607 / 1,000 (60.70%) | **+37.10 pp** |
+| **Round 1A: Clean 20 s controls (`n = 250`)** | 237 / 250 (94.80%) | 237 / 250 (94.80%) | **244 / 250 (97.60%)** | -2.80 pp |
+| **Round 1B: Full-length academic clean (`n = 290`)** | 285 / 290 (98.28%) | 285 / 290 (98.28%) | **288 / 290 (99.31%)** | -1.03 pp |
+| **Round 2 (46 physical CDs): `01_ORIGINAL` (`n = 623`)** | **619 / 623 (99.36%)** | 618 / 623 (99.20%) | 617 / 623 (99.04%) | **+0.32 pp** |
+| **Round 2 (46 physical CDs): Fakes (`n = 9,345`)** | **9,323 / 9,345 (99.76%)** | 9,324 / 9,345 (99.78%) | 7,270 / 9,345 (77.80%) | **+21.96 pp** |
+| **Round 2: Fake 24-bit (`0-pad`, `comb`, `dither`) & `96k` upscale** | **100.00% (2,492 / 2,492)** | 100.00% (2,492 / 2,492) | 42.82% (1,067 / 2,492) | **+57.18 pp** |
+| **Total wall time (`11,508` FLACs, 32 vCPUs)** | **19.73 min** | 46.81 min (`2.37×` slower) | 114.07 min (`5.78×` slower) | **5.78× faster** |
+| **Peak memory (30 workers on 32 GB RAM)** | **3.09 GB (`3,089 MB`, 0 OOM)** | Bounded streaming (`0 OOM`) | OOM at 24w (reduced to 16w / 12w) | Bounded vs full-track RAM |
 
-| Benchmark scope | FLAC VERIFIER (`Engine 17.3`, pure DSP) | FLAC Detective `2.6.1` (`--deep` + CNN) | Delta (FV vs FD) |
-|---|---:|---:|---:|
-| **Round 1A: Blind AI / neural attacks (`n = 1,000`)** | **977 / 1,000 (97.70%)** | 607 / 1,000 (60.70%) | **+37.00 pp** |
-| **Round 1A: Clean 20 s controls (`n = 250`)** | 237 / 250 (94.80%) | **244 / 250 (97.60%)** | -2.80 pp |
-| **Round 1B: Full-length academic clean (`n = 290`)** | 285 / 290 (98.28%) | **288 / 290 (99.31%)** | -1.03 pp |
-| **Round 2 (Blind CD holdout): Originals (`n = 179`)** | **179 / 179 (100.00%)** | **179 / 179 (100.00%)** | 0.00 pp |
-| **Round 2 (Blind CD holdout): Fakes (`n = 2,685`)** | **2,683 / 2,685 (99.93%)** | 2,202 / 2,685 (82.01%) | **+17.92 pp** |
-| **Round 2 (All 46 physical CDs): Originals (`n = 623`)** | **618 / 623 (99.20%)** | 617 / 623 (99.04%) | **+0.16 pp** |
-| **Round 2 (All 46 physical CDs): Fakes (`n = 9,345`)** | **9,324 / 9,345 (99.78%)** | 7,270 / 9,345 (77.80%) | **+21.98 pp** |
-| **Full 3-round Mega-Arena fakes (`R1A+R2+R3`, `n = 16,697`, `E17.1` baseline)** | **16,528 / 16,697 (98.99%)** | 12,733 / 16,697 (76.26%) | **+22.73 pp** (+3,795 tracks) |
-| **Total wall time (`18,257` FLACs, 32 vCPUs)** | **91.7 min** (`1.53 h`) | 198.1 min (`3.30 h`) | **2.16x faster** |
-| **Memory stability (24-30 workers on 32 GB RAM)** | **0 OOM errors** (bounded streaming) | OOM at 24w (reduced to 16w / 12w) | Bounded vs full-track RAM |
+Exact Rust vs Python track-by-track parity on identical GCS files: **99.92%** (`1,249/1,250`) on Round 1A, **100.00%** (`290/290`) on Round 1B, **99.84%** (`622/623`) on Round 2 Originals, and **99.92%** hit match (`9,960/9,968`) across all 16 Round 2 scenarios. Locally on the 340-track validation benchmark, Rust finishes in **24.26 s** vs **113.01 s** for Python (**4.66×** speedup) with **340/340** exact verdict parity.
 
 ### Round 1A: Frozen blind neural / AI attacks (`neural_clips_test125`, `n = 1,250`)
 

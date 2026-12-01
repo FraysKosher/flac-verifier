@@ -1,280 +1,142 @@
 # Contributing to FLAC VERIFIER
 
-Thanks for taking the time to look at this project. It is a personal tool that
-became public for an international audiophile community, so contributions are
-welcome as long as they keep the two things the project cares about: **honest
-results** and **documented limits**.
+Thanks for taking the time to look at this project. It is an open-source forensic audio
+tool built for the international audiophile and archival community, so contributions are
+welcome as long as they keep the two things the project cares about: **honest results**
+and **documented limits**.
 
-This guide covers what you need to build, test and package the project, and what
-is expected of a change before it becomes a pull request.
+This guide covers what you need to build, test, lint, and package the v4.0.0 Rust
+workspace, and what is expected of a change before it becomes a pull request.
 
 ---
 
 ## Language of the project
 
-- Everything is in **English**: the GUI, the CLI prompts, the PDF report, the
-  engine messages, the values of the JSON protocol, all the documentation
-  (`README.md`, this file, `CHANGELOG.md`), and also the comments and docstrings
-  inside the code.
-- Python identifiers — variable and function names, classes, constants,
-  parameters and attributes — are **English**. The only Spanish names left are
-  the JSON protocol keys such as `tipo`, `archivo`, `veredicto`, `coherencia_album`,
-  `esp` and `bdi`, plus the reportlab style names and a few argparse destinations.
-  Those keys are the public contract: renaming them would break every consumer
-  of the protocol, so they keep their original names and are not part of the
-  English rule above.
-- `tests/test_idioma.py` enforces the boundary. It checks three kinds of text: the
-  text literals of the application and tool modules (only the static parts of an
-  f-string, so an interpolated variable name is not mistaken for prose), every
-  comment, and every docstring of every Python file in the repository. JSON
-  protocol keys, reportlab style names and file paths are allow-listed because
-  they are internal names. If you add a user-visible string, a comment or a
-  docstring, write it in English or that test will fail.
+- Everything is in **English**: the Desktop UI, CLI help/output, PDF reports, engine
+  messages, JSON protocol values, documentation (`README.md`, this file, `CHANGELOG.md`,
+  `docs/`), workflows, and code comments/docstrings.
+- Rust and JavaScript identifiers are **English**. The only Spanish names left are the
+  **public JSON NDJSON protocol keys** (`tipo`, `archivo`, `veredicto`,
+  `coherencia_album`, `esp`, `bdi`, …): they are the stable contract shared across the
+  engine, CLI, Desktop UI, and Web app, and must not be renamed.
+- `crates/flac-verifier-core/tests/architecture_and_hygiene.rs` enforces both the
+  English-only Rust source rule and the UI separation rule.
 
 ---
 
 ## Requirements
 
-- **Python 3.10** (developed and verified with 3.10.11 on Windows). The packaging
-  script only enforces 3.8 or newer, but the test suite is validated on 3.10.
-- Dependencies:
+- **Rust stable toolchain** (1.82+ recommended; CI uses `dtolnay/rust-toolchain@stable`)
+  with `clippy` and the `wasm32-unknown-unknown` target for Web builds:
 
-  ```
-  pip install -r requirements.txt
-  # or with uv:
-  uv pip install -e ".[all]"
+  ```bash
+  rustup component add clippy
+  rustup target add wasm32-unknown-unknown
   ```
 
-  Optional dependencies degrade gracefully when absent:
+- **Linux desktop builds only (Tauri v2 / WebKit2GTK 4.1):**
 
-  | Dependency | Needed for |
-  |---|---|
-  | `numpy`, `scipy`, `soundfile`, `mutagen` | The analysis itself (required) |
-  | `pillow` | PNG spectrograms (NumPy + Pillow LUT), `320×320` WebP cover cache, and PDF images |
-  | `pywebview` | The default v3 Edge WebView2 desktop interface (`gui_v3.py`) |
-  | `reportlab` | The per-album PDF report |
-  | `customtkinter`, `tkinterdnd2` | Optional legacy Tk interface (`--legacy-gui`, source only) |
+  ```bash
+  sudo apt-get update && sudo apt-get install -y \
+    libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
+    libayatana-appindicator3-dev patchelf pkg-config
+  ```
 
-- The test suite needs **no extra dependencies**: it uses `unittest` from the
-  standard library.
+- **Windows installer builds (optional):** [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`ISCC.exe`).
+- **Web unit/WASM tests (optional):** Node.js 20+ (`npm --prefix web test`).
+
+No Python runtime, `ffmpeg`, or external C DSP libraries are required to build or test.
 
 ---
 
-## Running the tests
+## Running tests & linters
 
+```bash
+# 1. Full native Rust test suite (93 tests across core, desktop, CLI)
+cargo test --workspace --release
+
+# 2. Strict Clippy across all workspace targets (must exit 0)
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 3. Verify wasm32 SIMD128 compilation with zero warnings
+RUSTFLAGS="-C target-feature=+simd128 -D warnings" \
+  cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
+
+# 4. Run Web Node & WASM integration tests (22 tests)
+npm --prefix web test
 ```
-python -m unittest discover -s tests           # summary
-python -m unittest discover -s tests -v        # verbose, one line per test
-python -m unittest tests.test_md5              # a single module
-```
 
-- The suite is **520 tests**.
-- The FLAC fixtures are generated by the tests themselves in a temporary
-  directory, so no audio files have to be downloaded or committed.
-- Two tests are skipped depending on the environment, and both skips are the
-  correct answer:
-  - the one that checks that the parallel path really uses processes, when the
-    system does not allow creating them (a sandbox or a container without the
-    required permissions);
-  - the one that covers running **without** `tkinterdnd2`, which is skipped when
-    the library *is* installed, because then that scenario cannot be reproduced.
-- The window tests need a display. On a CI machine with no desktop, skip them:
-
-  ```
-  FLAC_VERIFIER_SIN_GUI=1 python -m unittest discover -s tests
-  ```
-
-- `tests/test_veredictos.py` generates real MP3 transcodes with `ffmpeg` when it
-  is on the `PATH`, and skips those cases otherwise. Installing `ffmpeg` gives you
-  more coverage locally.
+All tests are deterministic and self-contained: synthetic 16-bit, 24-bit, and 32-bit
+FLAC fixtures are synthesized at run time, so no audio files are committed.
 
 ---
 
-## Where the code goes
+## Workspace architecture
 
-The architecture is deliberately flat, and one rule keeps it that way:
+One rule keeps the architecture clean across Desktop, CLI, and Web:
 
-> **All the analysis logic lives in `motor_flac.py`.** The presentation layers
-> must not reimplement it.
+> **All forensic analysis logic lives in `crates/flac-verifier-core`.** Presentation
+> layers (`crates/flac-verifier-desktop/ui_v3/`, `web/`, and the desktop shell) must not
+> reimplement measurements, thresholds, or verdicts.
 
-| Module | Responsibility |
+| Crate / Folder | Responsibility |
 |---|---|
-| `motor_flac.py` | The engine: decoding, MD5 verification, clipping, dynamic range, low-bit usage, spectral analysis, scoring, cache, process pool and the CLI with the JSON protocol |
-| `library_db.py`, `covers.py` | Persistent SQLite WAL library store and offline `320×320` WebP cover cache |
-| `scan_manager.py`, `spectrogram_bridge.py` | Background Library / Quick Drop NDJSON scan orchestrator and on-demand Canvas spectrogram grid |
-| `gui_v3.py`, `ui_v3/` | Default Edge WebView2 desktop interface and JS bridge (presentation only) |
-| `updater.py`, `installer/` | Strict HTTPS + SHA-256 GitHub Releases updater and Inno Setup 6 installer script |
-| `verificar_flac.py` | CLI presentation only: it formats what the engine returns |
-| `gui.py` | Legacy CustomTkinter window (`--legacy-gui`, source only) |
-| `informe_pdf.py` | The PDF only: it draws what the engine returned |
-| `main.py` | A thin flag dispatcher towards the modules above. Nothing else |
-| `build.py` | Builds and verifies the packaged executables, portable ZIP, Inno Setup installer, and SHA-256 metadata |
-| `comprobar_ejecutable.py` | Full check of the executable once built |
+| `crates/flac-verifier-core` | Pure-Rust Engine `17.3`: RFC 9639 8/16/24/32-bit FLAC streaming, MD5/AccurateRip, clipping, DR, 24/32-bit algebraic lattice, AVX2+FMA FFT/STFT, filterbank/SBR/neural/Hi-Res/DSD detectors, scoring, album coherence, LPT parallel batching, `cache_rs`, pure-Rust PDF 1.4 & PNG spectrograms |
+| `crates/flac-verifier-cli` | Thin Multi-OS CLI (`flac-verifier-rs`) implementing `--path` NDJSON streaming, `--analyze`, `--batch`, `--pdf`, `--png`, and `--version` |
+| `crates/flac-verifier-wasm` | `cdylib` `wasm32-unknown-unknown` SIMD128 binding for in-browser analysis, album coherence, and spectrogram grids |
+| `crates/flac-verifier-desktop` | Tri-OS Tauri v2 desktop app: SQLite WAL `library_db.rs`, `.jpg`/`.webp` `covers.rs`, `scan_manager.rs`, `spectrogram_bridge.rs`, WinHTTP + SHA-256 `updater.rs`, and `ui_v3/` frontend |
+| `web/` | 100% static GitHub Pages frontend hosting `flac_verifier_wasm.wasm` + Web Workers + Magma Canvas spectrograms |
+| `installer/` | Inno Setup 6 per-user Windows installer script (`flac_verifier.iss`) |
 
-If a change needs a new measurement or a new threshold, it belongs in
-`motor_flac.py`, and the presentation layers only render it. There are tests
-(`tests/test_estructura.py` among others) that fail if a layer starts duplicating
-engine logic, so a "quick fix" in the CLI or the GUI will be caught.
+### Key invariants
 
-Two more invariants worth knowing before you touch anything:
-
-- `multiprocessing.freeze_support()` must stay as the **first statement** of the
-  `__main__` block of `main.py`. `tests/test_empaquetado.py` checks it.
-- `ENGINE_VERSION` in `motor_flac.py` must be raised whenever any analysis
-  calculation changes: it is what invalidates the caches written by earlier
-  versions. It currently reads `ENGINE_VERSION = "17.3"`.
+- **`ENGINE_VERSION`** in `crates/flac-verifier-core/src/lib.rs` (currently `"17.3"`) must
+  be bumped whenever any forensic formula, detector, or threshold changes.
+- **`flac-verifier-core`** must remain `wasm32-unknown-unknown`-clean (OS/filesystem
+  modules are gated with `#[cfg(not(target_arch = "wasm32"))]`) and free of C/DSP
+  runtime dependencies.
+- **Streaming bounded memory:** decoding and spectral accumulation run in a single pass
+  with `MAX_FLAC_FRAME_BYTES = 16 MiB` frame guarding; never materialize a full PCM track
+  in RAM.
+- **Cross-platform updater safety:** `offline_mode = true` must be checked first on every
+  OS; Windows installer/portable asset names in `updater.rs`, `installer/flac_verifier.iss`,
+  and `.github/workflows/release.yml` must match exactly.
 
 ---
 
-## Building and checking the executable
+## Building release deliverables locally
 
-Packaging is Windows-only (PyInstaller, `onedir`, two executables) and is fully
-automated:
+```bash
+# Desktop binary (target/release/flac-verifier-desktop[.exe])
+cargo build --release -p flac-verifier-desktop
 
-```powershell
-python -m pip install pyinstaller      # once
-python build.py                        # cleans, builds and verifies (~1 min)
-python build.py --no-clean             # reuse build/ for an incremental build
+# Standalone CLI (target/release/flac-verifier-rs[.exe])
+cargo build --release -p flac-verifier-cli
+
+# WebAssembly SIMD128 release binary (~301 KB gzip)
+RUSTFLAGS="-C target-feature=+simd128" \
+  cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
 ```
 
-`build.py` checks the interpreter and PyInstaller, removes `build/` and `dist/`
-unless `--no-clean` is passed, builds `flac_verifier.spec` and verifies that both
-`.exe` files exist and answer `--version`.
-
-Once built, run the full check — this is the script worth running on a machine
-**without Python**, which is where a missing module really shows up:
+On Windows with Inno Setup 6 installed:
 
 ```powershell
-python comprobar_ejecutable.py --album "D:\Music\Album"
-python comprobar_ejecutable.py                       # uses the test album, if present
-python comprobar_ejecutable.py --quick               # only steps 1-3, no PDF, no window
-python comprobar_ejecutable.py --folder "dist\FLAC_Verifier"   # another build folder
+New-Item -ItemType Directory -Force -Path dist\FLAC_Verifier | Out-Null
+Copy-Item target\release\flac-verifier-desktop.exe dist\FLAC_Verifier\FLAC_Verifier.exe -Force
+ISCC.exe /DMyAppVersion=4.0.0 installer\flac_verifier.iss
 ```
-
-It runs 12 checks grouped into 8 steps (both executables answer, serial analysis,
-parallel analysis with 8 processes, PDF and spectrograms, the command the GUI
-builds plus the `--motor-cli` fallback, the window opening and closing cleanly,
-and the frozen executable producing the same records as the source code, field by
-field, plus a real Opus transcode that the executable must flag with the codec
-lattice detector exactly as the source does; that last step needs `ffmpeg` and is
-reported as skipped without it). Each step has its own time limit.
-
-Two environmental notes:
-
-- If the machine cannot create processes (a sandbox, a security policy), the
-  engine falls back to serial on purpose and step 3 fails. That is not a broken
-  build: run it in a normal console to verify the parallel path.
-- The output of the executables is always redirected to a file, never to a pipe.
-  Child processes inherit pipes and the end of file never arrives, so a piped
-  read would wait forever. Please do not "simplify" that.
-
-Packaging must not change the analysis: the same album must give the same
-verdicts in source mode and in the executable. That is exactly what step 7
-compares.
-
----
-
-## Style conventions
-
-- Follow the style of the surrounding code; there is no formatter configured.
-  Four spaces, `snake_case` for functions and variables, `UPPER_CASE` for
-  module-level constants, type hints where they help.
-- **Comments and docstrings:** English, like everything else. Python
-  identifiers are English too; only the JSON protocol keys, the reportlab style
-  names and a few argparse destinations keep their Spanish names. Spanish prose
-  is not allowed.
-  The module header of every file explains *why* the code is the way it is, not
-  *what* it does line by line; please keep that habit, because most of the
-  non-obvious decisions in this project (the Nyquist-distance rule, the hi-res CD
-  limit, the two executables) are documented there and in the README.
-- **Anything the user can see must be in English**: window labels, CLI prompts,
-  problem messages, PDF text, error strings and the values of the JSON protocol.
-  `tests/test_idioma.py` enforces this; run it if you are unsure.
-- Prefer clear, factual wording over marketing. The project is honest about its
-  limitations (`README.md`, "Known limits") and that is a feature: if a change
-  removes or hides a documented limit, it needs a measured justification.
-- Do not introduce new runtime dependencies without discussing it first. `numpy`,
-  `scipy`, `soundfile`, `mutagen` and `Pillow` are the required set; `pywebview`,
-  `reportlab`, and legacy `customtkinter`/`tkinterdnd2` are optional and must
-  stay optional, with a clear message when they are missing.
-- Keep performance in mind: the analysis runs as a single streaming pass with
-  bounded memory, and the numbers in the README's performance section are part of
-  the contract. A change that materialises the whole track in memory again will
-  be visible.
-
----
-
-## Adding a test
-
-Tests live in `tests/`, one module per area, and use plain `unittest`. To add one:
-
-1. Pick the right module, or create a new `tests/test_<area>.py` if the area is
-   genuinely new. The existing modules are listed in the README's tests table.
-2. Import the shared helpers from `tests/fixtures.py` (FLAC fixture generation,
-   temporary directories, small signal builders) instead of writing your own
-   audio files by hand. Fixtures are generated at run time, never committed.
-3. Write a plain test method:
-
-   ```python
-   import os
-   import sys
-   import unittest
-
-   RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-   sys.path.insert(0, RAIZ)
-
-   import motor_flac
-
-
-   class MiTest(unittest.TestCase):
-       def test_algo_concreto(self):
-           resultado = motor_flac.analizar_archivo_datos(ruta, "center", None, False)
-           self.assertEqual(resultado["veredicto"], "GENUINE LOSSLESS")
-   ```
-
-   Most tests need the project root on `sys.path`; the modules already at the top
-   of the existing test files show the pattern.
-4. Make it **deterministic and fast**. Synthesise the signal (sine sweeps, noise
-   with a known ceiling, silence) instead of shipping audio, and keep every test
-   under a second or two: the whole suite is around 60 s and is expected to stay
-   there.
-5. Use `self.skipTest("reason")` when the case genuinely cannot run in the
-   current environment (no display, no `ffmpeg`, no permission to create
-   processes), and say why in the message. Never silence a failure with a skip.
-6. If the test pins an invariant rather than a behaviour (for example "the CLI
-   does not duplicate the engine" or "`freeze_support()` is the first line"),
-   say so in the module docstring: those tests are the reason the architecture
-   has stayed put.
-
-Then update the tests table in `README.md` if you added a module, and the count if
-it changed.
 
 ---
 
 ## What to check before opening a PR
 
-1. `python -m unittest discover -s tests` passes. The suite is 520 tests; if the
-   count changed, say so in the PR description and update the README.
-2. `python -m unittest tests.test_idioma` passes: no Spanish text has leaked into
-   anything the user sees.
-3. If you touched scoring, thresholds or spectral analysis: `ENGINE_VERSION` has
-   been raised, the affected numbers in the README are updated, and the change is
-   justified with a measurement (a fixture, a real file, a before/after table).
-4. If you touched the presentation layers: no analysis logic was duplicated, and
-   `tests/test_estructura.py` still passes.
-5. If you touched packaging (`flac_verifier.spec`, `build.py`, `main.py`):
-   `python build.py` succeeds and `python comprobar_ejecutable.py --album "<folder>"`
-   passes all its checks, including step 3 (real processes) and step 7 (the
-   executable gives the same records as the source code).
-6. If you changed performance-relevant code, include the before/after figure for
-   time and peak memory; the README's performance tables are expected to stay
-   accurate.
-7. Documentation is updated in the same PR: `README.md`, `CHANGELOG.md` (add your
-   change under `Unreleased`) and this file when the workflow changes.
-8. The diff is focused: one topic per pull request, no unrelated reformatting, and
-   no `.py` file is rewritten wholesale.
-9. Do not commit build output (`build/`, `dist/`, `__pycache__/`), generated media
-   (`_spectrograms/`, PDF reports, PNG spectrograms) or private audio.
-10. Describe what you changed and why, and — if the result is a limitation rather
-    than a fix — say so plainly. An honest "still not detected in this case" is
-    worth more here than an optimistic claim.
+1. `cargo test --workspace --release` passes with 0 warnings (update the test count in
+   `README.md` and `AGENTS.md` if you add tests).
+2. `cargo clippy --workspace --all-targets -- -D warnings` exits 0.
+3. `RUSTFLAGS="-C target-feature=+simd128 -D warnings" cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release` exits 0.
+4. `npm --prefix web test` passes if you touched `web/` or `flac-verifier-wasm`.
+5. If you changed any scoring, threshold, or spectral detector: `ENGINE_VERSION` is bumped
+   and justified with before/after measurements on real or synthetic corpora.
+6. Documentation (`README.md`, `CHANGELOG.md`, `docs/`) is updated in English in the same
+   PR, and no build artifacts (`target/`, `dist/`, `*.exe`, `*.db`) or private audio files
+   are committed.
