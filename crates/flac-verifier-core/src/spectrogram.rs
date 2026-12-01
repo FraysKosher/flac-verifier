@@ -243,7 +243,7 @@ impl FullTrackSpectrogramAccumulator {
         match n_ch {
             2 => {
                 let half_sf = 0.5_f32 * sf;
-                for frame in samples.chunks_exact(2) {
+                for frame in samples.as_chunks::<2>().0 {
                     mono_block.push(((frame[0] as f32) + (frame[1] as f32)) * half_sf);
                 }
             }

@@ -196,7 +196,7 @@ impl AccurateRipAccumulator {
             return;
         }
         debug_assert_eq!(samples.len() % 2, 0);
-        for pair in samples.chunks_exact(2) {
+        for pair in samples.as_chunks::<2>().0 {
             let l = (pair[0] as i16) as u16;
             let r = (pair[1] as i16) as u16;
             let u: u32 = (l as u32) | ((r as u32) << 16);
@@ -491,7 +491,7 @@ impl DrAccumulator {
 
         match n_ch {
             2 => {
-                for frame in samples.chunks_exact(2) {
+                for frame in samples.as_chunks::<2>().0 {
                     let m = ((frame[0] as i64 + frame[1] as i64) as f64) * half_scale;
                     let am = m.abs();
                     if am > self.dr_peak {
@@ -748,8 +748,9 @@ impl BitSet {
         let first_word = start >> 6;
         let last_word = (end - 1) >> 6;
 
-        for w_idx in first_word..=last_word {
-            let mut w = self.words[w_idx];
+        for (offset, &word) in self.words[first_word..=last_word].iter().enumerate() {
+            let w_idx = first_word + offset;
+            let mut w = word;
             if w_idx == first_word {
                 let low_bit = start & 63;
                 w &= !0u64 << low_bit;

@@ -301,7 +301,7 @@ impl Canvas {
             .and_then(|px| px.checked_mul(3))
             .expect("canvas dimensions within safe bounds");
         let mut rgb = vec![0u8; len];
-        for px in rgb.chunks_exact_mut(3) {
+        for px in rgb.as_chunks_mut::<3>().0 {
             px.copy_from_slice(&bg);
         }
         Self {

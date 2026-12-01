@@ -74,7 +74,7 @@ pub fn normalize_path_fs(path: &Path) -> PathBuf {
 /// antivirus sharing lock, or interrupted syscall) and safe to retry.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn is_transient_io_error(err: &std::io::Error) -> bool {
-    if matches!(
+    let common = matches!(
         err.kind(),
         ErrorKind::Interrupted
             | ErrorKind::TimedOut
@@ -83,18 +83,21 @@ pub fn is_transient_io_error(err: &std::io::Error) -> bool {
             | ErrorKind::ConnectionAborted
             | ErrorKind::BrokenPipe
             | ErrorKind::PermissionDenied
-    ) {
-        return true;
-    }
+    );
     #[cfg(windows)]
     {
-        if let Some(code) = err.raw_os_error() {
-            if matches!(code, 32 | 33 | 53 | 54 | 55 | 59 | 64 | 121) {
-                return true;
-            }
+        if common {
+            return true;
         }
+        if let Some(code) = err.raw_os_error() {
+            return matches!(code, 32 | 33 | 53 | 54 | 55 | 59 | 64 | 121);
+        }
+        false
     }
-    false
+    #[cfg(not(windows))]
+    {
+        common
+    }
 }
 
 /// Executes an I/O closure with bounded exponential backoff on transient OS/NAS errors.

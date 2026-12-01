@@ -1927,14 +1927,10 @@ fn is_clean_batch_track(result: &Map<String, Value>) -> bool {
     }
     let bdi = get_obj(result, "bdi").unwrap_or(&empty);
     let forensic = get_obj(bdi, "forense_bits").unwrap_or(&empty);
-    if get_bool(forensic, "es_padded_16_en_24")
+    !(get_bool(forensic, "es_padded_16_en_24")
         || get_bool(forensic, "es_24bit_escalado_en_peine")
         || get_bool(forensic, "es_16bit_dither_en_24")
-        || get_str(bdi, "lsbs") == Some("empty")
-    {
-        return false;
-    }
-    true
+        || get_str(bdi, "lsbs") == Some("empty"))
 }
 
 pub fn classify_batch_disposition(result: &Map<String, Value>) -> BatchDisposition {

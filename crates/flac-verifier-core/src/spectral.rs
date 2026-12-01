@@ -343,7 +343,7 @@ fn activity_score_i32(
         }
         2 => {
             let half = 0.5 * scale_f;
-            for f in samples.chunks_exact(2) {
+            for f in samples.as_chunks::<2>().0 {
                 let m = ((f[0] as f64) + (f[1] as f64)) * half;
                 mono.push(m);
                 sumsq += m * m;
@@ -406,7 +406,7 @@ fn activity_score_i32(
         let half = 0.5 * scale_f;
         let mut side = Vec::with_capacity(n_frames);
         let mut side_sumsq = 0.0_f64;
-        for f in samples.chunks_exact(2) {
+        for f in samples.as_chunks::<2>().0 {
             let s = ((f[0] as f64) - (f[1] as f64)) * half;
             side.push(s);
             side_sumsq += s * s;

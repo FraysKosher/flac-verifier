@@ -37,7 +37,7 @@ npm --prefix web test                                     # 22 Node & WASM integ
 
 Native Rust tests need no external audio files or `ffmpeg`; synthetic FLAC fixtures are
 generated in memory or temporary directories. CI runs on `windows-latest`, `ubuntu-22.04`,
-and `macos-14`, plus a dedicated `wasm32` SIMD128 job.
+and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 
 ## Invariants (tests fail if you break these)
 

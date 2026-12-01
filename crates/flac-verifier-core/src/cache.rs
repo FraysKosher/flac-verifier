@@ -281,14 +281,16 @@ pub fn album_bucket_hash(audio_path: &Path) -> String {
     };
     let clean = normalize_lexical(&abs);
     let parent = clean.parent().unwrap_or_else(|| Path::new(""));
-    let mut norm = parent.to_string_lossy().into_owned();
     #[cfg(windows)]
-    {
-        norm = norm.replace('/', r"\").to_lowercase();
-        while norm.ends_with('\\') && norm.len() > 3 {
-            norm.pop();
+    let norm = {
+        let mut s = parent.to_string_lossy().replace('/', r"\").to_lowercase();
+        while s.ends_with('\\') && s.len() > 3 {
+            s.pop();
         }
-    }
+        s
+    };
+    #[cfg(not(windows))]
+    let norm = parent.to_string_lossy().into_owned();
     let digest = sha256_bytes(norm.as_bytes());
     hex_lower(&digest[..8])
 }

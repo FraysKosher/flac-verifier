@@ -149,7 +149,7 @@ jobs:
   build-macos:
     name: macOS Universal · DMG + Apple Silicon & Intel CLI
     needs: resolve-version
-    runs-on: macos-14
+    runs-on: macos-latest
     env:
       APP_VER: ${{ needs.resolve-version.outputs.version }}
     steps:
