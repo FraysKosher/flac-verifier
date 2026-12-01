@@ -362,7 +362,7 @@ cargo build --release -p flac-verifier-cli
 | Test suite | Count | Coverage |
 |---|---:|---|
 | `flac-verifier-core` unit & integration tests | 68 | RFC 9639 8/16/24/32-bit FLAC streaming & `16 MiB` frame guard, MD5 & AccurateRip CRCs, 24/32-bit algebraic lattice & DoP, FFT/STFT AVX2 parity, filterbank/SBR/neural/Hi-Res/DSD detectors, scoring & album coherence, `cache_rs` invalidation, LPT batching, pure-Rust PNG & PDF 1.4 generation, English-only & UI-separation hygiene |
-| `flac-verifier-desktop` unit & integration tests | 22 | SQLite WAL schema & v3.0.x zero-rescan compatibility, Windows/POSIX path normalization & UNC safety, `.jpg`/`.webp` cover cache & orphan pruning, `ScanManager` Library/Quick Drop orchestration, `720×320` `.specz` spectrogram bridge, WinHTTP URL allowlist / SSRF / SemVer / `offline_mode` / mandatory SHA-256 updater security |
+| `flac-verifier-desktop` unit & integration tests | 24 (Win) / 23 (Unix) | SQLite WAL schema & v3.0.x zero-rescan compatibility, Windows/POSIX path normalization & Unicode/UNC safety, `.jpg`/`.webp` cover cache & orphan pruning, `ScanManager` Library/Quick Drop orchestration, `720×320` `.specz` spectrogram bridge, WinHTTP URL allowlist / SSRF / SemVer / `offline_mode` / mandatory SHA-256 updater & real Windows PowerShell launcher security |
 | `flac-verifier-cli` unit tests | 3 | CLI argument parsing, strict `--mode` validation, and flag handling |
 | `web/tests/*.test.js` (Node + live SIMD128 WASM) | 22 | Folder/file intake, album-aware worker scheduler & crash/timeout recovery, live SIMD128 WASM verification on 16-bit, 24/96, and 32-bit RFC 9639 FLACs, album coherence, and spectrogram grid generation |
 
@@ -384,7 +384,7 @@ cargo build --release -p flac-verifier-cli
 ## Documentation
 
 - **[`docs/REFERENCE.md`](docs/REFERENCE.md)** — Full NDJSON protocol contract, scoring weights, known physical limits, `cache_rs` architecture, and Tri-OS packaging internals.
-- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history (`current: 4.0.0`).
+- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history (`current: 4.0.2`).
 - **[`docs/VALIDATION.md`](docs/VALIDATION.md)** — 340-track real-encoder & adversarial benchmark report (41 families) with Wilson 95 % confidence intervals and SHA-256 manifest digest.
 - **[`docs/COMPARISON.md`](docs/COMPARISON.md)** — Side-by-side architectural and 11,508-file 3-way Mega-Arena comparison with [FLAC Detective](https://github.com/Guillain-RDCDE/FLAC_Detective).
 - **[`docs/DESIGN.md`](docs/DESIGN.md)** — UI/PDF design system and accessibility tokens.
@@ -392,6 +392,18 @@ cargo build --release -p flac-verifier-cli
 - **[`SECURITY.md`](SECURITY.md)** — Threat model, WinHTTP/IPC hardening, and `SHA256SUMS.txt` verification.
 - **[`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)** — Community standards and reporting guidelines.
 - **[`ACCESSIBILITY.md`](ACCESSIBILITY.md)** — Accessibility support, verified contrast, and known GUI limitations.
+
+---
+
+## Community & Acknowledgments
+
+FLAC VERIFIER has been directly improved by community bug reports, forensic edge-case testing, and honest UX feedback:
+
+| Contributor | Contribution | Impact |
+|---|---|---|
+| [`u/dtallee`](https://www.reddit.com/user/dtallee/) (Reddit) | Real-world forensic stress testing (hybrid WavPack, 24/96 Hi-Res releases) and UX feedback | Refined the 22.05 kHz Hi-Res boundary & upsample wording (`v3.0.0`), made Quick Drop the default startup view, and added post-scan PDF export (`v3.0.1`) |
+| [`@melo-foundation`](https://github.com/melo-foundation) (GitHub) | 32-bit WebAssembly `reduceat` compatibility report ([#18](https://github.com/FraysKosher/flac-verifier/issues/18)) | Fixed 32-bit WASM index casting in `v3.0.2` |
+| [`u/Thomas_the_chemist`](https://www.reddit.com/user/Thomas_the_chemist/) & [`u/cizzop`](https://www.reddit.com/user/cizzop/) (Reddit) | Exact panic stack traces on full-library scans | Uncovered and fixed the UTF-8 byte-boundary slicing panic on Unicode paths in `v4.0.2` |
 
 ---
 
