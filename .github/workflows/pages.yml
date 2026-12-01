@@ -23,8 +23,14 @@ jobs:
 
       - uses: actions/configure-pages@v6
 
-      - name: Assemble the site
-        run: bash web/tools/assemble.sh
+      - name: Assemble the static Rust/WASM site
+        run: |
+          bash web/tools/assemble.sh
+          test -f web/_site/index.html
+          test -f web/_site/flac_verifier_wasm.wasm
+          test -f web/_site/robots.txt
+          test -f web/_site/sitemap.xml
+          test -f web/_site/LICENSE
 
       - uses: actions/upload-pages-artifact@v5
         with:

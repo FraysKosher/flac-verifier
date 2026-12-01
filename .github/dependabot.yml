@@ -1,16 +1,14 @@
-# Disable routine pip >= floor bumps (requirements.txt uses minimum bounds
-# supporting Python 3.10+); Dependabot security updates (CVE PRs) use an
-# independent limit and remain active alongside weekly GitHub Actions updates.
+# Dependabot configuration for Cargo crates and GitHub Actions.
 version: 2
 updates:
-  - package-ecosystem: "pip"
+  - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"
       time: "06:00"
       timezone: "UTC"
-    open-pull-requests-limit: 0
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
 

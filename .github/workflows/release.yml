@@ -1,0 +1,344 @@
+name: Release Tri-OS & WASM
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional SemVer override (e.g. 4.0.0); defaults to Cargo.toml workspace version"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-version:
+    name: Resolve Release Version
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            VER="${TAG#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+            TAG="v${VER}"
+          else
+            VER="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            TAG="v${VER}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version=${VER} tag=${TAG}"
+
+  build-windows:
+    name: Windows x64 · Inno Setup + Portable ZIP + CLI
+    needs: resolve-version
+    runs-on: windows-latest
+    env:
+      APP_VER: ${{ needs.resolve-version.outputs.version }}
+      APP_TAG: ${{ needs.resolve-version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Desktop Tauri v2 and CLI release binaries
+        run: |
+          cargo build --release -p flac-verifier-desktop
+          cargo build --release -p flac-verifier-cli
+
+      - name: Package Windows Installer (Inno Setup 6), Portable ZIP, CLI ZIP, and latest.json
+        shell: pwsh
+        run: |
+          $ver = $env:APP_VER
+          $tag = $env:APP_TAG
+          New-Item -ItemType Directory -Force -Path "dist\FLAC_Verifier" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist\cli-stage" | Out-Null
+
+          Copy-Item "target\release\flac-verifier-desktop.exe" "dist\FLAC_Verifier\FLAC_Verifier.exe" -Force
+          Copy-Item "LICENSE" "dist\FLAC_Verifier\LICENSE" -Force
+
+          # Verify CLI binary responds to --version
+          & "target\release\flac-verifier-rs.exe" --version
+
+          # 1. Portable ZIP (includes portable.flag for ./data/ isolation)
+          $portableName = "FLAC_Verifier_${ver}-win64-portable.zip"
+          $portablePath = Join-Path "dist" $portableName
+          New-Item -ItemType Directory -Force -Path "dist\portable-stage\FLAC_Verifier" | Out-Null
+          Copy-Item "dist\FLAC_Verifier\FLAC_Verifier.exe" "dist\portable-stage\FLAC_Verifier\FLAC_Verifier.exe" -Force
+          Copy-Item "LICENSE" "dist\portable-stage\FLAC_Verifier\LICENSE" -Force
+          Set-Content -Path "dist\portable-stage\FLAC_Verifier\portable.flag" -Value "Portable mode marker: library.db and covers live in ./data/" -Encoding UTF8
+          Compress-Archive -Path "dist\portable-stage\FLAC_Verifier" -DestinationPath $portablePath -CompressionLevel Optimal -Force
+
+          # 2. Per-user Inno Setup 6 installer
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $iscc) {
+            foreach ($cand in @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+              "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) not found on runner" }
+          & $iscc "/DMyAppVersion=$ver" "installer\flac_verifier.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $setupName = "FLAC_Verifier_Setup_${ver}-win64.exe"
+          $setupPath = Join-Path "dist" $setupName
+          if (-not (Test-Path $setupPath)) { throw "Expected installer missing: $setupPath" }
+
+          # 3. Windows x64 CLI archive
+          $cliName = "flac-verifier-cli-${ver}-x86_64-pc-windows-msvc.zip"
+          $cliPath = Join-Path "dist" $cliName
+          Copy-Item "target\release\flac-verifier-rs.exe" "dist\cli-stage\flac-verifier-rs.exe" -Force
+          Copy-Item "LICENSE" "dist\cli-stage\LICENSE" -Force
+          Compress-Archive -Path "dist\cli-stage\*" -DestinationPath $cliPath -CompressionLevel Optimal -Force
+
+          # 4. Auto-updater manifest (latest.json) aligned 1:1 with updater.rs::parse_manifest
+          $setupSha = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $portSha  = (Get-FileHash -LiteralPath $portablePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $baseDl   = "https://github.com/FraysKosher/flac-verifier/releases/download/$tag"
+          $manifest = [ordered]@{
+            version      = $ver
+            tag          = $tag
+            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            release_url  = "https://github.com/FraysKosher/flac-verifier/releases/tag/$tag"
+            notes        = "FLAC VERIFIER $tag (Engine 17.3 · Pure Rust)"
+            installer    = [ordered]@{
+              filename = $setupName
+              url      = "$baseDl/$setupName"
+              sha256   = $setupSha
+              size     = (Get-Item $setupPath).Length
+            }
+            portable     = [ordered]@{
+              filename = $portableName
+              url      = "$baseDl/$portableName"
+              sha256   = $portSha
+              size     = (Get-Item $portablePath).Length
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "dist\latest.json" -Encoding UTF8
+
+      - name: Upload Windows release deliverables
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/FLAC_Verifier_Setup_*-win64.exe
+            dist/FLAC_Verifier_*-win64-portable.zip
+            dist/flac-verifier-cli-*-x86_64-pc-windows-msvc.zip
+            dist/latest.json
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS Universal · DMG + Apple Silicon & Intel CLI
+    needs: resolve-version
+    runs-on: macos-14
+    env:
+      APP_VER: ${{ needs.resolve-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain (aarch64 + x86_64 macOS)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install prebuilt tauri-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+
+      - name: Build macOS Universal Desktop (.dmg)
+        working-directory: crates/flac-verifier-desktop
+        run: cargo tauri build --bundles dmg --target universal-apple-darwin
+
+      - name: Build macOS CLI (aarch64 and x86_64) and stage assets
+        run: |
+          mkdir -p dist
+          cargo build --release -p flac-verifier-cli --target aarch64-apple-darwin
+          cargo build --release -p flac-verifier-cli --target x86_64-apple-darwin
+
+          DMG_SRC="$(find target/universal-apple-darwin/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n 1)"
+          test -n "$DMG_SRC"
+          cp "$DMG_SRC" "dist/FLAC_Verifier_${APP_VER}-macos-universal.dmg"
+
+          for ARCH in aarch64-apple-darwin x86_64-apple-darwin; do
+            STAGE="dist/cli-${ARCH}"
+            mkdir -p "$STAGE"
+            cp "target/${ARCH}/release/flac-verifier-rs" "$STAGE/flac-verifier-rs"
+            cp LICENSE "$STAGE/LICENSE"
+            tar -C "$STAGE" -czf "dist/flac-verifier-cli-${APP_VER}-${ARCH}.tar.gz" flac-verifier-rs LICENSE
+          done
+
+      - name: Upload macOS release deliverables
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/FLAC_Verifier_*-macos-universal.dmg
+            dist/flac-verifier-cli-*-apple-darwin.tar.gz
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux x86_64 · AppImage + DEB + CLI
+    needs: resolve-version
+    runs-on: ubuntu-22.04
+    env:
+      APP_VER: ${{ needs.resolve-version.outputs.version }}
+      NO_STRIP: "true"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Tauri v2 Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libayatana-appindicator3-dev \
+            patchelf \
+            pkg-config \
+            file
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install prebuilt tauri-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+
+      - name: Build Linux Desktop (.AppImage and .deb)
+        working-directory: crates/flac-verifier-desktop
+        run: cargo tauri build --bundles appimage,deb
+
+      - name: Build Linux x86_64 CLI and stage assets
+        run: |
+          mkdir -p dist
+          cargo build --release -p flac-verifier-cli
+          ./target/release/flac-verifier-rs --version
+
+          APPIMAGE_SRC="$(find target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' | head -n 1)"
+          DEB_SRC="$(find target/release/bundle/deb -maxdepth 1 -name '*.deb' | head -n 1)"
+          test -n "$APPIMAGE_SRC"
+          test -n "$DEB_SRC"
+          cp "$APPIMAGE_SRC" "dist/FLAC_Verifier_${APP_VER}-x86_64-linux.AppImage"
+          cp "$DEB_SRC" "dist/FLAC_Verifier_${APP_VER}-x86_64-linux.deb"
+
+          STAGE="dist/cli-linux"
+          mkdir -p "$STAGE"
+          cp target/release/flac-verifier-rs "$STAGE/flac-verifier-rs"
+          cp LICENSE "$STAGE/LICENSE"
+          tar -C "$STAGE" -czf "dist/flac-verifier-cli-${APP_VER}-x86_64-unknown-linux-gnu.tar.gz" flac-verifier-rs LICENSE
+
+      - name: Upload Linux release deliverables
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/FLAC_Verifier_*-x86_64-linux.AppImage
+            dist/FLAC_Verifier_*-x86_64-linux.deb
+            dist/flac-verifier-cli-*-x86_64-unknown-linux-gnu.tar.gz
+          if-no-files-found: error
+
+  build-wasm:
+    name: Web WASM SIMD128 Static Bundle
+    needs: resolve-version
+    runs-on: ubuntu-22.04
+    env:
+      APP_VER: ${{ needs.resolve-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build SIMD128 WASM and assemble static site archive
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: |
+          cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
+          cp target/wasm32-unknown-unknown/wasm-release/flac_verifier_wasm.wasm web/flac_verifier_wasm.wasm
+          bash web/tools/assemble.sh
+          mkdir -p dist
+          tar -C web/_site -czf "dist/FLAC_Verifier_${APP_VER}-web-wasm.tar.gz" .
+
+      - name: Upload Web WASM deliverable
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-wasm
+          path: dist/FLAC_Verifier_*-web-wasm.tar.gz
+          if-no-files-found: error
+
+  checksums:
+    name: Consolidate SHA256SUMS.txt & Draft Release
+    needs: [resolve-version, build-windows, build-macos, build-linux, build-wasm]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      APP_VER: ${{ needs.resolve-version.outputs.version }}
+      APP_TAG: ${{ needs.resolve-version.outputs.tag }}
+    steps:
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          rm -f SHA256SUMS.txt
+          LC_ALL=C sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload consolidated release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flac-verifier-${{ needs.resolve-version.outputs.version }}-all-release-assets
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Create or update Draft GitHub Release on v* tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$APP_TAG" >/dev/null 2>&1; then
+            gh release upload "$APP_TAG" release-assets/* --clobber
+          else
+            gh release create "$APP_TAG" release-assets/* \
+              --draft \
+              --title "FLAC VERIFIER ${APP_TAG}" \
+              --generate-notes
+          fi
