@@ -15,9 +15,11 @@ use std::thread;
 use serde_json::json;
 
 use flac_verifier_desktop::library_db::{LibraryDb, TrackQuery, SCHEMA_VERSION};
+#[cfg(windows)]
+use flac_verifier_desktop::paths::normalize_path;
 use flac_verifier_desktop::paths::{
-    discover_albums, is_portable_mode, normalize_path, path_key, resolve_data_dir,
-    DATA_DIR_ENV_VAR, PORTABLE_FLAG_NAME,
+    discover_albums, is_portable_mode, path_key, resolve_data_dir, DATA_DIR_ENV_VAR,
+    PORTABLE_FLAG_NAME,
 };
 
 use common::{encode_flac_f64, gen_clean_stereo_program, FlacEncodeOptions, TempTestDir};
