@@ -166,6 +166,10 @@ and drop a FLAC folder or track. Everything runs 100% locally in Web Workers via
 16/24/32-bit RFC 9639 decoding, album coherence, and Magma Canvas spectrograms.
 Nothing is uploaded.
 
+<p align="center">
+  <img src="docs/screenshots/web_wasm.png" alt="FLAC Verifier v4.0.0 local browser WebAssembly SIMD128 app" width="900">
+</p>
+
 ---
 
 ## Migrating from v3.0.x
