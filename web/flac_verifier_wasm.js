@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 FLAC VERIFIER Contributors
+// Zero-dependency ES module wrapper around `flac_verifier_wasm.wasm` (Engine 17.3 SIMD128).
+// Works in browsers, Web Workers, and Node.js with zero bundler required.
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder('utf-8');
+
+const MODE_CODES = {
+  full: 0,
+  center: 1,
+  seconds: 2,
+};
+
+export const SIMD_UNSUPPORTED_MESSAGE =
+  'Your browser does not support WebAssembly SIMD128, which is required by FLAC Verifier Web (v4.0.0 · Engine 17.3). '
+  + 'Update to a modern Chrome, Edge, Firefox, or Safari release, or download the native Desktop app from GitHub Releases.';
+
+// Minimal valid WebAssembly module exercising a single `v128.const` SIMD128 opcode.
+const SIMD128_PROBE_WASM = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+  0x03, 0x02, 0x01, 0x00,
+  0x0a, 0x16, 0x01, 0x14, 0x00,
+  0xfd, 0x0c,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x0b,
+]);
+
+/**
+ * Returns true if the current JavaScript runtime supports WebAssembly SIMD128.
+ */
+export function supportsWasmSimd128() {
+  try {
+    return typeof WebAssembly === 'object'
+      && typeof WebAssembly.validate === 'function'
+      && WebAssembly.validate(SIMD128_PROBE_WASM);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Instantiates the FLAC VERIFIER WebAssembly engine from a URL, Response,
+ * ArrayBuffer, or Uint8Array.
+ */
+export async function loadFlacVerifierWasm(source) {
+  if (!supportsWasmSimd128()) {
+    throw new Error(SIMD_UNSUPPORTED_MESSAGE);
+  }
+
+  let instance;
+  if (typeof source === 'string' || source instanceof URL) {
+    const res = await fetch(source);
+    if (!res.ok) throw new Error(`Failed to fetch WASM (${res.status}): ${source}`);
+    if (typeof WebAssembly.instantiateStreaming === 'function') {
+      try {
+        ({ instance } = await WebAssembly.instantiateStreaming(res.clone(), {}));
+      } catch {
+        const buf = await res.arrayBuffer();
+        ({ instance } = await WebAssembly.instantiate(buf, {}));
+      }
+    } else {
+      const buf = await res.arrayBuffer();
+      ({ instance } = await WebAssembly.instantiate(buf, {}));
+    }
+  } else if (source instanceof Uint8Array || source instanceof ArrayBuffer) {
+    ({ instance } = await WebAssembly.instantiate(source, {}));
+  } else {
+    throw new TypeError('Unsupported WASM source: expected URL, string, ArrayBuffer, or Uint8Array');
+  }
+
+  const ex = instance.exports;
+  const mem = () => new Uint8Array(ex.memory.buffer);
+
+  const readResultBytes = () => {
+    const ptr = ex.fv_result_ptr() >>> 0;
+    const len = ex.fv_result_len() >>> 0;
+    // Copy out before clearing WASM linear memory buffer.
+    const copy = new Uint8Array(len);
+    if (len > 0) copy.set(mem().subarray(ptr, ptr + len));
+    ex.fv_result_clear();
+    return copy;
+  };
+
+  const withBuffer = (bytes, fn) => {
+    const len = bytes.byteLength >>> 0;
+    const ptr = len > 0 ? (ex.fv_alloc(len) >>> 0) : 0;
+    if (len > 0 && ptr === 0) {
+      throw new Error(`WASM allocation failed for ${len} bytes`);
+    }
+    try {
+      if (len > 0) mem().set(bytes, ptr);
+      return fn(ptr, len);
+    } finally {
+      if (ptr !== 0) ex.fv_dealloc(ptr, len);
+    }
+  };
+
+  const verPtr = ex.fv_engine_version_ptr() >>> 0;
+  const verLen = ex.fv_engine_version_len() >>> 0;
+  const engineVersion = textDecoder.decode(mem().subarray(verPtr, verPtr + verLen));
+
+  return {
+    engineVersion,
+
+    /**
+     * Runs full Engine 17.3 forensic analysis on one FLAC Uint8Array.
+     * Supports 16-bit, 24-bit, and 32-bit (RFC 9639) FLAC natively.
+     */
+    analyzeFlacBytes(flacBytes, filename = 'track.flac', { mode = 'full', seconds = 0 } = {}) {
+      const u8 = flacBytes instanceof Uint8Array ? flacBytes : new Uint8Array(flacBytes);
+      const nameBytes = textEncoder.encode(String(filename || 'track.flac'));
+      const modeCode = MODE_CODES[String(mode || 'full').toLowerCase()] ?? 0;
+      const secVal = Number.isFinite(seconds) && seconds > 0 ? Number(seconds) : 0;
+
+      return withBuffer(u8, (dataPtr, dataLen) =>
+        withBuffer(nameBytes, (namePtr, nameLen) => {
+          ex.fv_analyze_flac(dataPtr, dataLen, namePtr, nameLen, modeCode, secVal);
+          const out = readResultBytes();
+          return JSON.parse(textDecoder.decode(out));
+        }),
+      );
+    },
+
+    /**
+     * Runs Engine 17.3 album coherence over an array of track result objects.
+     * Returns `{ updated, results }`.
+     */
+    applyAlbumCoherence(tracks) {
+      const payload = textEncoder.encode(JSON.stringify(tracks || []));
+      return withBuffer(payload, (ptr, len) => {
+        ex.fv_apply_album_coherence(ptr, len);
+        const out = readResultBytes();
+        return JSON.parse(textDecoder.decode(out));
+      });
+    },
+
+    /**
+     * Computes a `[height, width]` uint8 dBFS spectrogram grid (`[-130, 0]` dBFS).
+     */
+    computeSpectrogramGrid(flacBytes, { width = 720, height = 320 } = {}) {
+      const u8 = flacBytes instanceof Uint8Array ? flacBytes : new Uint8Array(flacBytes);
+      return withBuffer(u8, (dataPtr, dataLen) => {
+        ex.fv_spectrogram_grid(dataPtr, dataLen, width >>> 0, height >>> 0);
+        const out = readResultBytes();
+        if (out.byteLength < 16) {
+          throw new Error('Unexpected empty spectrogram response from WASM');
+        }
+        const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+        const status = dv.getUint32(12, true);
+        if (status !== 1) {
+          const errMsg = textDecoder.decode(out.subarray(16));
+          throw new Error(errMsg || 'Spectrogram decode failed');
+        }
+        const w = dv.getUint32(0, true);
+        const h = dv.getUint32(4, true);
+        const sampleRate = dv.getUint32(8, true);
+        const durationS = dv.getFloat64(16, true);
+        const minDb = dv.getFloat32(24, true);
+        const maxDb = dv.getFloat32(28, true);
+        const pixels = out.slice(32);
+        return {
+          width: w,
+          height: h,
+          sampleRate,
+          nyquistHz: sampleRate / 2.0,
+          durationS,
+          minDb,
+          maxDb,
+          gridBytes: pixels,
+        };
+      });
+    },
+  };
+}

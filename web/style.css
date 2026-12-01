@@ -750,11 +750,21 @@ ul.problems li::before {
   flex-shrink: 0;
   transform: translateY(-1px);
 }
-#inspector img {
+#inspector img, #inspector canvas.spec-canvas {
   width: 100%;
+  display: block;
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-card);
+  background: #08080e;
+}
+#inspector .spec-caption {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-tertiary);
+  display: flex;
+  justify-content: space-between;
+  margin-top: -8px;
 }
 #inspector .none {
   color: var(--text-tertiary);

@@ -3,8 +3,72 @@
 import { buildAlbums, entriesFromInput, entriesFromDrop } from './intake.js';
 import { createScheduler } from './scheduler.js';
 import { openCache } from './cache.js';
+import { supportsWasmSimd128, SIMD_UNSUPPORTED_MESSAGE } from './flac_verifier_wasm.js';
 
 const $ = (id) => document.getElementById(id);
+
+const MAGMA_STOPS = [
+  [0.00, [8, 8, 14]],
+  [0.22, [34, 17, 68]],
+  [0.45, [108, 30, 108]],
+  [0.68, [196, 62, 86]],
+  [0.86, [244, 144, 72]],
+  [1.00, [252, 238, 176]],
+];
+const MAGMA_LUT = new Uint8Array(256 * 3);
+for (let i = 0; i < 256; i++) {
+  const v = i / 255;
+  let rgb = [252, 238, 176];
+  for (let s = 1; s < MAGMA_STOPS.length; s++) {
+    if (v <= MAGMA_STOPS[s][0]) {
+      const t = (v - MAGMA_STOPS[s - 1][0]) / (MAGMA_STOPS[s][0] - MAGMA_STOPS[s - 1][0]);
+      const a = MAGMA_STOPS[s - 1][1];
+      const b = MAGMA_STOPS[s][1];
+      rgb = [
+        Math.round(a[0] + (b[0] - a[0]) * t),
+        Math.round(a[1] + (b[1] - a[1]) * t),
+        Math.round(a[2] + (b[2] - a[2]) * t),
+      ];
+      break;
+    }
+  }
+  MAGMA_LUT[i * 3] = rgb[0];
+  MAGMA_LUT[i * 3 + 1] = rgb[1];
+  MAGMA_LUT[i * 3 + 2] = rgb[2];
+}
+
+function renderSpectrogramCanvas(spec) {
+  const w = spec.width;
+  const h = spec.height;
+  const bytes = spec.gridBytes instanceof Uint8Array ? spec.gridBytes : new Uint8Array(spec.gridBytes);
+  const canvas = document.createElement('canvas');
+  canvas.className = 'spec-canvas';
+  canvas.width = w;
+  canvas.height = h;
+  canvas.setAttribute('aria-label', 'Spectrogram');
+  const ctx = canvas.getContext('2d');
+  if (ctx && bytes.length >= w * h) {
+    const img = ctx.createImageData(w, h);
+    const dst = img.data;
+    // Grid row 0 is DC (bottom), row h-1 is Nyquist (top) -> flip vertically for standard spectrogram view.
+    for (let y = 0; y < h; y++) {
+      const srcRow = (h - 1 - y) * w;
+      const dstRow = y * w * 4;
+      for (let x = 0; x < w; x++) {
+        const lut = bytes[srcRow + x] * 3;
+        const p = dstRow + x * 4;
+        dst[p] = MAGMA_LUT[lut];
+        dst[p + 1] = MAGMA_LUT[lut + 1];
+        dst[p + 2] = MAGMA_LUT[lut + 2];
+        dst[p + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+  return canvas;
+}
+
+const SIMD_SUPPORTED = supportsWasmSimd128();
 
 // Display tables transcribed from gui.py.
 const VERDICT_TONES = {
@@ -71,7 +135,7 @@ function setStatus(text) {
 }
 function renderControls() {
   const busy = state.status === 'Loading engine…' || state.status === 'Analyzing';
-  $('analyze').disabled = busy || !state.albums.length;
+  $('analyze').disabled = !SIMD_SUPPORTED || busy || !state.albums.length;
   $('stop').disabled = !busy;
   $('progress').textContent = state.total ? `${state.done} / ${state.total}` : '';
 }
@@ -124,6 +188,10 @@ function setupWorkers() {
 
 async function analyze() {
   if (!state.albums.length) return;
+  if (!SIMD_SUPPORTED) {
+    showError(SIMD_UNSUPPORTED_MESSAGE);
+    return;
+  }
   await swControlled;
   if (scheduler) scheduler.stop();
   try { cache ??= openCache(); } catch { cache = null; }
@@ -154,6 +222,7 @@ function handleEvent(ev) {
     state.rows.set(ev.relPath, {
       album: ev.album, relPath: ev.relPath, result: ev.result,
       url: ev.png ? URL.createObjectURL(new Blob([ev.png], { type: 'image/png' })) : null,
+      spec: ev.spec || null,
       coherenceFailed: Boolean(ev.coherence_failed),
     });
     renderTable(); renderControls();
@@ -275,8 +344,19 @@ function renderInspector() {
     li.style.setProperty('--dot', `var(--${t})`); list.append(li);
   }
   panel.append(head, title, dl, list);
-  if (r.url) { const img = document.createElement('img'); img.src = r.url; img.alt = 'Spectrogram'; panel.append(img); }
-  else { const n = document.createElement('div'); n.className = 'none'; n.textContent = 'No spectrogram'; panel.append(n); }
+  if (r.spec && r.spec.gridBytes) {
+    panel.append(renderSpectrogramCanvas(r.spec));
+    const cap = document.createElement('div');
+    cap.className = 'spec-caption';
+    const nyq = (r.spec.nyquistHz / 1000).toFixed(1);
+    const dur = Number.isFinite(r.spec.durationS) ? `${r.spec.durationS.toFixed(1)} s` : '';
+    cap.innerHTML = `<span>0–${nyq} kHz · ${r.spec.minDb} to ${r.spec.maxDb} dBFS</span><span>${dur}</span>`;
+    panel.append(cap);
+  } else if (r.url) {
+    const img = document.createElement('img'); img.src = r.url; img.alt = 'Spectrogram'; panel.append(img);
+  } else {
+    const n = document.createElement('div'); n.className = 'none'; n.textContent = 'No spectrogram'; panel.append(n);
+  }
 }
 
 function setTheme(theme) {
@@ -327,5 +407,8 @@ function wire() {
     }
   });
   setupWorkers(); renderControls(); renderTable();
+  if (!SIMD_SUPPORTED) {
+    showError(SIMD_UNSUPPORTED_MESSAGE);
+  }
 }
 wire();

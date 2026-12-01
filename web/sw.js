@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Cache worker: engine assets are cached on first use; the site itself is
-// network-first so deploys show up immediately.
-import { PYODIDE_INDEX_URL } from './runtime.js';
+// Copyright (C) 2026 FLAC VERIFIER Contributors
+// Cache worker: WASM engine assets are cached cache-first by content hash;
+// HTML/JS/CSS are network-first so GitHub Pages deploys appear immediately.
 
-// assemble.sh replaces the placeholder with a hash of vendor/.
-const VENDOR_REV = '__VENDOR_HASH__';
-const CACHE = `fv-engine-${VENDOR_REV}-${PYODIDE_INDEX_URL}`;
-const PREFIX = 'fv-engine-';
+// assemble.sh replaces the placeholder with a hash of flac_verifier_wasm.wasm.
+const WASM_REV = '__WASM_HASH__';
+const CACHE = `fv-wasm-${WASM_REV}`;
+const PREFIX = 'fv-wasm-';
+const LEGACY_PREFIX = 'fv-engine-';
 const inflight = new Map();
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     for (const key of await caches.keys()) {
-      if (key.startsWith(PREFIX) && key !== CACHE) await caches.delete(key);
+      if ((key.startsWith(PREFIX) && key !== CACHE) || key.startsWith(LEGACY_PREFIX)) {
+        await caches.delete(key);
+      }
     }
     await self.clients.claim();
   })());
@@ -28,10 +31,9 @@ async function cacheFirst(request) {
   let pending = inflight.get(request.url);
   if (!pending) {
     pending = (async () => {
-      const res = await fetch(request.url, { mode: 'cors', credentials: 'omit' });
+      const res = await fetch(request.url, { credentials: 'omit' });
       if (!cacheable(res)) return () => res.clone();
       await cache.put(request.url, res);
-      // The body now lives in the cache; each caller reads its own copy.
       return async () => (await cache.match(request.url)) ?? fetch(request.url);
     })().finally(() => inflight.delete(request.url));
     inflight.set(request.url, pending);
@@ -56,10 +58,10 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET' || request.headers.has('range')) return;
   const url = new URL(request.url);
-  if (request.url.startsWith(PYODIDE_INDEX_URL)) {
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.endsWith('/flac_verifier_wasm.wasm')) {
     event.respondWith(cacheFirst(request));
-  } else if (url.origin === self.location.origin) {
-    const vendor = url.pathname.startsWith(new URL('./vendor/', self.location.href).pathname);
-    event.respondWith(vendor ? cacheFirst(request) : networkFirst(request));
+  } else {
+    event.respondWith(networkFirst(request));
   }
 });

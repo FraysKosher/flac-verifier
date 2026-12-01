@@ -43,7 +43,7 @@ export function openCache(backend) {
   const store = backend || idbBackend();
   return {
     get: (key) => store.get(key),
-    put: (key, entry) => store.put(key, { json: entry.json, png: entry.png ?? null }),
+    put: (key, entry) => store.put(key, { json: entry.json, png: entry.png ?? null, spec: entry.spec ?? null }),
     clear: () => store.clear(),
   };
 }

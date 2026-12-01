@@ -1,104 +1,113 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Module worker: hosts the Pyodide engine. Protocol: see scheduler.js.
-import { decodeFlac32, TOO_LARGE } from './flac32.js';
-import { loadEngine, PYODIDE_INDEX_URL, ENGINE_FILES } from './runtime.js';
+// Copyright (C) 2026 FLAC VERIFIER Contributors
+// Web Worker host for the Rust WebAssembly Engine 17.3 (SIMD128).
+// All forensic analysis, album coherence, and spectrogram grid calculation run
+// strictly inside WASM. Zero scores, thresholds, or verdicts are computed in JS.
+
+import { loadFlacVerifierWasm, supportsWasmSimd128, SIMD_UNSUPPORTED_MESSAGE } from './flac_verifier_wasm.js';
+
+const naturalCmp = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
 
 let engine = null;
 let currentId = null;
+let messageQueue = Promise.resolve();
 
-function dirname(p) { return p.slice(0, p.lastIndexOf('/')) || '/'; }
-
-async function init(base) {
+async function handleInit({ base, wasmUrl }) {
   try {
-    const root = new URL(base || '.', self.location.href);
-    const get = async (url) => {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
-      return res;
-    };
-    engine = await loadEngine({
-      indexURL: PYODIDE_INDEX_URL,
-      engineFiles: ENGINE_FILES,
-      fetchText: async (name) => (await get(new URL(name, root))).text(),
-      fetchBytes: async (name) => new Uint8Array(await (await get(new URL(name, root))).arrayBuffer()),
-    });
+    if (!supportsWasmSimd128()) {
+      postMessage({ type: 'fatal', message: SIMD_UNSUPPORTED_MESSAGE });
+      return;
+    }
+    const target = wasmUrl || new URL('flac_verifier_wasm.wasm', new URL(base || '.', self.location.href));
+    engine = await loadFlacVerifierWasm(target);
     postMessage({ type: 'ready', engineVersion: engine.engineVersion });
   } catch (err) {
-    console.error(err);
     postMessage({
       type: 'fatal',
-      message: 'Could not load the analysis engine. Check your connection and reload.',
+      message: String(err && err.message ? err.message : err),
     });
   }
 }
 
-let seq = 0;
-const perFile = (message) => Object.assign(new Error(message), { perFile: true });
+async function handleAnalyze({ id, file, bytes, vpath, filename, mode = 'full', seconds = 0 }) {
+  const name = filename || (file && file.name) || (vpath ? vpath.slice(vpath.lastIndexOf('/') + 1) : 'track.flac');
+  const raw = bytes
+    ? (bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes))
+    : new Uint8Array(await file.arrayBuffer());
 
-async function registerS32(file, vpath, raw) {
-  const { FS } = engine.py;
-  let decoded;
-  try {
-    decoded = await decodeFlac32(await file.arrayBuffer());
-  } catch (err) {
-    const message = String(err.message || err);
-    throw perFile(message === TOO_LARGE ? message : `Could not decode this 32-bit FLAC file: ${message}`);
-  }
-  try {
-    FS.mkdirTree('/s32');
-    FS.writeFile(raw, new Uint8Array(decoded.interleaved.buffer, decoded.interleaved.byteOffset, decoded.interleaved.byteLength));
-  } catch {
-    throw perFile(TOO_LARGE);
-  } finally {
-    decoded.release();
-  }
-  engine.call('set_s32_source', vpath, raw);
-}
+  const result = engine.analyzeFlacBytes(raw, name, { mode, seconds: seconds || 0 });
+  if (vpath) result.ruta = vpath;
 
-async function analyze({ id, file, vpath, mode, seconds }) {
-  const { FS } = engine.py;
-  const dir = dirname(vpath);
-  FS.mkdirTree(dir);
-  FS.mount(FS.filesystems.WORKERFS, { files: [file] }, dir);
-  let raw = null;
-  try {
-    if (engine.call('needs_s32', vpath)) {
-      raw = `/s32/${++seq}.raw`;
-      await registerS32(file, vpath, raw);
+  let spec = null;
+  if (!result.error) {
+    try {
+      spec = engine.computeSpectrogramGrid(raw, { width: 720, height: 320 });
+    } catch {
+      spec = null;
     }
-    const [json, png] = engine.call('analyze', vpath, mode, seconds);
-    const out = png ? new Uint8Array(png) : null;
-    postMessage({ type: 'result', id, json, png: out }, out ? [out.buffer] : []);
-  } finally {
-    if (raw) {
-      try { engine.call('set_s32_source', vpath, ''); } catch { /* nothing registered */ }
-      try { FS.unlink(raw); } catch { /* already gone */ }
-    }
-    FS.unmount(dir);
   }
+
+  const transfer = spec && spec.gridBytes && spec.gridBytes.buffer ? [spec.gridBytes.buffer] : [];
+  postMessage(
+    { type: 'result', id, json: JSON.stringify(result), png: null, spec },
+    transfer,
+  );
 }
 
-function callFn({ id, fn, args }) {
-  postMessage({ type: 'return', id, value: engine.call(fn, ...args) });
+function handleCall({ id, fn, args }) {
+  if (fn === 'sort_names') {
+    const names = JSON.parse(args[0]);
+    const ordered = [...names].sort(naturalCmp);
+    postMessage({ type: 'return', id, value: JSON.stringify(ordered) });
+    return;
+  }
+  if (fn === 'disposition') {
+    // Always defer to WASM album coherence so JS never inspects verdicts or scores.
+    postMessage({ type: 'return', id, value: 'deferred' });
+    return;
+  }
+  if (fn === 'album_coherence') {
+    const tracks = JSON.parse(args[0]);
+    const out = engine.applyAlbumCoherence(tracks);
+    postMessage({ type: 'return', id, value: JSON.stringify(out.results || tracks) });
+    return;
+  }
+  throw new Error(`Unknown worker call: ${fn}`);
 }
 
-onmessage = async (event) => {
-  const msg = event.data;
-  if (msg.type === 'init') return init(msg.base);
+async function dispatchMessage(msg) {
+  if (msg.type === 'init') return handleInit(msg);
   currentId = msg.id;
   try {
-    if (!engine) throw new Error('Engine not ready');
-    if (msg.type === 'analyze') await analyze(msg);
-    else if (msg.type === 'call') callFn(msg);
+    if (!engine) throw new Error('WASM engine not initialized');
+    if (msg.type === 'analyze') await handleAnalyze(msg);
+    else if (msg.type === 'call') handleCall(msg);
+    else throw new Error(`Unknown worker message type: ${msg.type}`);
   } catch (err) {
-    const message = String(err && err.message || err);
-    const python = err && (err.perFile || err.constructor?.name === 'PythonError' || err.type);
-    if (python || !engine) postMessage({ type: 'error', id: msg.id, message });
-    else { postMessage({ type: 'error', id: msg.id, message, crash: true }); self.close(); }
+    const isCrash = err instanceof WebAssembly.RuntimeError;
+    if (isCrash) engine = null;
+    postMessage({
+      type: 'error',
+      id: msg.id,
+      message: String(err && err.message ? err.message : err),
+      crash: isCrash,
+    });
+    if (isCrash) self.close();
   }
+}
+
+onmessage = (event) => {
+  const msg = event.data;
+  // Serialize messages so `await file.arrayBuffer()` calls never interleave or clobber `currentId`.
+  messageQueue = messageQueue.then(() => dispatchMessage(msg));
 };
 
 onunhandledrejection = (event) => {
-  postMessage({ type: 'error', id: currentId, message: String(event.reason && event.reason.message || event.reason), crash: true });
+  postMessage({
+    type: 'error',
+    id: currentId,
+    message: String(event.reason && event.reason.message ? event.reason.message : event.reason),
+    crash: true,
+  });
   self.close();
 };

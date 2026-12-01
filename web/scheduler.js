@@ -134,15 +134,15 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
       const fromCache = !!entry;
       if (!entry) {
         const r = await run.analyze(track.file, track.vpath, opts.mode, opts.seconds ?? null);
-        entry = { json: r.json, png: r.png ?? null };
+        entry = { json: r.json, png: r.png ?? null, spec: r.spec ?? null };
         try { await cache.put(key, entry); } catch { /* ignore */ }
       }
       const kind = await run.call('disposition', entry.json);
-      return { track, json: entry.json, png: entry.png, fromCache, kind };
+      return { track, json: entry.json, png: entry.png ?? null, spec: entry.spec ?? null, fromCache, kind };
     } catch (err) {
       if (err.fatal) throw err;
       return {
-        track, json: null, png: null, fromCache: false, kind: 'immediate',
+        track, json: null, png: null, spec: null, fromCache: false, kind: 'immediate',
         error: { ruta: track.vpath, error: err.message },
       };
     }
@@ -155,7 +155,7 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
     const ok = [];
     const emitTrack = (r, result, extra = {}) => run.emit({
       type: 'track', album: album.key, relPath: r.track.relPath,
-      result, png: r.png, fromCache: r.fromCache, ...extra,
+      result, png: r.png, spec: r.spec ?? null, fromCache: r.fromCache, ...extra,
     });
     await Promise.all(order.map(async (name) => {
       const r = await analyzeTrack(run, byName.get(name), opts);

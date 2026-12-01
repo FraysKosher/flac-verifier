@@ -3,12 +3,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test \"tests/*.test.js\"",
-    "parity": "node tools/parity.mjs",
-    "e2e": "playwright test"
-  },
-  "devDependencies": {
-    "@playwright/test": "^1.50.0",
-    "pyodide": "314.0.8"
+    "test": "node --test \"tests/*.test.js\""
   }
 }
