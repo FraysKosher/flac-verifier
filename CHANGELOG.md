@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.1] - 2026-12-02
+
+### Fixed
+
+- **Scrollable Settings & Updates modal on compact or high-DPI screens (`crates/flac-verifier-desktop/ui_v3/index.html`, `styles.css`):**
+  - Vertically centered `#settings-modal`, `#add-root-modal`, and `#activity-modal` (`.modal-center`) and constrained `.settings-box` / `.add-root-box` / `.activity-box` to `max-height: calc(100vh - 40px)` with pinned headers/footers and `overflow-y: auto` on `.settings-body`.
+  - Fixes a regression introduced in `v4.1.0` where adding the new report-privacy toggles (especially with the custom PDF folder picker expanded) pushed the **Application updates / Check now** section below the viewport with no scrollbar on 768p/1080p scaled displays.
+- **Dynamic Engine version in release `latest.json` manifest (`.github/workflows/release.yml`):**
+  - Read `ENGINE_VERSION` directly from `crates/flac-verifier-core/src/lib.rs` when generating the `notes` string in `latest.json` instead of keeping a hardcoded `"Engine 17.3"` literal.
+
 ## [4.1.0] - 2026-12-02
 
 ### Added
