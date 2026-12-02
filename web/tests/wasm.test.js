@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FLAC VERIFIER Contributors
-// Native Node.js integration tests for the Rust/WASM SIMD128 Engine 17.4 module:
+// Native Node.js integration tests for the Rust/WASM SIMD128 Engine 17.5 module:
 // verifies SIMD128 detection, 16-bit, 24-bit/96 kHz, and 32-bit (RFC 9639) FLAC
 // decoding, album coherence, and spectrogram grid generation.
 
@@ -123,11 +123,11 @@ function makeSyntheticFlac({ sampleRate = 44100, bitsPerSample = 16, channels = 
   return out;
 }
 
-test('WASM SIMD128 is supported and loads Engine 17.4 cleanly', async () => {
+test('WASM SIMD128 is supported and loads Engine 17.5 cleanly', async () => {
   assert.equal(supportsWasmSimd128(), true);
   assert.ok(fs.existsSync(wasmPath), 'web/flac_verifier_wasm.wasm must exist');
   const engine = await loadFlacVerifierWasm(fs.readFileSync(wasmPath));
-  assert.equal(engine.engineVersion, '17.4');
+  assert.equal(engine.engineVersion, '17.5');
 });
 
 test('WASM analyzes 16-bit, 24-bit/96kHz, and 32-bit RFC 9639 FLACs plus coherence and spectrogram', async () => {

@@ -4,7 +4,7 @@
 //!
 //! Direct port of the core STFT, ceiling/cutoff, Mid/Side asymmetry, stereo
 //! phase coupling, and `PsychoacousticSTFTAccumulator` from `_motor_espectral.py`
-//! (Engine 17.3). Preserves exact periodic Hann windowing, `f32` STFT scaling,
+//! (Engine 17.5). Preserves exact periodic Hann windowing, `f32` STFT scaling,
 //! energy-guided block selection tie-breaking, population variance (`ddof=0`),
 //! and linear percentile interpolation.
 

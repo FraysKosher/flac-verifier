@@ -75,12 +75,19 @@ const CAUTIONARY_NOTE_TOKENS: &[&str] = &[
     "no high",
     "low ceiling",
     "low spectral",
+    "low-brightness",
+    "very low high-to-mid",
     "inactive",
     "inconclusive",
     "dual-mono",
     "limiter",
     "upscale",
     "cut-off",
+    "jitter",
+    "shelf",
+    "mirroring",
+    "sub-ceiling",
+    "skipped",
     "stationary",
 ];
 
@@ -1157,7 +1164,9 @@ impl LibraryDb {
                     "SELECT a.id, a.root_id, a.folder_path, a.folder_key, a.title, a.artist, a.year,
                             a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
                             a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
-                            a.engine_version, a.updated_at, r.label
+                            a.engine_version, a.updated_at, r.label,
+                            (SELECT COUNT(*) FROM tracks t
+                             WHERE t.album_id = a.id AND t.verdict_class = 'neutral' AND t.reviewed = 0)
                      FROM albums a
                      LEFT JOIN library_roots r ON r.id = a.root_id
                      WHERE a.id = ?1",
@@ -1377,7 +1386,9 @@ impl LibraryDb {
             "SELECT a.id, a.root_id, a.folder_path, a.folder_key, a.title, a.artist, a.year,
                     a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
                     a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
-                    a.engine_version, a.updated_at, r.label
+                    a.engine_version, a.updated_at, r.label,
+                    (SELECT COUNT(*) FROM tracks t
+                     WHERE t.album_id = a.id AND t.verdict_class = 'neutral' AND t.reviewed = 0)
              FROM albums a
              LEFT JOIN library_roots r ON r.id = a.root_id
              WHERE {where_sql}
@@ -1447,7 +1458,9 @@ impl LibraryDb {
             "SELECT a.id, a.root_id, a.folder_path, a.folder_key, a.title, a.artist, a.year,
                     a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
                     a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
-                    a.engine_version, a.updated_at, r.label
+                    a.engine_version, a.updated_at, r.label,
+                    (SELECT COUNT(*) FROM tracks t
+                     WHERE t.album_id = a.id AND t.verdict_class = 'neutral' AND t.reviewed = 0)
              FROM albums a
              LEFT JOIN library_roots r ON r.id = a.root_id
              WHERE a.id = ?1",
@@ -1530,7 +1543,9 @@ impl LibraryDb {
             "SELECT a.id, a.root_id, a.folder_path, a.folder_key, a.title, a.artist, a.year,
                     a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
                     a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
-                    a.engine_version, a.updated_at, r.label
+                    a.engine_version, a.updated_at, r.label,
+                    (SELECT COUNT(*) FROM tracks t
+                     WHERE t.album_id = a.id AND t.verdict_class = 'neutral' AND t.reviewed = 0)
              FROM albums a
              LEFT JOIN library_roots r ON r.id = a.root_id
              {where_sql}
@@ -2141,6 +2156,7 @@ fn row_to_album_json(r: &Row<'_>) -> Result<Value, rusqlite::Error> {
         "engine_version": r.get::<_, String>(15)?,
         "updated_at": r.get::<_, String>(16)?,
         "root_label": r.get::<_, Option<String>>(17)?,
+        "indeterminate_count": r.get::<_, i64>(18).unwrap_or(0),
     }))
 }
 
@@ -2450,6 +2466,14 @@ pub fn classify_verdict(result: &Value) -> (String, &'static str) {
     (verdict, cls)
 }
 
+fn format_sr_khz(sr: i64) -> String {
+    if sr % 1000 == 0 {
+        format!("{}k", sr / 1000)
+    } else {
+        format!("{:.1}k", (sr as f64) / 1000.0)
+    }
+}
+
 pub fn extract_finding_codes(result: &Value) -> Vec<String> {
     let mut codes: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -2460,6 +2484,7 @@ pub fn extract_finding_codes(result: &Value) -> Vec<String> {
     };
 
     let spectrum = result.get("esp");
+    let esp_map = spectrum.and_then(|v| v.as_object());
     let meta = result.get("meta");
     let bdi = result.get("bdi");
     let forensic = bdi.and_then(|b| b.get("forense_bits"));
@@ -2469,17 +2494,20 @@ pub fn extract_finding_codes(result: &Value) -> Vec<String> {
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
 
-    if let Some(arr) = result.get("finding_codes").and_then(|v| v.as_array()) {
-        for raw in arr {
-            if let Some(s) = raw.as_str() {
-                add(s);
-            }
-        }
-    }
-    if let Some(arr) = spectrum
+    let top_codes = result.get("finding_codes").and_then(|v| v.as_array());
+    let esp_codes = spectrum
         .and_then(|s| s.get("finding_codes"))
-        .and_then(|v| v.as_array())
-    {
+        .and_then(|v| v.as_array());
+    let has_authoritative_codes = top_codes.is_some() || esp_codes.is_some();
+
+    if let Some(arr) = top_codes {
+        for raw in arr {
+            if let Some(s) = raw.as_str() {
+                add(s);
+            }
+        }
+    }
+    if let Some(arr) = esp_codes {
         for raw in arr {
             if let Some(s) = raw.as_str() {
                 add(s);
@@ -2487,93 +2515,104 @@ pub fn extract_finding_codes(result: &Value) -> Vec<String> {
         }
     }
 
-    let has_lossy_sig = bool_field(spectrum, "mdct_lattice_detected")
-        || bool_field(spectrum, "sbr_qmf_detectado")
-        || bool_field(spectrum, "islas_mdct_sfb21")
-        || bool_field(spectrum, "sospecha_excitador_armonico")
-        || bool_field(spectrum, "neural_vocoder_detected")
-        || bool_field(spectrum, "spectral_folding_detected")
-        || bool_field(spectrum, "sospecha_corte_opus_20k")
-        || bool_field(spectrum, "modulacion_psicoacustica_20k");
-
-    if bool_field(spectrum, "mdct_lattice_detected") {
-        add("lapped_codec_lattice");
-    }
-    if bool_field(spectrum, "corte_artificial") {
-        let fc = spectrum.and_then(|s| s.get("frecuencia_corte")).and_then(|v| v.as_f64());
-        let is_hires_source_nyq = sr >= 88200
-            && !has_lossy_sig
-            && fc.is_some_and(|f| (20500.0..=24800.0).contains(&f));
-        if !(bool_field(spectrum, "rolloff_analogico_genuino")
-            || bool_field(spectrum, "es_transferencia_dsd"))
+    // Only reconstruct finding codes from raw flags for legacy payloads that
+    // predate `flac-verifier-core` emitting `esp.finding_codes`.
+    if !has_authoritative_codes {
+        if bool_field(spectrum, "mdct_lattice_detected") {
+            add("lapped_codec_lattice");
+        }
+        if bool_field(spectrum, "corte_artificial")
+            && !(bool_field(spectrum, "rolloff_analogico_genuino")
+                || bool_field(spectrum, "es_transferencia_dsd"))
         {
+            let is_hires_source_nyq = esp_map.is_some_and(|m| {
+                flac_verifier_core::verdict::is_hires_source_nyquist_cutoff(sr, m)
+            });
             add(if is_hires_source_nyq {
                 "hires_upscale_cutoff"
             } else {
                 "artificial_cutoff"
             });
         }
-    }
-    if bool_field(spectrum, "sospecha_corte_opus_20k") {
-        add("opus_20k_cutoff");
-    }
-    if bool_field(spectrum, "sbr_qmf_detectado") {
-        add("sbr_replica");
-    }
-    if bool_field(spectrum, "islas_mdct_sfb21") {
-        add("mp3_sfb21_islands");
-    }
-    if bool_field(spectrum, "modulacion_psicoacustica_20k") {
-        add("psychoacoustic_mod_20k");
-    }
-    if bool_field(spectrum, "sospecha_joint_stereo") {
-        add("joint_stereo_collapse");
-    }
-    if bool_field(spectrum, "stereo_phase_coupling") {
-        add("stereo_phase_coupling");
-    }
-    if bool_field(spectrum, "sospecha_excitador_armonico") {
-        add("exciter_rectification");
-    }
-    if bool_field(spectrum, "clipping_reconstruccion_lossy") {
-        add("gibbs_lossy_clipping");
-    }
-    if bool_field(spectrum, "muro_brickwall_nyquist") {
-        add("nyquist_brickwall");
-    }
-    if bool_field(spectrum, "espejo_aliasing_detectado") {
-        add("aliasing_mirror");
-    }
-    if bool_field(spectrum, "neural_vocoder_detected") {
-        add("neural_vocoder_artifacts");
-    }
-    if bool_field(spectrum, "spectral_folding_detected") {
-        add("spectral_folding_bwe");
-    }
-    if bool_field(spectrum, "noise_shaped_16_in_24") {
-        add("noise_shaped_16_in_24");
-    }
-    if bool_field(forensic, "es_padded_16_en_24") {
-        add("padded_16_in_24");
-    }
-    if bool_field(forensic, "es_16bit_dither_en_24") {
-        add("dither_16_in_24");
-    }
-    if bool_field(forensic, "es_24bit_escalado_en_peine") {
-        add("gain_comb_24");
-    }
-    if bool_field(bdi, "aplica") {
-        let state = bdi
-            .and_then(|b| b.get("lsbs").or_else(|| b.get("estado")))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if state == "empty" {
-            add("empty_lsbs");
-        } else if state == "partial" {
-            add("partial_lsbs");
+        if bool_field(spectrum, "sospecha_corte_opus_20k")
+            && !(bool_field(spectrum, "es_transferencia_dsd")
+                || bool_field(spectrum, "rolloff_analogico_genuino"))
+            && esp_map.is_some_and(|m| {
+                let (_, other, sub) = flac_verifier_core::verdict::opus_corroboration_flags(m);
+                other || sub
+            })
+        {
+            add("opus_20k_cutoff");
+        }
+        if bool_field(spectrum, "sbr_qmf_detectado")
+            && !bool_field(spectrum, "sospecha_excitador_armonico")
+        {
+            add("sbr_replica");
+        }
+        if bool_field(spectrum, "islas_mdct_sfb21") {
+            add("mp3_sfb21_islands");
+        }
+        if bool_field(spectrum, "modulacion_psicoacustica_20k") {
+            add("psychoacoustic_mod_20k");
+        }
+        if bool_field(spectrum, "sospecha_joint_stereo") {
+            add("joint_stereo_collapse");
+        }
+        if bool_field(spectrum, "stereo_phase_coupling") {
+            add("stereo_phase_coupling");
+        }
+        if bool_field(spectrum, "sospecha_excitador_armonico") {
+            add("exciter_rectification");
+        }
+        if bool_field(spectrum, "clipping_reconstruccion_lossy") {
+            add("gibbs_lossy_clipping");
+        }
+        if bool_field(spectrum, "muro_brickwall_nyquist") {
+            add("nyquist_brickwall");
+        }
+        if bool_field(spectrum, "espejo_aliasing_detectado") {
+            add("aliasing_mirror");
+        }
+        if bool_field(spectrum, "neural_vocoder_detected") {
+            add("neural_vocoder_artifacts");
+        }
+        if esp_map.is_some_and(flac_verifier_core::verdict::has_confirmed_spectral_folding)
+            && !bool_field(spectrum, "sbr_qmf_detectado")
+            && !bool_field(spectrum, "sospecha_excitador_armonico")
+        {
+            add("spectral_folding_bwe");
+        }
+        if bool_field(bdi, "aplica") {
+            let state = bdi
+                .and_then(|b| b.get("lsbs").or_else(|| b.get("estado")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if bool_field(forensic, "es_padded_16_en_24") {
+                add("padded_16_in_24");
+            }
+            if bool_field(forensic, "es_16bit_dither_en_24") {
+                add("dither_16_in_24");
+            }
+            if bool_field(forensic, "es_24bit_escalado_en_peine") {
+                add("gain_comb_24");
+            }
+            if state == "empty" {
+                add("empty_lsbs");
+            } else if state == "partial" {
+                add("partial_lsbs");
+            }
+            if bool_field(spectrum, "noise_shaped_16_in_24")
+                && state != "empty"
+                && !bool_field(forensic, "es_padded_16_en_24")
+                && !bool_field(forensic, "es_16bit_dither_en_24")
+                && !bool_field(forensic, "es_24bit_escalado_en_peine")
+            {
+                add("noise_shaped_16_in_24");
+            }
         }
     }
+
     if md5.and_then(|m| m.get("estado")).and_then(|v| v.as_str()) == Some("mismatch") {
         add("corrupt_md5");
     }
@@ -2654,8 +2693,6 @@ pub fn derive_primary_finding(
     }
 
     let spectrum = result.get("esp");
-    let bdi = result.get("bdi");
-    let forensic = bdi.and_then(|b| b.get("forense_bits"));
     let meta = result.get("meta");
     let sr = meta
         .and_then(|m| m.get("sample_rate"))
@@ -2665,8 +2702,14 @@ pub fn derive_primary_finding(
         .and_then(|m| m.get("bits_per_sample"))
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
+    let has_code = |code: &str| finding_codes.iter().any(|c| c == code);
+    let coh = result
+        .get("album_coherence_action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
 
-    if bool_field(spectrum, "neural_vocoder_detected") {
+    if has_code("neural_vocoder_artifacts") {
         if let Some(sp) = spectrum
             .and_then(|s| s.get("vocoder_comb_spacing_hz"))
             .and_then(|v| v.as_f64())
@@ -2681,10 +2724,10 @@ pub fn derive_primary_finding(
         }
         return "AI · Neural vocoder".to_string();
     }
-    if bool_field(spectrum, "spectral_folding_detected") {
-        return "AI · Spectral folding".to_string();
+    if has_code("spectral_folding_bwe") {
+        return "Spectral folding BWE".to_string();
     }
-    if bool_field(spectrum, "mdct_lattice_detected") {
+    if has_code("lapped_codec_lattice") {
         let fam = spectrum
             .and_then(|s| s.get("mdct_lattice_family"))
             .and_then(|v| v.as_str())
@@ -2696,10 +2739,13 @@ pub fn derive_primary_finding(
             head.to_string()
         };
     }
-    if bool_field(spectrum, "sbr_qmf_detectado") {
+    if has_code("sbr_replica") {
         return "HE-AAC SBR".to_string();
     }
-    if bool_field(spectrum, "muro_brickwall_nyquist") {
+    if has_code("exciter_rectification") {
+        return "Harmonic exciter / SBR".to_string();
+    }
+    if has_code("nyquist_brickwall") {
         if let Some(c) = spectrum.and_then(|s| s.get("techo_hz")).and_then(|v| v.as_f64()) {
             if c > 0.0 {
                 return format!("Brickwall {:.1} kHz", c / 1000.0);
@@ -2707,51 +2753,52 @@ pub fn derive_primary_finding(
         }
         return "Nyquist brickwall".to_string();
     }
-    if bool_field(spectrum, "espejo_aliasing_detectado") {
+    if has_code("aliasing_mirror") {
         return "Aliasing mirror".to_string();
     }
-    if bool_field(forensic, "es_padded_16_en_24") {
+    if has_code("padded_16_in_24") {
         return "16-in-24 padded".to_string();
     }
-    if bool_field(forensic, "es_16bit_dither_en_24") {
+    if has_code("dither_16_in_24") {
         return "16-in-24 dither".to_string();
     }
-    if bool_field(forensic, "es_24bit_escalado_en_peine") {
+    if has_code("gain_comb_24") {
         return "24-bit gain comb".to_string();
     }
-    if bool_field(spectrum, "noise_shaped_16_in_24") {
+    if has_code("empty_lsbs") {
+        return "Empty LSBs".to_string();
+    }
+    if has_code("noise_shaped_16_in_24") {
         return "16-in-24 shaped".to_string();
     }
-    if bool_field(spectrum, "islas_mdct_sfb21") {
+    if has_code("mp3_sfb21_islands") {
         return "MP3 sfb21".to_string();
     }
-    if bool_field(spectrum, "sospecha_corte_opus_20k") {
+    if has_code("opus_20k_cutoff") {
         return "20 kHz shelf".to_string();
     }
-    if bool_field(spectrum, "corte_artificial") {
+    if has_code("hires_upscale_cutoff") {
         let fc = spectrum
             .and_then(|s| s.get("frecuencia_corte").or_else(|| s.get("techo_hz")))
             .and_then(|v| v.as_f64());
-        if finding_codes.iter().any(|c| c == "hires_upscale_cutoff") {
-            return match fc {
-                Some(f) if f > 0.0 => format!("Source Nyquist {:.1}k", f / 1000.0),
-                _ => "Source Nyquist".to_string(),
-            };
-        }
+        return match fc {
+            Some(f) if f > 0.0 => format!("Source Nyquist {:.1}k", f / 1000.0),
+            _ => "Source Nyquist".to_string(),
+        };
+    }
+    if has_code("artificial_cutoff") {
+        let fc = spectrum
+            .and_then(|s| s.get("frecuencia_corte").or_else(|| s.get("techo_hz")))
+            .and_then(|v| v.as_f64());
         return match fc {
             Some(f) if f > 0.0 => format!("Cut-off {:.1} kHz", f / 1000.0),
             _ => "Codec cut-off".to_string(),
         };
     }
-    if bool_field(spectrum, "sospecha_joint_stereo")
-        || bool_field(spectrum, "stereo_phase_coupling")
-    {
+    if has_code("joint_stereo_collapse") || has_code("stereo_phase_coupling") {
         return "Stereo collapse".to_string();
     }
-    if finding_codes
-        .iter()
-        .any(|c| c == "hires_no_ultrasonic" || c == "hires_below_cd")
-    {
+    if has_code("hires_no_ultrasonic") || has_code("hires_below_cd") {
         if let Some(c) = spectrum.and_then(|s| s.get("techo_hz")).and_then(|v| v.as_f64()) {
             if c > 0.0 {
                 return format!("No ultrasonic ({:.1}k)", c / 1000.0);
@@ -2759,32 +2806,44 @@ pub fn derive_primary_finding(
         }
         return "No ultrasonic".to_string();
     }
-    if finding_codes.iter().any(|c| c == "cutoff_jitter") {
+    if has_code("container_not_backed") {
+        return "Band-limited container".to_string();
+    }
+    if has_code("low_spectral_ceiling") {
+        return "Low ceiling".to_string();
+    }
+    if has_code("cutoff_jitter") {
         return "Cut-off jitter".to_string();
     }
-    let coh = result
-        .get("album_coherence_action")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    if has_code("partial_lsbs") {
+        return "Partial LSBs".to_string();
+    }
     if coh == "convicted_hires_upscale" {
         return "Album Hi-Res upscale".to_string();
     }
-    if coh == "convicted_lossy" || finding_codes.iter().any(|c| c == "album_lossy_consistency") {
+    if coh == "convicted_lossy" || has_code("album_lossy_consistency") {
         return "Album lossy match".to_string();
     }
     if verdict_class == "ok" {
+        if verdict == "PROBABLY LOSSLESS" {
+            if coh == "rescued_lossless" || bool_field(Some(result), "coherencia_album") {
+                return "Album-verified".to_string();
+            }
+            if bool_field(spectrum, "decaimiento_acustico_suave")
+                || bool_field(spectrum, "rolloff_banda_limitada_genuina")
+            {
+                return "Acoustic / archival".to_string();
+            }
+            return "Likely lossless".to_string();
+        }
         if bool_field(spectrum, "es_transferencia_dsd") {
             return "DSD transfer".to_string();
         }
         if bits >= 24 && sr >= 88200 {
-            return format!("Native {bits}/{}k", sr / 1000);
+            return format!("Native {bits}/{}", format_sr_khz(sr));
         }
         if sr == 44100 && bits == 16 {
             return "Clean CD".to_string();
-        }
-        if verdict == "PROBABLY LOSSLESS" {
-            return "Acoustic / clean".to_string();
         }
         return "Clean".to_string();
     }
@@ -2848,6 +2907,7 @@ pub fn summarize_album_coherence(results: &[Value]) -> String {
     let mut rescued = 0usize;
     let mut bad = 0usize;
     let mut warn = 0usize;
+    let mut neutral = 0usize;
     let mut ar_ok = 0usize;
     let mut genuine = 0usize;
 
@@ -2879,14 +2939,28 @@ pub fn summarize_album_coherence(results: &[Value]) -> String {
             bad += 1;
         } else if cls == "warn" {
             warn += 1;
+        } else if cls == "neutral" {
+            neutral += 1;
         }
-        if bool_field(r.get("accuraterip"), "aplica") {
+        if bool_field(r.get("accuraterip"), "aplica")
+            && bool_field(r.get("accuraterip"), "sector_aligned")
+        {
             ar_ok += 1;
         }
     }
 
     let total = results.len();
     if bad == 0 && warn == 0 {
+        if neutral == total {
+            return if total == 1 {
+                "Track indeterminate (not verified)".to_string()
+            } else {
+                format!("All {total} track(s) indeterminate (not verified)")
+            };
+        }
+        if neutral > 0 {
+            return format!("{neutral} of {total} track(s) indeterminate (not verified)");
+        }
         if rescued > 0 {
             return format!("Album verified · {rescued} acoustic track(s) confirmed by coherence");
         }
@@ -2894,19 +2968,19 @@ pub fn summarize_album_coherence(results: &[Value]) -> String {
         if ar_ok == total && total > 0 {
             return match (total, all_genuine) {
                 (1, true) => {
-                    "CDDA sector-aligned (AccurateRip CRC computed) · track verified lossless"
+                    "CDDA sector-aligned (offline AccurateRip CRC computed) · track verified lossless"
                         .to_string()
                 }
                 (1, false) => {
-                    "CDDA sector-aligned (AccurateRip CRC computed) · track probably lossless"
+                    "CDDA sector-aligned (offline AccurateRip CRC computed) · track probably lossless"
                         .to_string()
                 }
                 (_, true) => {
-                    "CDDA sector-aligned (AccurateRip CRC computed) · all tracks verified lossless"
+                    "CDDA sector-aligned (offline AccurateRip CRC computed) · all tracks verified lossless"
                         .to_string()
                 }
                 (_, false) => {
-                    "CDDA sector-aligned (AccurateRip CRC computed) · all tracks lossless or probably lossless"
+                    "CDDA sector-aligned (offline AccurateRip CRC computed) · all tracks lossless or probably lossless"
                         .to_string()
                 }
             };

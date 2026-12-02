@@ -844,21 +844,29 @@ fn multidisc_sorting_album_track_search_export_privacy_and_accuraterip_copy() {
     // 5. AccurateRip copy reflects local CDDA sector alignment & singular/verdict wording
     let single_prob = summarize_album_coherence(&[json!({
         "veredicto": "PROBABLY LOSSLESS",
-        "accuraterip": {"aplica": true},
+        "accuraterip": {"aplica": true, "sector_aligned": true},
     })]);
     assert!(
-        single_prob.contains("CDDA sector-aligned (AccurateRip CRC computed)")
+        single_prob.contains("CDDA sector-aligned (offline AccurateRip CRC computed)")
             && single_prob.contains("track probably lossless"),
         "unexpected single-track summary: {single_prob}"
     );
     let multi_gen = summarize_album_coherence(&[
-        json!({"veredicto": "GENUINE LOSSLESS", "accuraterip": {"aplica": true}}),
-        json!({"veredicto": "GENUINE LOSSLESS", "accuraterip": {"aplica": true}}),
+        json!({"veredicto": "GENUINE LOSSLESS", "accuraterip": {"aplica": true, "sector_aligned": true}}),
+        json!({"veredicto": "GENUINE LOSSLESS", "accuraterip": {"aplica": true, "sector_aligned": true}}),
     ]);
     assert!(
-        multi_gen.contains("CDDA sector-aligned (AccurateRip CRC computed)")
+        multi_gen.contains("CDDA sector-aligned (offline AccurateRip CRC computed)")
             && multi_gen.contains("all tracks verified lossless"),
         "unexpected multi-track summary: {multi_gen}"
+    );
+    let unaligned = summarize_album_coherence(&[json!({
+        "veredicto": "GENUINE LOSSLESS",
+        "accuraterip": {"aplica": true, "sector_aligned": false},
+    })]);
+    assert!(
+        !unaligned.contains("CDDA sector-aligned"),
+        "sector_aligned=false must never claim CDDA sector-aligned: {unaligned}"
     );
 }
 
@@ -910,4 +918,114 @@ fn footer_rescan_includes_quick_drop_standalone_albums_without_roots() {
         "footer Rescan must queue outdated Quick-Drop standalone albums even with no Library Folders: {res}"
     );
     scanner.shutdown();
+}
+
+#[test]
+fn desktop_coherence_respects_authoritative_finding_codes_indeterminate_counts_and_hires_rates() {
+    use flac_verifier_desktop::library_db::{
+        derive_primary_finding, derive_smart_tags, extract_finding_codes,
+    };
+
+    // 1. Clean GENUINE LOSSLESS track with authoritative empty `esp.finding_codes` and raw
+    //    exempted flags MUST NOT produce false smart tags or hijack `primary_finding`.
+    let exempted_clean = json!({
+        "veredicto": "GENUINE LOSSLESS",
+        "score": 0.96,
+        "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+        "md5": {"estado": "match"},
+        "esp": {
+            "techo_hz": 12100.0,
+            "clase_corte": "no_cutoff",
+            "decaimiento_acustico_suave": true,
+            "rolloff_banda_limitada_genuina": true,
+            "spectral_folding_detected": true,
+            "spectral_folding_pivot_hz": 12000.0,
+            "sospecha_corte_opus_20k": true,
+            "finding_codes": []
+        }
+    });
+    let codes = extract_finding_codes(&exempted_clean);
+    assert!(codes.is_empty(), "authoritative empty finding_codes must stay empty: {codes:?}");
+    let tags = derive_smart_tags(&exempted_clean, &codes, "ok");
+    assert!(tags.is_empty(), "clean exempted track must have zero smart tags: {tags:?}");
+    assert_eq!(
+        derive_primary_finding(&exempted_clean, &codes, "GENUINE LOSSLESS", "ok"),
+        "Clean CD"
+    );
+
+    // 2. Hi-Res 88.2 kHz formats with decimal precision (not "88k")
+    let hires_882 = json!({
+        "veredicto": "GENUINE LOSSLESS",
+        "meta": {"sample_rate": 88200, "bits_per_sample": 24},
+        "md5": {"estado": "match"},
+        "esp": {"finding_codes": []}
+    });
+    assert_eq!(
+        derive_primary_finding(&hires_882, &[], "GENUINE LOSSLESS", "ok"),
+        "Native 24/88.2k"
+    );
+
+    // 3. Album-rescued PROBABLY LOSSLESS shows "Album-verified"
+    let rescued = json!({
+        "veredicto": "PROBABLY LOSSLESS",
+        "coherencia_album": true,
+        "album_coherence_action": "rescued_lossless",
+        "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+        "md5": {"estado": "match"},
+        "esp": {"finding_codes": []}
+    });
+    assert_eq!(
+        derive_primary_finding(&rescued, &[], "PROBABLY LOSSLESS", "ok"),
+        "Album-verified"
+    );
+
+    // 4. Indeterminate album summary & DB indeterminate_count never claim "All tracks verified lossless"
+    let indet_summary = summarize_album_coherence(&[
+        json!({"veredicto": "GENUINE LOSSLESS"}),
+        json!({"veredicto": "indeterminate"}),
+    ]);
+    assert!(
+        indet_summary.contains("1 of 2 track(s) indeterminate"),
+        "unexpected mixed indeterminate summary: {indet_summary}"
+    );
+    let dir = TempTestDir::new("libdb_indet_count");
+    let db = LibraryDb::open(Some(&dir.path().join("library.db").to_string_lossy())).unwrap();
+    let alb_dir = dir.path().join("IndetAlbum");
+    let up = db
+        .upsert_album_results(
+            &alb_dir.to_string_lossy(),
+            &[
+                json!({
+                    "archivo": "01 - Ok.flac",
+                    "ruta": alb_dir.join("01 - Ok.flac").to_string_lossy(),
+                    "veredicto": "GENUINE LOSSLESS",
+                    "score": 0.98,
+                    "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+                    "md5": {"estado": "match"},
+                    "esp": {"techo_hz": 22050.0, "finding_codes": []}
+                }),
+                json!({
+                    "archivo": "02 - Silence.flac",
+                    "ruta": alb_dir.join("02 - Silence.flac").to_string_lossy(),
+                    "veredicto": "indeterminate",
+                    "score": 0.0,
+                    "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+                    "md5": {"estado": "match"},
+                    "esp": {"error": "Digital silence"}
+                }),
+            ],
+            "17.5",
+            None,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+    let alb_id = up["id"].as_i64().unwrap();
+    let fetched = db.get_album(alb_id).unwrap();
+    assert_eq!(fetched["indeterminate_count"], 1);
+    assert!(fetched["coherence_summary"]
+        .as_str()
+        .unwrap()
+        .contains("indeterminate"));
 }

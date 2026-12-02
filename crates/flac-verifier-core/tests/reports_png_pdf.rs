@@ -591,3 +591,96 @@ fn pdf_and_export_path_privacy_toggles_omit_drive_paths_and_folder_names() {
         "03.flac"
     );
 }
+
+#[test]
+fn pdf_and_png_forensic_coherence_for_indeterminate_error_and_exempted_flags() {
+    let dir = TempTestDir::new("pdf_png_coherence");
+    let single_flac = dir.path().join("01 - SingleTrack.flac");
+    fs::write(&single_flac, b"fLaC").unwrap();
+
+    let tracks = vec![
+        json!({
+            "indice_original": 0,
+            "archivo": "01 - Silence.flac",
+            "veredicto": "indeterminate",
+            "score": 0.0,
+            "meta": {"sample_rate": 96000, "bits_per_sample": 24, "canales": 2, "duracion": 3.0},
+            "md5": {"estado": "match"},
+            "bdi": {"aplica": true, "lsbs": "indeterminate"},
+            "esp": {"error": "Digital silence"},
+            "problemas": [],
+            "notes": []
+        }),
+        json!({
+            "indice_original": 1,
+            "archivo": "02 - Corrupt.flac",
+            "error": "Truncated FLAC frame",
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16, "canales": 2, "duracion": 10.0}
+        }),
+    ];
+
+    let out_dir = dir.path().join("out");
+    let res = generate_pdf_report(&single_flac, &tracks, Some(&out_dir), |_| None);
+    assert!(res.ok, "{:?}", res.error);
+    let bytes = fs::read(res.ruta.unwrap()).unwrap();
+
+    // B-03: Single file report uses "Track analyzed:" instead of "Album analyzed:"
+    assert!(pdf_contains_text(&bytes, "Track analyzed:"));
+    // A-05 & A-09: Honest AccurateRip + blocking defect methodology text
+    assert!(pdf_contains_text(&bytes, "Offline AccurateRip CRCs are reported separately"));
+    assert!(pdf_contains_text(&bytes, "confirmed blocking defect"));
+    // A-04: Indeterminate track must not show "score 0 %" or "No issues detected."
+    assert!(!pdf_contains_text(&bytes, "score 0 %"));
+    assert!(pdf_contains_text(&bytes, "Indeterminate: insufficient analyzable audio"));
+    // A-08: Missing bdi/esp show "not evaluated" and indeterminate LSB shows no "?/24"
+    assert!(pdf_contains_text(&bytes, "not evaluated"));
+    assert!(pdf_contains_text(&bytes, "indeterminate (insufficient signal)"));
+    assert!(!pdf_contains_text(&bytes, "?/24"));
+
+    // A-02: Clean track with exempted sub-ceiling acoustic folding and a separate clean track
+    // with an uncorroborated 20 kHz shelf must NOT draw false red/orange markers onto PNGs.
+    let grid = SpectrogramGrid {
+        width: 180,
+        height: 90,
+        sample_rate: 44100,
+        nyquist_hz: 22050.0,
+        duration_s: 120.0,
+        min_db: -130.0,
+        max_db: 0.0,
+        grid_bytes: (0..(180 * 90)).map(|i| ((i * 11) % 256) as u8).collect(),
+    };
+    let clean_render = render_spectrogram_rgb(&grid, None);
+    let exempted_folding_res = json!({
+        "veredicto": "PROBABLY LOSSLESS",
+        "esp": {
+            "techo_hz": 12100.0,
+            "clase_corte": "no_cutoff",
+            "decaimiento_acustico_suave": true,
+            "rolloff_banda_limitada_genuina": true,
+            "spectral_folding_detected": true,
+            "spectral_folding_pivot_hz": 12000.0,
+            "finding_codes": []
+        }
+    });
+    assert_eq!(
+        clean_render.rgb,
+        render_spectrogram_rgb(&grid, Some(&exempted_folding_res)).rgb,
+        "exempted sub-ceiling acoustic folding must not paint false alarm markers"
+    );
+
+    let uncorroborated_20k_res = json!({
+        "veredicto": "GENUINE LOSSLESS",
+        "esp": {
+            "techo_hz": 20000.0,
+            "clase_corte": "no_cutoff",
+            "sospecha_corte_opus_20k": true,
+            "caida_opus_20k_db": 28.0,
+            "finding_codes": []
+        }
+    });
+    assert_eq!(
+        clean_render.rgb,
+        render_spectrogram_rgb(&grid, Some(&uncorroborated_20k_res)).rgb,
+        "uncorroborated 20 kHz shelf on GENUINE LOSSLESS must not paint false red markers"
+    );
+}

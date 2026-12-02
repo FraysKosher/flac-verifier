@@ -6,8 +6,8 @@
 //! - `--path <file_or_dir>` Full `motor_flac.py`-compatible two-phase NDJSON protocol
 //!   (`inicio` -> `resultado`... -> `fin` / `error`), with LPT worker pool
 //!   (`--workers`), cache (`--no-cache`), and album coherence.
-//! - `--analyze <f1.flac> ...`    Full Engine 17.3 analysis (NDJSON, supports `--workers N`).
-//! - `--batch <f1.flac> ...`      Full Engine 17.3 analysis + album coherence (`{updated, results}`).
+//! - `--analyze <f1.flac> ...`    Full Engine 17.5 analysis (NDJSON, supports `--workers N`).
+//! - `--batch <f1.flac> ...`      Full Engine 17.5 analysis + album coherence (`{updated, results}`).
 //! - `--phase1 <f1.flac> ...`     Stream-decode FLAC files and emit Phase 1 JSON lines.
 //! - `--phase3a|--phase3b|--phase3c1` Pre-verdict metrics (for phase parity scripts).
 //! - `--phase2-score`             Finalize verdict on stdin JSON lines.

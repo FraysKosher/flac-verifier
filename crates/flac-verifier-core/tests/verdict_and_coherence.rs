@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FLAC VERIFIER Contributors
-//! Systematic tests for the Engine 17.3 verdict tree, Rules 1-6, exemptions,
+//! Systematic tests for the Engine 17.5 verdict tree, Rules 1-6, exemptions,
 //! finding attribution, banker's rounding, and all 5 album-coherence scenarios.
 
 use serde_json::{json, Map, Value};
@@ -632,4 +632,341 @@ fn issue26_sub_ceiling_acoustic_folding_is_not_convicted_while_global_bwe_still_
     assert!(ev_bwe
         .finding_codes
         .contains(&FindingCode::SpectralFoldingBwe.as_str().to_string()));
+}
+
+#[test]
+fn forensic_evidence_coherence_guards_and_honest_phrasing() {
+    // 1. Uncorroborated 20 kHz shelf on a GENUINE LOSSLESS track must NOT claim "libopus fullband signature"
+    let mut track_20k: Map<String, Value> = serde_json::from_value(json!({
+        "archivo": "01 - Master20k.flac",
+        "meta": cd_meta(),
+        "esp": clean_spectrum(44100),
+        "bdi": bdi_na(),
+        "md5": {"estado": "match"}
+    }))
+    .unwrap();
+    {
+        let esp = track_20k["esp"].as_object_mut().unwrap();
+        esp.insert("sospecha_corte_opus_20k".into(), json!(true));
+        esp.insert("caida_opus_20k_db".into(), json!(32.0));
+    }
+    finalize_track_verdict(&mut track_20k);
+    assert_eq!(track_20k["veredicto"], "GENUINE LOSSLESS");
+    let evid_20k: Vec<&str> = track_20k["evidencias_forenses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        evid_20k.iter().any(|s| s.contains("inconclusive")),
+        "uncorroborated 20 kHz shelf evidence must say inconclusive: {evid_20k:?}"
+    );
+    assert!(
+        !evid_20k.iter().any(|s| s.contains("libopus fullband signature")),
+        "uncorroborated 20 kHz shelf must not claim libopus fullband signature: {evid_20k:?}"
+    );
+
+    // 2. Stationary guard note/evidence must NOT appear on convicted PROBABLE UPSCALE tracks
+    let mut track_stat_bad: Map<String, Value> = serde_json::from_value(json!({
+        "archivo": "02 - DroneLossy.flac",
+        "meta": cd_meta(),
+        "esp": clean_spectrum(44100),
+        "bdi": bdi_na(),
+        "md5": {"estado": "match"}
+    }))
+    .unwrap();
+    {
+        let esp = track_stat_bad["esp"].as_object_mut().unwrap();
+        esp.insert("es_estacionario".into(), json!(true));
+        esp.insert("mdct_lattice_detected".into(), json!(true));
+        esp.insert("mdct_lattice_family".into(), json!("PQMF-576 (MP3)"));
+        esp.insert("mdct_lattice_snr".into(), json!(14.0));
+    }
+    finalize_track_verdict(&mut track_stat_bad);
+    assert_eq!(track_stat_bad["veredicto"], "PROBABLE UPSCALE");
+    let evid_stat_bad = track_stat_bad["evidencias_forenses"].to_string();
+    assert!(
+        !evid_stat_bad.contains("Stationary harmonic/tonal"),
+        "convicted track must not emit stationary guard in forensic_evidence: {evid_stat_bad}"
+    );
+
+    // 3. Neural vocoder with negative phase_coh_diff (EnCodec comb path) must NOT emit "+-0.10" or "phase-locked"
+    let mut esp_encodec = clean_spectrum(44100);
+    esp_encodec.insert("neural_vocoder_detected".into(), json!(true));
+    esp_encodec.insert("vocoder_comb_spacing_hz".into(), json!(1200.0));
+    esp_encodec.insert("vocoder_hf_comb_z".into(), json!(24.5));
+    esp_encodec.insert("vocoder_phase_coh_diff".into(), json!(-0.10));
+    let mut track_enc: Map<String, Value> = serde_json::from_value(json!({
+        "archivo": "03 - EnCodec.flac",
+        "meta": cd_meta(),
+        "esp": esp_encodec,
+        "bdi": bdi_na(),
+        "md5": {"estado": "match"}
+    }))
+    .unwrap();
+    finalize_track_verdict(&mut track_enc);
+    let enc_probs = track_enc["problemas"].to_string();
+    let enc_evid = track_enc["evidencias_forenses"].to_string();
+    assert!(!enc_probs.contains("+-") && !enc_probs.contains("phase-locked"), "{enc_probs}");
+    assert!(!enc_evid.contains("+-") && !enc_evid.contains("phase coherence"), "{enc_evid}");
+
+    // 4. DSD128 profile reports 40-80 kHz (not hardcoded 24-40 kHz)
+    let mut esp_dsd128 = clean_spectrum(176400);
+    esp_dsd128.insert("es_transferencia_dsd".into(), json!(true));
+    esp_dsd128.insert("perfil_dsd".into(), json!("dsd128_40_80k"));
+    let mut track_dsd: Map<String, Value> = serde_json::from_value(json!({
+        "archivo": "04 - DSD128.flac",
+        "meta": {"sample_rate": 176400, "bits_per_sample": 24, "canales": 2, "duracion": 200.0},
+        "esp": esp_dsd128,
+        "bdi": bdi_active_24(),
+        "md5": {"estado": "match"}
+    }))
+    .unwrap();
+    finalize_track_verdict(&mut track_dsd);
+    assert!(track_dsd["notes"].to_string().contains("40-80 kHz"));
+    assert!(track_dsd["evidencias_forenses"].to_string().contains("40-80 kHz"));
+
+    // 5. GainComb24 with missing optional fields never prints literal "None"
+    let mut bdi_comb = bdi_active_24();
+    bdi_comb.insert(
+        "forense_bits".into(),
+        json!({
+            "es_24bit_escalado_en_peine": true,
+            "paso_reticula_mediano": null,
+            "lsb8_cajones_ocupados": 64,
+            "lsb8_entropia_bits": null
+        }),
+    );
+    let mut track_comb: Map<String, Value> = serde_json::from_value(json!({
+        "archivo": "05 - GainComb.flac",
+        "meta": hires_meta(96000, 24),
+        "esp": clean_spectrum(96000),
+        "bdi": bdi_comb,
+        "md5": {"estado": "match"}
+    }))
+    .unwrap();
+    finalize_track_verdict(&mut track_comb);
+    assert!(!track_comb["problemas"].to_string().contains("None"));
+    assert!(!track_comb["evidencias_forenses"].to_string().contains("None"));
+
+    // 6. Spectral error produces indeterminate verdict with explicit explanatory note & evidence
+    let mut track_short: Map<String, Value> = serde_json::from_value(json!({
+        "archivo": "06 - TooShort.flac",
+        "meta": cd_meta(),
+        "esp": {"error": "Audio too short (< 0.5s)"},
+        "bdi": bdi_na(),
+        "md5": {"estado": "match"}
+    }))
+    .unwrap();
+    finalize_track_verdict(&mut track_short);
+    assert_eq!(track_short["veredicto"], "indeterminate");
+    assert!(track_short["notes"].to_string().contains("Spectral analysis skipped: Audio too short"));
+    assert!(track_short["evidencias_forenses"].to_string().contains("Spectral analysis skipped: Audio too short"));
+
+    // 7. SoftAdvisory non-extreme CutoffJitter & PartialLsbs preserve Option 1 scoring/verdict with advisory wording
+    let mut esp_mild_iqr = clean_spectrum(44100);
+    esp_mild_iqr.insert("iqr_corte_hz".into(), json!(720.0));
+    let ev_iqr = calculate_score(&cd_meta(), &mut esp_mild_iqr, &bdi_na());
+    assert_eq!(ev_iqr.verdict, Verdict::GenuineLossless);
+    assert!(
+        ev_iqr.problems.iter().any(|p| p.contains("(advisory)")),
+        "non-extreme CutoffJitter should use advisory phrasing: {:?}",
+        ev_iqr.problems
+    );
+
+    // 8. 8-bit audio zero-padded inside 24-bit does not contradict itself as "16-bit audio ... 8 bits"
+    let mut bdi_8in24 = bdi_active_24();
+    bdi_8in24.insert("lsbs".into(), json!("empty"));
+    bdi_8in24.insert("fraccion_16bit_grid".into(), json!(100.0));
+    bdi_8in24.insert("resolucion_efectiva_bits".into(), json!(8));
+    bdi_8in24.insert(
+        "forense_bits".into(),
+        json!({"es_padded_16_en_24": true, "trailing_zeros_lsb": 16}),
+    );
+    let ev_8in24 = calculate_score(&hires_meta(96000, 24), &mut clean_spectrum(96000), &bdi_8in24);
+    assert!(
+        ev_8in24.problems.iter().any(|p| p.contains("Lower-bit-depth audio")),
+        "expected Lower-bit-depth wording, got {:?}",
+        ev_8in24.problems
+    );
+}
+
+#[test]
+fn album_coherence_notes_and_evidence_stay_contradiction_free() {
+    // 1. RescuedLossless must NOT copy raw accusatory problems into notes
+    let mut tracks = Vec::new();
+    for i in 1..=3 {
+        let mut r: Map<String, Value> = serde_json::from_value(json!({
+            "archivo": format!("0{i} - Clean.flac"),
+            "ruta": format!("/music/AlbumClean/0{i} - Clean.flac"),
+            "meta": cd_meta(),
+            "esp": clean_spectrum(44100),
+            "bdi": bdi_na(),
+            "md5": {"estado": "match"}
+        }))
+        .unwrap();
+        finalize_track_verdict(&mut r);
+        tracks.push(Value::Object(r));
+    }
+    let mut dark_esp = clean_spectrum(44100);
+    dark_esp.insert("techo_hz".into(), json!(11000.0));
+    dark_esp.insert("techo_rel_nyquist".into(), json!(11000.0 / 22050.0));
+    let mut dark: Map<String, Value> = serde_json::from_value(json!({
+        "archivo": "04 - DarkInterlude.flac",
+        "ruta": "/music/AlbumClean/04 - DarkInterlude.flac",
+        "meta": cd_meta(),
+        "esp": dark_esp,
+        "bdi": bdi_na(),
+        "md5": {"estado": "match"}
+    }))
+    .unwrap();
+    finalize_track_verdict(&mut dark);
+    assert_eq!(dark["veredicto"], "SUSPICIOUS");
+    tracks.push(Value::Object(dark));
+
+    let updated = apply_album_coherence(&mut tracks);
+    assert_eq!(updated, 1);
+    assert_eq!(tracks[3]["veredicto"], "PROBABLY LOSSLESS");
+    assert!(tracks[3]["problemas"].as_array().unwrap().is_empty());
+    let rescued_notes = tracks[3]["notes"].to_string();
+    assert!(rescued_notes.contains("Pre-coherence observation:"));
+    assert!(!rescued_notes.contains("high band is destroyed"));
+    assert!(!rescued_notes.contains("Unexplained low spectral ceiling"));
+
+    // 2. ConvictedLossy must strip contradictory "Inconclusive 20.00 kHz shelf" note and refresh evidence
+    let mut lossy_batch = Vec::new();
+    for i in 1..=3 {
+        let mut esp = clean_spectrum(44100);
+        esp.insert("mdct_lattice_detected".into(), json!(true));
+        esp.insert("mdct_lattice_family".into(), json!("CELT-960 (Opus)"));
+        esp.insert("mdct_lattice_snr".into(), json!(12.0));
+        let mut r: Map<String, Value> = serde_json::from_value(json!({
+            "archivo": format!("0{i} - Opus.flac"),
+            "ruta": format!("/music/AlbumOpus/0{i} - Opus.flac"),
+            "meta": cd_meta(),
+            "esp": esp,
+            "bdi": bdi_na(),
+            "md5": {"estado": "match"}
+        }))
+        .unwrap();
+        finalize_track_verdict(&mut r);
+        lossy_batch.push(Value::Object(r));
+    }
+    let mut shelf_esp = clean_spectrum(44100);
+    shelf_esp.insert("sospecha_corte_opus_20k".into(), json!(true));
+    shelf_esp.insert("caida_opus_20k_db".into(), json!(34.0));
+    shelf_esp.insert("brecha_modulacion_20k_db".into(), json!(28.0));
+    let mut shelf: Map<String, Value> = serde_json::from_value(json!({
+        "archivo": "04 - ShelfOnly.flac",
+        "ruta": "/music/AlbumOpus/04 - ShelfOnly.flac",
+        "meta": cd_meta(),
+        "esp": shelf_esp,
+        "bdi": bdi_na(),
+        "md5": {"estado": "match"}
+    }))
+    .unwrap();
+    finalize_track_verdict(&mut shelf);
+    assert_eq!(shelf["veredicto"], "GENUINE LOSSLESS");
+    assert!(shelf["notes"].to_string().contains("Inconclusive 20.00 kHz shelf"));
+    lossy_batch.push(Value::Object(shelf));
+
+    let upd_lossy = apply_album_coherence(&mut lossy_batch);
+    assert_eq!(upd_lossy, 1);
+    assert_eq!(lossy_batch[3]["veredicto"], "PROBABLE UPSCALE");
+    assert!(
+        !lossy_batch[3]["notes"].to_string().contains("Inconclusive 20.00 kHz shelf"),
+        "convicted track must not keep stale inconclusive 20 kHz note: {}",
+        lossy_batch[3]["notes"]
+    );
+    assert!(
+        !lossy_batch[3]["evidencias_forenses"].to_string().contains("inconclusive"),
+        "convicted track forensic_evidence must not still say inconclusive: {}",
+        lossy_batch[3]["evidencias_forenses"]
+    );
+}
+
+#[test]
+fn sub_ceiling_acoustic_folding_does_not_block_album_coherence_quorum_while_real_bwe_does() {
+    // 1. Acoustic album where 4 support tracks carry sub-ceiling acoustic folding
+    //    (e.g. 24 kHz studio reverb on a dark acoustic record, pivot 12 kHz, ceiling 12.1 kHz)
+    //    and 1 track is SUSPICIOUS with LowSpectralCeiling.
+    //    Before M-11 fix, raw `spectral_folding_detected` in COHERENCE_FORBIDDEN_SPEC_KEYS
+    //    blocked the pure-acoustic quorum (`is_clean_batch_track` returned false).
+    let mut acoustic_album = Vec::new();
+    for i in 1..=4 {
+        let mut esp = clean_spectrum(44100);
+        esp.insert("techo_hz".into(), json!(12100.0));
+        esp.insert("techo_rel_nyquist".into(), json!(12100.0 / 22050.0));
+        esp.insert("decaimiento_acustico_suave".into(), json!(true));
+        esp.insert("rolloff_banda_limitada_genuina".into(), json!(true));
+        esp.insert("spectral_folding_detected".into(), json!(true));
+        esp.insert("spectral_folding_pivot_hz".into(), json!(12000.0));
+        esp.insert("spectral_folding_corr".into(), json!(0.35));
+        esp.insert("spectral_folding_z".into(), json!(11.0));
+        let mut r: Map<String, Value> = serde_json::from_value(json!({
+            "archivo": format!("0{i} - Acoustic.flac"),
+            "ruta": format!("/music/AcousticFolk/0{i} - Acoustic.flac"),
+            "meta": cd_meta(),
+            "esp": esp,
+            "bdi": bdi_na(),
+            "md5": {"estado": "match"}
+        }))
+        .unwrap();
+        finalize_track_verdict(&mut r);
+        assert_eq!(r["veredicto"], "PROBABLY LOSSLESS");
+        acoustic_album.push(Value::Object(r));
+    }
+    let mut dark_esp = clean_spectrum(44100);
+    dark_esp.insert("techo_hz".into(), json!(11000.0));
+    dark_esp.insert("techo_rel_nyquist".into(), json!(11000.0 / 22050.0));
+    let mut dark: Map<String, Value> = serde_json::from_value(json!({
+        "archivo": "05 - DarkTrack.flac",
+        "ruta": "/music/AcousticFolk/05 - DarkTrack.flac",
+        "meta": cd_meta(),
+        "esp": dark_esp,
+        "bdi": bdi_na(),
+        "md5": {"estado": "match"}
+    }))
+    .unwrap();
+    finalize_track_verdict(&mut dark);
+    assert_eq!(dark["veredicto"], "SUSPICIOUS");
+    acoustic_album.push(Value::Object(dark));
+
+    let updated = apply_album_coherence(&mut acoustic_album);
+    assert_eq!(
+        updated, 1,
+        "sub-ceiling acoustic folding must not block pure-acoustic coherence quorum"
+    );
+    assert_eq!(acoustic_album[4]["veredicto"], "PROBABLY LOSSLESS");
+
+    // 2. Real global BWE folding (ceiling 17.5 kHz > pivot 10 kHz) MUST still block rescue
+    let mut real_bwe_track: Map<String, Value> = serde_json::from_value(json!({
+        "archivo": "06 - FakeBWE.flac",
+        "ruta": "/music/RealBweAlbum/06 - FakeBWE.flac",
+        "meta": cd_meta(),
+        "esp": {
+            "error": null,
+            "techo_hz": 17500.0,
+            "techo_rel_nyquist": 17500.0 / 22050.0,
+            "clase_corte": "no_cutoff",
+            "corte_detectado": false,
+            "corte_artificial": false,
+            "decaimiento_acustico_suave": true,
+            "rolloff_banda_limitada_genuina": true,
+            "spectral_folding_detected": true,
+            "spectral_folding_pivot_hz": 10000.0,
+            "spectral_folding_corr": 0.55,
+            "spectral_folding_z": 26.0
+        },
+        "bdi": bdi_na(),
+        "md5": {"estado": "match"}
+    }))
+    .unwrap();
+    finalize_track_verdict(&mut real_bwe_track);
+    assert_eq!(real_bwe_track["veredicto"], "PROBABLE UPSCALE");
+    assert!(
+        !flac_verifier_core::verdict::deserves_album_coherence(&real_bwe_track),
+        "real global spectral folding BWE must remain forbidden from coherence rescue"
+    );
 }

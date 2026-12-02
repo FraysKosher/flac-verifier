@@ -4,6 +4,12 @@ import { buildAlbums, entriesFromInput, entriesFromDrop } from './intake.js';
 import { createScheduler } from './scheduler.js';
 import { openCache } from './cache.js';
 import { supportsWasmSimd128, SIMD_UNSUPPORTED_MESSAGE } from './flac_verifier_wasm.js';
+import {
+  FILTERS, MD5_LABELS, isSilenceError, verdictDisplay, rowTone,
+  scoreText, issueCountText, matchesFilter, fmtDepth, fmtRate,
+  channelsText, ceilingText, cutoffText, lsbText, clippingText,
+  md5Detail, coherenceText, inspectorEmptyState,
+} from './display.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -69,55 +75,6 @@ function renderSpectrogramCanvas(spec) {
 }
 
 const SIMD_SUPPORTED = supportsWasmSimd128();
-
-// Display tables transcribed from gui.py.
-const VERDICT_TONES = {
-  'GENUINE LOSSLESS': 'ok', 'PROBABLY LOSSLESS': 'warn', SUSPICIOUS: 'warn',
-  'PROBABLE UPSCALE': 'bad', indeterminate: 'unknown',
-};
-const FILTERS = [['all', 'All', 'accent'], ['flagged', 'Flagged', 'bad'],
-  ['suspicious', 'Suspicious', 'warn'], ['errors', 'Errors', 'danger']];
-const CUTOFF_LABELS = { no_cutoff: 'no cut-off', near_nyquist_cutoff: 'near Nyquist', far_cutoff: 'far cut-off' };
-const MD5_LABELS = { match: 'verified', mismatch: 'mismatch', absent: 'absent', unverifiable: 'unverifiable' };
-const LSBS = ['active', 'partial', 'empty', 'indeterminate'];
-
-const isFailed = (e) => Boolean(e.error) || !e.veredicto || (e.md5 && e.md5.estado === 'mismatch');
-function matchesFilter(e, mode) {
-  if (mode === 'all') return true;
-  if (mode === 'errors') return isFailed(e);
-  if (isFailed(e)) return false;
-  if (mode === 'flagged') return e.veredicto === 'PROBABLE UPSCALE';
-  return e.veredicto === 'SUSPICIOUS';
-}
-const fmtDepth = (b) => (typeof b === 'number' && b ? `${b} bit` : '—');
-const fmtRate = (r) => (typeof r !== 'number' || r <= 0 ? '—'
-  : r % 1000 === 0 ? `${r / 1000} kHz` : `${(r / 1000).toFixed(1)} kHz`);
-function cutoffText(e) {
-  const s = e.esp;
-  if (!s || !Object.keys(s).length) return '—';
-  if (s.error) return 'not analyzed';
-  if (!s.corte_detectado) return 'no cut-off';
-  const cat = CUTOFF_LABELS[s.clase_corte] || 'cut-off';
-  return s.frecuencia_corte ? `${cat} · ${(s.frecuencia_corte / 1000).toFixed(1)} kHz` : cat;
-}
-function lsbText(e) {
-  const b = e.bdi;
-  if (!b || !Object.keys(b).length) return '—';
-  if (!b.aplica) return 'not applicable';
-  return LSBS.includes(b.lsbs) ? b.lsbs : '—';
-}
-function clippingText(e) {
-  const c = e.clip;
-  if (!c || !Object.keys(c).length) return '—';
-  const runs = c.runs_clip || 0;
-  return c.hay_clipping || runs ? `${runs} run(s) at full scale` : 'no clipping';
-}
-function md5Detail(e) {
-  const m = e.md5;
-  if (!m || !Object.keys(m).length) return '—';
-  const state = MD5_LABELS[m.estado] || '—';
-  return m.calculado ? `${state} · ${String(m.calculado).slice(0, 8)}…` : state;
-}
 
 const state = {
   albums: [], dropName: 'Files', rows: new Map(), warnings: new Map(),
@@ -256,9 +213,6 @@ function chip(tone, text) {
   const s = document.createElement('span');
   s.className = `chip tone-${tone}`; s.textContent = text; return s;
 }
-function rowTone(e) {
-  return e.error || !e.veredicto ? 'danger' : (VERDICT_TONES[e.veredicto] || 'unknown');
-}
 
 function renderFilters() {
   const bar = $('filters'); bar.replaceChildren();
@@ -299,9 +253,10 @@ function renderTable() {
     };
     if (multi) cell(r.album.split('/').pop());
     cell(rowFile(r));
-    cell(chip(rowTone(e), e.error || !e.veredicto ? 'ERROR' : e.veredicto.toUpperCase()));
-    cell(typeof e.score === 'number' ? String(Math.round(e.score * 100)) : '—', 'num');
-    cell(String(e.error ? 1 : (e.problemas || []).length), 'num');
+    const vd = verdictDisplay(e);
+    cell(chip(vd.tone, vd.label));
+    cell(scoreText(e), 'num');
+    cell(issueCountText(e), 'num');
     tr.onclick = () => { state.selected = r.relPath; renderTable(); renderInspector(); };
     body.append(tr);
   }
@@ -314,12 +269,12 @@ function renderInspector() {
   if (!r) { panel.hidden = true; return; }
   const e = r.result;
   panel.hidden = false; panel.replaceChildren();
-  const tone = rowTone(e);
-  const failed = e.error || !e.veredicto;
+  const vd = verdictDisplay(e);
+  const tone = vd.tone;
   const head = document.createElement('div'); head.className = 'head';
-  head.append(chip(tone, failed ? 'ERROR' : e.veredicto.toUpperCase()));
+  head.append(chip(tone, vd.label));
   const score = document.createElement('span'); score.className = 'score';
-  score.textContent = typeof e.score === 'number' ? String(Math.round(e.score * 100)) : '—';
+  score.textContent = scoreText(e);
   head.append(score);
   const title = document.createElement('h2'); title.textContent = rowFile(r);
   const meta = e.meta || {};
@@ -329,16 +284,23 @@ function renderInspector() {
     const dd = document.createElement('dd'); dd.textContent = v; dl.append(dt, dd);
   };
   add('Depth', fmtDepth(meta.bits_per_sample)); add('Rate', fmtRate(meta.sample_rate));
+  add('Channels', channelsText(meta));
   add('DR', typeof e.dr === 'number' ? String(e.dr) : '—');
   add('MD5', MD5_LABELS[(e.md5 || {}).estado] || '—');
+  add('Ceiling', ceilingText(e));
   add('Cut-off', cutoffText(e)); add('LSB', lsbText(e));
-  add('Clipping', clippingText(e)); add('MD5 detail', md5Detail(e));
+  add('Clipping', clippingText(e)); add('Coherence', coherenceText(e));
+  add('MD5 detail', md5Detail(e));
   const list = document.createElement('ul'); list.className = 'problems';
-  const items = e.error ? [[String(e.error), 'danger']] : [
-    ...(e.problemas || []).map((p) => [String(p), tone === 'bad' ? 'bad' : 'warn']),
+  const items = e.error ? [[String(e.error), isSilenceError(e) ? 'unknown' : 'danger']] : [
+    ...(e.problemas || []).map((p) => [String(p), tone === 'bad' || tone === 'danger' ? 'bad' : 'warn']),
     ...(e.notes || []).map((n) => [String(n), 'accent']),
   ];
-  if (!items.length) { const li = document.createElement('li'); li.textContent = 'No anomalies detected'; li.style.setProperty('--dot', 'var(--ok)'); list.append(li); }
+  if (!items.length) {
+    const [emptyMsg, emptyDot] = inspectorEmptyState(e);
+    const li = document.createElement('li'); li.textContent = emptyMsg;
+    li.style.setProperty('--dot', `var(--${emptyDot})`); list.append(li);
+  }
   for (const [text, t] of items) {
     const li = document.createElement('li'); li.textContent = text;
     li.style.setProperty('--dot', `var(--${t})`); list.append(li);

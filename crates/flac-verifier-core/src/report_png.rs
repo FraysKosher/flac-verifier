@@ -3,7 +3,7 @@
 //! Pure-Rust Magma spectrogram rasterizer and minimal PNG encoder.
 //!
 //! Renders crisp Spek-style spectrograms (Magma LUT, kHz frequency axis,
-//! `mm:ss` time axis, `-130..0 dB` colorbar, and Engine 17.3 forensic markers)
+//! `mm:ss` time axis, `-130..0 dB` colorbar, and Engine 17.5 forensic markers)
 //! directly from a `SpectrogramGrid` into an RGB buffer (for zero-overhead PDF
 //! 1.4 `/FlateDecode` image embedding) or a standalone PNG file (`--png`).
 
@@ -73,6 +73,7 @@ fn extract_overlay_markers(result: Option<&Value>, nyquist_hz: f64) -> Vec<Foren
         return Vec::new();
     };
     let esp = res.get("esp");
+    let esp_map = esp.and_then(|v| v.as_object());
     let b_opt = |k: &str| esp.and_then(|s| s.get(k)).and_then(|v| v.as_bool()).unwrap_or(false);
     let f_opt = |k: &str| esp.and_then(|s| s.get(k)).and_then(|v| v.as_f64()).unwrap_or(0.0);
 
@@ -123,7 +124,10 @@ fn extract_overlay_markers(result: Option<&Value>, nyquist_hz: f64) -> Vec<Foren
             label,
             color: [255, 118, 134],
         });
-    } else if b_opt("corte_artificial") {
+    } else if b_opt("corte_artificial")
+        && !b_opt("rolloff_analogico_genuino")
+        && !b_opt("es_transferencia_dsd")
+    {
         let fc = {
             let a = f_opt("frecuencia_corte");
             if a > 0.0 { a } else { f_opt("techo_hz") }
@@ -159,12 +163,37 @@ fn extract_overlay_markers(result: Option<&Value>, nyquist_hz: f64) -> Vec<Foren
         });
     }
 
-    if b_opt("sospecha_corte_opus_20k") {
-        markers.push(ForensicOverlayMarker {
-            freq_hz: 20_000.0,
-            label: "Opus 20.0 kHz cut-off".to_string(),
-            color: [255, 118, 134],
-        });
+    if b_opt("sospecha_corte_opus_20k")
+        && !b_opt("es_transferencia_dsd")
+        && !b_opt("rolloff_analogico_genuino")
+    {
+        let has_opus_code = esp
+            .and_then(|s| s.get("finding_codes"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|c| c.as_str() == Some("opus_20k_cutoff")));
+        let convicted_lossy = res.get("album_coherence_action").and_then(|v| v.as_str())
+            == Some("convicted_lossy");
+        let corroborated = has_opus_code
+            || convicted_lossy
+            || esp_map.is_some_and(|m| {
+                let (_, other, sub) = crate::verdict::opus_corroboration_flags(m);
+                other || sub
+            });
+        if corroborated {
+            let is_celt = esp_map.is_some_and(|m| {
+                crate::verdict::has_celt_opus_signature(m)
+                    && !crate::verdict::has_non_opus_codec_signature(m)
+            });
+            markers.push(ForensicOverlayMarker {
+                freq_hz: 20_000.0,
+                label: if is_celt {
+                    "Opus 20.0 kHz cut-off".to_string()
+                } else {
+                    "20.0 kHz codec shelf".to_string()
+                },
+                color: [255, 118, 134],
+            });
+        }
     }
 
     if b_opt("neural_vocoder_detected") {
@@ -190,7 +219,7 @@ fn extract_overlay_markers(result: Option<&Value>, nyquist_hz: f64) -> Vec<Foren
         });
     }
 
-    if b_opt("spectral_folding_detected") {
+    if esp_map.is_some_and(crate::verdict::has_confirmed_spectral_folding) {
         let pivot = f_opt("spectral_folding_pivot_hz");
         let freq = if pivot > 0.0 {
             pivot

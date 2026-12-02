@@ -777,6 +777,12 @@ fn fmt_pct(val: Option<&Value>) -> String {
     }
 }
 
+fn is_indeterminate_verdict(res: &Value) -> bool {
+    res.get("veredicto")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("indeterminate"))
+}
+
 fn cutoff_class_label(meta: Option<&Value>, esp: Option<&Value>) -> String {
     let cat = esp
         .and_then(|s| s.get("clase_corte"))
@@ -785,11 +791,14 @@ fn cutoff_class_label(meta: Option<&Value>, esp: Option<&Value>) -> String {
     if cat != "far_cutoff" {
         return match cat {
             "no_cutoff" => "no cut-off detected".to_string(),
-            "near_nyquist_cutoff" => "inconclusive (mastering filter)".to_string(),
+            "near_nyquist_cutoff" => "inconclusive (anti-alias filter or high-rate codec)".to_string(),
             other => other.to_string(),
         };
     }
-    let b = |k: &str| esp.and_then(|s| s.get(k)).and_then(|v| v.as_bool()).unwrap_or(false);
+    let Some(esp_map) = esp.and_then(|v| v.as_object()) else {
+        return "lossy codec signature".to_string();
+    };
+    let b = |k: &str| esp_map.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
     if b("es_transferencia_dsd") {
         return "DSD/SACD passband".to_string();
     }
@@ -800,24 +809,11 @@ fn cutoff_class_label(meta: Option<&Value>, esp: Option<&Value>) -> String {
         .and_then(|m| m.get("sample_rate"))
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    let fc = esp.and_then(|s| s.get("frecuencia_corte")).and_then(|v| v.as_f64());
-    let has_lossy = b("mdct_lattice_detected")
-        || b("sbr_qmf_detectado")
-        || b("islas_mdct_sfb21")
-        || b("sospecha_excitador_armonico")
-        || b("neural_vocoder_detected")
-        || b("spectral_folding_detected")
-        || b("sospecha_corte_opus_20k")
-        || b("modulacion_psicoacustica_20k");
-    if sr >= 88_200 && !has_lossy {
-        if let Some(f) = fc {
-            if (20_500.0..=24_800.0).contains(&f) {
-                return "source Nyquist limit (44.1/48 kHz)".to_string();
-            }
-        }
-        if b("muro_brickwall_nyquist") {
-            return "upscaled lower-rate source boundary".to_string();
-        }
+    if crate::verdict::is_hires_source_nyquist_cutoff(sr, esp_map) {
+        return "source Nyquist limit (44.1/48 kHz)".to_string();
+    }
+    if sr >= 88_200 && b("muro_brickwall_nyquist") {
+        return "upscaled lower-rate source boundary".to_string();
     }
     "lossy codec signature".to_string()
 }
@@ -862,6 +858,7 @@ fn sort_results_by_original_index(results: &[Value]) -> Vec<Value> {
 
 fn build_cover_page(
     target_label: &str,
+    is_single_track: bool,
     results: &[Value],
 ) -> PageBuilder {
     let mut page = PageBuilder::new();
@@ -895,8 +892,13 @@ fn build_cover_page(
     y += 12.0;
 
     // Metadata block (cap long paths cleanly at 4 lines so cover never collides with footer)
+    let target_key = if is_single_track {
+        "Track analyzed:"
+    } else {
+        "Album analyzed:"
+    };
     let meta_rows = [
-        ("Album analyzed:", target_label),
+        (target_key, target_label),
         ("Analysis date:", &format_utc_datetime()),
         ("Engine version:", ENGINE_VERSION),
     ];
@@ -1045,7 +1047,7 @@ fn build_cover_page(
     y += row_h + 16.0;
 
     let footer_limit = PAGE_H - MARGIN_B - 14.0;
-    let methodology = "Each verdict combines deterministic forensic checks: STREAMINFO MD5 and offline AccurateRip CRCs, lapped-transform codec lattice inversion (MDCT/PQMF/CELT/WMA and HE-AAC SBR), AI/neural vocoder and spectral-folding detection, Hi-Res/DSD ultrasonic morphology, and 24/32-bit algebraic LSB audits. A track with a confirmed defect never receives the top verdict.";
+    let methodology = "Each verdict combines deterministic forensic checks: STREAMINFO MD5 stream integrity, lapped-transform codec lattice inversion (MDCT/PQMF/CELT/WMA and HE-AAC SBR), AI/neural vocoder and spectral-folding detection, Hi-Res/DSD ultrasonic morphology, and 24/32-bit algebraic LSB audits. Offline AccurateRip CRCs are reported separately for CDDA tracks and do not affect the verdict. A track with a confirmed blocking defect never receives the top verdict.";
     for line in wrap_text(methodology, Font::Regular, 9.0, CONTENT_W) {
         if y + 12.5 > footer_limit {
             break;
@@ -1094,6 +1096,8 @@ fn build_track_pages(
     page.stroke_rect(MARGIN_L, y, CONTENT_W, badge_h, 0.7, tone.border);
     let badge_text = if has_error_message(res) {
         tone.label.to_string()
+    } else if is_indeterminate_verdict(res) {
+        format!("{}  ·  score —", tone.label)
     } else {
         format!("{}  ·  score {}", tone.label, fmt_pct(res.get("score")))
     };
@@ -1173,31 +1177,43 @@ fn build_track_pages(
     pairs.push(("Clipping", clip_str));
     pairs.push(("Dynamic range", fmt_num(res.get("dr"), " dB (est.)", 1)));
 
-    let lsb_str = if bdi.and_then(|b| b.get("aplica")).and_then(|v| v.as_bool()).unwrap_or(false) {
-        let lsbs = match bdi.and_then(|b| b.get("lsbs")).and_then(|v| v.as_str()) {
-            Some("active") => "active",
-            Some("partial") => "partially inactive",
-            Some("empty") => "empty (bit-depth upscale)",
-            Some("indeterminate") => "indeterminate",
-            _ => "—",
-        };
-        let eff = bdi
-            .and_then(|b| b.get("resolucion_efectiva_bits"))
-            .and_then(|v| v.as_i64())
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "?".into());
-        let tot = meta
-            .and_then(|m| m.get("bits_per_sample"))
-            .and_then(|v| v.as_i64())
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "?".into());
-        format!("{lsbs} · {eff}/{tot} effective bits")
+    let lsb_str = if bdi.filter(|v| v.is_object()).is_none() {
+        "not evaluated".to_string()
+    } else if bdi.and_then(|b| b.get("aplica")).and_then(|v| v.as_bool()).unwrap_or(false) {
+        let raw_lsbs = bdi.and_then(|b| b.get("lsbs")).and_then(|v| v.as_str());
+        if raw_lsbs == Some("indeterminate") {
+            "indeterminate (insufficient signal)".to_string()
+        } else {
+            let lsbs = match raw_lsbs {
+                Some("active") => "active",
+                Some("partial") => "partially inactive",
+                Some("empty") => "empty (bit-depth upscale)",
+                _ => "—",
+            };
+            let eff = bdi
+                .and_then(|b| b.get("resolucion_efectiva_bits"))
+                .and_then(|v| v.as_i64())
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".into());
+            let tot = meta
+                .and_then(|m| m.get("bits_per_sample"))
+                .and_then(|v| v.as_i64())
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".into());
+            format!("{lsbs} · {eff}/{tot} effective bits")
+        }
     } else {
         "not applicable (<= 16 bits)".to_string()
     };
     pairs.push(("LSB utilization", lsb_str));
 
-    if let Some(err) = esp.and_then(|e| e.get("error")).and_then(|v| v.as_str()) {
+    if esp.filter(|v| v.is_object()).is_none() {
+        pairs.push(("Spectrum", "not evaluated".to_string()));
+    } else if let Some(err) = esp
+        .and_then(|e| e.get("error"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
         pairs.push(("Spectrum", format!("not analyzed ({err})")));
     } else {
         pairs.push((
@@ -1287,6 +1303,7 @@ fn build_track_pages(
     let notes: Vec<String> = res
         .get("notes")
         .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
         .or_else(|| res.get("evidencias_forenses").and_then(|v| v.as_array()))
         .map(|a| {
             a.iter()
@@ -1366,7 +1383,12 @@ fn build_track_pages(
         }
         page.text(MARGIN_L, y, Font::Bold, 11.0, INK, "Technical notes");
         y += 16.0;
-        page.text(MARGIN_L, y, Font::Regular, 9.0, INK, "No issues detected.");
+        let empty_msg = if is_indeterminate_verdict(res) {
+            "Indeterminate: insufficient analyzable audio to issue a verdict."
+        } else {
+            "No issues detected."
+        };
+        page.text(MARGIN_L, y, Font::Regular, 9.0, INK, empty_msg);
         y += 18.0;
     }
 
@@ -1446,7 +1468,11 @@ fn build_final_summary_pages(results: &[Value]) -> Vec<PageBuilder> {
             let res = &results[cur_idx];
             let tone = verdict_tone(res);
             let fname = res.get("archivo").and_then(|v| v.as_str()).unwrap_or("?");
-            let score = fmt_pct(res.get("score"));
+            let score = if has_error_message(res) || is_indeterminate_verdict(res) {
+                "—".to_string()
+            } else {
+                fmt_pct(res.get("score"))
+            };
             let issues = if has_error_message(res) {
                 "—".to_string()
             } else {
@@ -1634,8 +1660,12 @@ where
         .into_bytes(),
     );
 
+    let is_single_track = analyzed_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
+        || normalize_path_fs(analyzed_path).is_file();
     let mut built_pages: Vec<PageBuilder> = Vec::with_capacity(ordered.len() + 3);
-    built_pages.push(build_cover_page(&cover_target_label, &ordered));
+    built_pages.push(build_cover_page(&cover_target_label, is_single_track, &ordered));
 
     for (idx, res) in ordered.iter().enumerate() {
         if is_cancelled() {
@@ -1972,6 +2002,7 @@ mod tests {
             "archivo": "01 - Track (Live) [日本語] Кириллица 🎵 €100.flac",
             "veredicto": "PROBABLE UPSCALE",
             "score": 0.0,
+            "esp": {"techo_hz": 16000.0, "clase_corte": "far_cutoff", "frecuencia_corte": 16000.0},
             "problemas": many_issues,
             "notes": ["Secondary technical note verifying continuation flow"],
         }));

@@ -234,3 +234,85 @@ fn spectrogram_specz_roundtrip_corrupt_recovery_cancellation_offline_and_markers
     })));
     assert!(markers.len() >= 2, "expected forensic markers, got {markers:?}");
 }
+
+#[test]
+fn spectrogram_markers_respect_core_exemptions_and_dynamic_bitdepth() {
+    // 1a. Sub-ceiling acoustic folding must not emit a folding alarm marker
+    let exempted_fold = extract_forensic_markers(Some(&json!({
+        "veredicto": "PROBABLY LOSSLESS",
+        "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+        "esp": {
+            "techo_hz": 12100.0,
+            "clase_corte": "no_cutoff",
+            "decaimiento_acustico_suave": true,
+            "rolloff_banda_limitada_genuina": true,
+            "spectral_folding_detected": true,
+            "spectral_folding_pivot_hz": 12000.0,
+            "finding_codes": []
+        }
+    })));
+    assert!(
+        !exempted_fold.iter().any(|m| m["kind"] == "folding"),
+        "sub-ceiling acoustic folding must not emit folding alarm marker: {exempted_fold:?}"
+    );
+
+    // 1b. Uncorroborated 20 kHz shelf on GENUINE LOSSLESS emits subtle inconclusive marker
+    let exempted_shelf = extract_forensic_markers(Some(&json!({
+        "veredicto": "GENUINE LOSSLESS",
+        "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+        "esp": {
+            "techo_hz": 20000.0,
+            "clase_corte": "no_cutoff",
+            "sospecha_corte_opus_20k": true,
+            "caida_opus_20k_db": 28.0,
+            "finding_codes": []
+        }
+    })));
+    let shelf = exempted_shelf
+        .iter()
+        .find(|m| m["kind"] == "shelf")
+        .expect("subtle shelf marker");
+    assert_eq!(shelf["subtle"], true);
+    assert!(shelf["label"].as_str().unwrap().contains("inconclusive"));
+
+    // 2. 32-bit zero-padded container shows "32-bit", not hardcoded "24-bit"
+    let padded_32 = extract_forensic_markers(Some(&json!({
+        "veredicto": "PROBABLE UPSCALE",
+        "meta": {"sample_rate": 48000, "bits_per_sample": 32},
+        "bdi": {"aplica": true, "lsbs": "empty", "forense_bits": {"es_padded_16_en_24": true}},
+        "esp": {"techo_hz": 24000.0, "finding_codes": ["padded_16_in_24"]}
+    })));
+    let bd = padded_32.iter().find(|m| m["kind"] == "bitdepth").expect("bitdepth marker");
+    assert!(
+        bd["label"].as_str().unwrap().contains("32-bit"),
+        "expected dynamic 32-bit label, got {bd:?}"
+    );
+
+    // 3. SBR and DSD parity markers
+    let sbr_dsd = extract_forensic_markers(Some(&json!({
+        "veredicto": "PROBABLE UPSCALE",
+        "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+        "esp": {"sbr_qmf_detectado": true, "sbr_qmf_z": 10.5, "techo_hz": 20000.0}
+    })));
+    assert!(sbr_dsd.iter().any(|m| m["kind"] == "sbr"));
+
+    let dsd = extract_forensic_markers(Some(&json!({
+        "veredicto": "GENUINE LOSSLESS",
+        "meta": {"sample_rate": 88200, "bits_per_sample": 24},
+        "esp": {"es_transferencia_dsd": true, "techo_hz": 22000.0}
+    })));
+    assert!(dsd.iter().any(|m| m["label"] == "DSD noise shaping" && m["subtle"] == true));
+
+    // 4. Album-rescued Hi-Res PROBABLY LOSSLESS does not get hires_ceiling alarm
+    let rescued_hr = extract_forensic_markers(Some(&json!({
+        "veredicto": "PROBABLY LOSSLESS",
+        "coherencia_album": true,
+        "album_coherence_action": "rescued_lossless",
+        "meta": {"sample_rate": 96000, "bits_per_sample": 24},
+        "esp": {"techo_hz": 19500.0, "finding_codes": []}
+    })));
+    assert!(
+        !rescued_hr.iter().any(|m| m["kind"] == "hires_ceiling"),
+        "rescued Hi-Res track must not show hires_ceiling alarm: {rescued_hr:?}"
+    );
+}

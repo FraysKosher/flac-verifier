@@ -18,11 +18,11 @@ const TECH_GLOSSARY = {
   "SBR": "Spectral Band Replication (HE-AAC): synthesizes upper frequencies from lower bands.",
   "EnCodec": "Neural audio codec leaving exact 1,200 Hz transposed-convolution comb harmonics.",
   "sfb21": "MP3 scalefactor band 21 (>16 kHz) producing intermittent high-frequency spectral islands.",
-  "AccurateRip": "Offline Red Book CDDA frame CRC check matching lossless CD pressing boundaries.",
+  "AccurateRip": "Offline Red Book CDDA frame CRC (computed locally when CDDA sector-aligned; not queried against the online AccurateRip database).",
   "DoP": "DSD over PCM (DoP 1.0): 1-bit DSD stream framed inside a 24-bit PCM container.",
   "Nyquist": "Half the sample rate (e.g. 22.05 kHz for 44.1 kHz CD, 24 kHz for 48 kHz, 48 kHz for 96 kHz).",
   "Brickwall": "Abrupt vertical low-pass cut-off into digital silence typical of sample-rate upscaling or lossy codecs.",
-  "LSB": "Least Significant Bits: the lowest 8 bits of a 24-bit PCM sample, audited for 16-bit padding or comb scaling.",
+  "LSB": "Least Significant Bits: the lowest bits beyond 16-bit precision in 24/32-bit PCM samples, audited for 16-bit zero-padding, boundary micro-dither, or comb scaling.",
   "DSD": "Direct Stream Digital (SACD 1-bit delta-sigma audio) with characteristic rising noise-shaping above 24 kHz.",
   "MD5": "STREAMINFO PCM MD5 checksum proving the decoded audio stream is bit-exact and uncorrupted.",
   "Spectral folding": "Mirrored high-frequency reflection produced by time-domain AI bandwidth extension or unfiltered low-rate samplers.",
@@ -48,7 +48,7 @@ const VIEW_TITLES = {
 
 const state = {
   appVersion: "4.1.1",
-  engineVersion: "17.4",
+  engineVersion: "17.5",
   portable: false,
   theme: "dark",
   cpuCount: 8,
@@ -863,9 +863,11 @@ function renderWelcomeEmptyState() {
 function albumHealthBadge(a) {
   const bad = Number(a.flagged_count || 0);
   const warn = Number(a.suspicious_count || 0);
+  const indet = Number(a.indeterminate_count || 0);
   const rev = Number(a.reviewed_count || 0);
   if (bad > 0) return { dot: "var(--bad)", cls: "bad", label: `${bad} Flagged` };
   if (warn > 0) return { dot: "var(--warn)", cls: "warn", label: `${warn} Check` };
+  if (indet > 0) return { dot: "var(--neutral)", cls: "neutral", label: `${indet} Indeterminate` };
   if (rev > 0) return { dot: "var(--neutral)", cls: "neutral", label: `${rev} Reviewed` };
   return { dot: "var(--ok)", cls: "ok", label: "Genuine" };
 }
@@ -1440,8 +1442,16 @@ function renderAlbumDetail() {
   if (!alb) return;
   const bad = Number(alb.flagged_count || 0);
   const warn = Number(alb.suspicious_count || 0);
-  const badgeCls = bad > 0 ? "bad" : (warn > 0 ? "warn" : "ok");
-  const badgeTxt = bad > 0 ? `${bad} Flagged` : (warn > 0 ? `${warn} Suspicious` : "Album Verified");
+  const indet = Number(alb.indeterminate_count || 0);
+  const rev = Number(alb.reviewed_count || 0);
+  const badgeCls = bad > 0 ? "bad" : (warn > 0 ? "warn" : ((indet > 0 || rev > 0) ? "neutral" : "ok"));
+  const badgeTxt = bad > 0
+    ? `${bad} Flagged`
+    : (warn > 0
+      ? `${warn} Suspicious`
+      : (indet > 0
+        ? `${indet} Indeterminate`
+        : (rev > 0 ? `${rev} Reviewed` : "Album Verified")));
   const seed = `${alb.artist || ""}-${alb.title || ""}`;
   const kickerParts = [
     formatAlbumFormat(alb.bit_depth, alb.sample_rate),
@@ -1572,7 +1582,7 @@ function renderTrackRowHTML(t, showAlbum) {
   const ceiling = Number(t.ceiling_hz || 0);
   const pct = nyq > 0 && ceiling > 0 ? Math.min(100, Math.round((ceiling / nyq) * 100)) : 0;
   const cls = t.verdict_class || "neutral";
-  const barColor = cls === "ok" ? "var(--ok)" : (cls === "warn" ? "var(--warn)" : "var(--bad)");
+  const barColor = cls === "ok" ? "var(--ok)" : (cls === "warn" ? "var(--warn)" : (cls === "bad" ? "var(--bad)" : "var(--neutral)"));
   const chipCls = t.reviewed ? "neutral" : cls;
   const sel = state.selectedTrack && state.selectedTrack.id === t.id ? "selected" : "";
   const rev = t.reviewed ? "reviewed" : "";
@@ -1580,7 +1590,7 @@ function renderTrackRowHTML(t, showAlbum) {
   const fmtText = t.bit_depth && t.sample_rate
     ? `${t.bit_depth}/${formatRateCompact(t.sample_rate)}`
     : "—";
-  const scoreTxt = t.score != null ? Math.round(Number(t.score)) : "—";
+  const scoreTxt = (cls === "neutral" || t.score == null) ? "—" : Math.round(Number(t.score));
   const md5 = String(t.md5_status || "");
   const md5Glyph = md5 === "match" ? "✓" : (md5 === "mismatch" ? "✕" : "—");
   const md5Color = md5 === "match" ? "var(--ok)" : (md5 === "mismatch" ? "var(--bad)" : "var(--text-tertiary)");
@@ -1824,11 +1834,11 @@ function renderQuickDrop() {
           <div class="drop-pdf-kicker">PDF destination</div>
           <label class="opt-check">
             <input type="radio" name="pdf-dest" value="album" ${state.dropPdfDest === "album" ? "checked" : ""}>
-            <span>Save in each album folder <span style="color:var(--text-tertiary);margin-left:4px">(flac_verifier_report.pdf)</span></span>
+            <span>Save in each album folder <span style="color:var(--text-tertiary);margin-left:4px">(&lt;Album&gt; - FLAC Verifier.pdf)</span></span>
           </label>
           <label class="opt-check">
             <input type="radio" name="pdf-dest" value="custom" ${state.dropPdfDest === "custom" ? "checked" : ""}>
-            <span>Save in custom folder… <span style="color:var(--text-tertiary);margin-left:4px">(&lt;Album&gt;_flac_verifier_report.pdf)</span></span>
+            <span>Save in custom folder… <span style="color:var(--text-tertiary);margin-left:4px">(&lt;Album&gt; - FLAC Verifier.pdf)</span></span>
           </label>
           ${state.dropPdfDest === "custom" ? `
             <div class="drop-pdf-dir-row">
@@ -2026,7 +2036,7 @@ function closeInspector() {
   $$(".track-row").forEach((r) => r.classList.remove("selected"));
 }
 
-const CAUTIONARY_NOTE_RE = /\b(partial|limited|below|missing|warning|suspicious|unverified|borderline|reduced|no ultrasonic|no high|low ceiling|low spectral|inactive|inconclusive|dual-mono|limiter|upscale|cut-off|stationary)\b/i;
+const CAUTIONARY_NOTE_RE = /\b(partial|limited|below|missing|warning|suspicious|unverified|borderline|reduced|no ultrasonic|no high|low ceiling|low spectral|low-brightness|very low high-to-mid|inactive|inconclusive|dual-mono|limiter|upscale|cut-off|jitter|shelf|mirroring|sub-ceiling|skipped|stationary)\b/i;
 
 function formatInspectorTitle(t) {
   const title = String(t.title || "").trim();
@@ -2092,8 +2102,8 @@ function renderInspector(t, opts = {}) {
 
     <div class="verdict-card">
       <div class="verdict-row">
-        <span class="verdict-word" style="color:${verdictColor}">${esc(t.verdict || "INDETERMINATE")}</span>
-        <span class="verdict-score">${t.score != null ? Math.round(Number(t.score)) : "—"}<small> /100</small></span>
+        <span class="verdict-word" style="color:${verdictColor}">${esc(String(t.verdict || "INDETERMINATE").toUpperCase())}</span>
+        <span class="verdict-score">${(cls !== "neutral" && t.score != null) ? `${Math.round(Number(t.score))}<small> /100</small>` : "—"}</span>
       </div>
       <div class="specs-grid">
         <div><span class="spec-k">Depth</span><span class="spec-v">${t.bit_depth ? `${t.bit_depth}-bit` : "—"}</span></div>
@@ -2130,7 +2140,11 @@ function renderInspector(t, opts = {}) {
       ${evidence.length ? evidence.map((e) => {
         const c = resolveEvidenceDotColor(e, cls);
         return `<div class="ev-item"><span class="ev-dot" style="background:${c}"></span><span>${formatEvidenceText(e.text)}</span></div>`;
-      }).join("") : `<div class="ev-item"><span class="ev-dot" style="background:var(--ok)"></span><span>No forensic defects detected.</span></div>`}
+      }).join("") : (cls === "neutral"
+        ? `<div class="ev-item"><span class="ev-dot" style="background:var(--neutral)"></span><span>Indeterminate: insufficient analyzable audio to issue a verdict.</span></div>`
+        : (cls === "bad" || cls === "warn"
+          ? `<div class="ev-item"><span class="ev-dot" style="background:var(--neutral)"></span><span>No detailed evidence recorded.</span></div>`
+          : `<div class="ev-item"><span class="ev-dot" style="background:var(--ok)"></span><span>No forensic defects detected.</span></div>`))}
     </div>
 
     <div class="section-head"><span class="section-title">Telemetry</span></div>
@@ -2480,9 +2494,11 @@ function normalizeQuickDropResult(ev, albumFolder, albumIndex = 0) {
   const meta = ev.meta || {};
   const esp = ev.esp || {};
   const md5 = ev.md5 || {};
+  const errStr = typeof ev.error === "string" ? ev.error : "";
+  const isSilenceErr = errStr && errStr.toLowerCase().includes("silence");
   const verdict = md5.estado === "mismatch"
     ? "CORRUPT MD5"
-    : (ev.error ? "ERROR" : String(ev.veredicto || "indeterminate"));
+    : (isSilenceErr ? "indeterminate" : (errStr ? "ERROR" : String(ev.veredicto || "indeterminate")));
   const clsMap = {
     "GENUINE LOSSLESS": "ok",
     "PROBABLY LOSSLESS": "ok",
@@ -2491,34 +2507,70 @@ function normalizeQuickDropResult(ev, albumFolder, albumIndex = 0) {
     "CORRUPT MD5": "bad",
     "ERROR": "bad",
   };
+  const verdictClass = clsMap[verdict] || "neutral";
   const evidence = [];
-  if (ev.error) evidence.push({ level: "bad", text: String(ev.error) });
+  if (errStr) evidence.push({ level: isSilenceErr ? "neutral" : "bad", text: errStr });
   (ev.problemas || []).forEach((p) => evidence.push({ level: "bad", text: String(p) }));
-  (ev.notes || []).forEach((n) => evidence.push({ level: "ok", text: String(n) }));
+  (ev.notes || []).forEach((n) => {
+    const txt = String(n);
+    const lvl = (verdictClass === "bad" || verdictClass === "warn" || CAUTIONARY_NOTE_RE.test(txt))
+      ? "neutral"
+      : "ok";
+    evidence.push({ level: lvl, text: txt });
+  });
 
   const filename = String(ev.archivo || "");
-  const bdi = ev.bdi || {};
-  const fb = bdi.forense_bits || {};
   const sr = Number(meta.sample_rate || 0);
+  const bits = Number(meta.bits_per_sample || 0);
   const fc = Number(esp.frecuencia_corte || esp.techo_hz || 0);
   const findingCodes = Array.isArray(esp.finding_codes) ? esp.finding_codes : [];
-  let finding = verdict === "GENUINE LOSSLESS" ? "Clean" : verdict;
+  const hasCode = (c) => findingCodes.includes(c);
+  const coh = String(ev.album_coherence_action || "").toLowerCase();
+
+  let finding = "Check evidence";
   if (md5.estado === "mismatch") finding = "Corrupt MD5";
-  else if (esp.neural_vocoder_detected) finding = esp.vocoder_comb_spacing_hz ? `AI · ${(esp.vocoder_comb_spacing_hz / 1000).toFixed(1)}k comb` : "AI · Neural vocoder";
-  else if (esp.spectral_folding_detected) finding = "AI · Spectral folding";
-  else if (esp.mdct_lattice_detected) finding = String(esp.mdct_lattice_family || "MDCT").split("(")[0].trim();
-  else if (esp.sbr_qmf_detectado) finding = "HE-AAC SBR";
-  else if (esp.muro_brickwall_nyquist) finding = `Brickwall ${((esp.techo_hz || 24000) / 1000).toFixed(1)} kHz`;
-  else if (fb.es_padded_16_en_24) finding = "16-in-24 padded";
-  else if (fb.es_16bit_dither_en_24) finding = "16-in-24 dither";
-  else if (fb.es_24bit_escalado_en_peine) finding = "24-bit gain comb";
-  else if (esp.noise_shaped_16_in_24) finding = "16-in-24 shaped";
-  else if (esp.corte_artificial) finding = (sr >= 88200 && fc >= 20500 && fc <= 24800) ? `Source Nyquist ${(fc / 1000).toFixed(1)}k` : `Cut-off ${(fc / 1000).toFixed(1)} kHz`;
-  else if (findingCodes.includes("hires_no_ultrasonic") || findingCodes.includes("hires_below_cd")) finding = esp.techo_hz ? `No ultrasonic (${(esp.techo_hz / 1000).toFixed(1)}k)` : "No ultrasonic";
-  else if (verdict === "GENUINE LOSSLESS" && esp.es_transferencia_dsd) finding = "DSD transfer";
-  else if (verdict === "GENUINE LOSSLESS" && Number(meta.bits_per_sample) >= 24 && sr >= 88200) finding = `Native ${meta.bits_per_sample}/${Math.round(sr / 1000)}k`;
-  else if (verdict === "GENUINE LOSSLESS" && sr === 44100 && Number(meta.bits_per_sample) === 16) finding = "Clean CD";
-  else if (verdict === "PROBABLY LOSSLESS") finding = "Acoustic / clean";
+  else if (isSilenceErr) finding = "Digital silence";
+  else if (errStr) finding = "Decode error";
+  else if (hasCode("neural_vocoder_artifacts")) {
+    const sp = Number(esp.vocoder_comb_spacing_hz || 0);
+    finding = sp > 0
+      ? (sp >= 1000 ? `AI · ${(sp / 1000).toFixed(1)}k comb` : `AI · ${Math.round(sp)} Hz comb`)
+      : "AI · Neural vocoder";
+  } else if (hasCode("spectral_folding_bwe")) finding = "Spectral folding BWE";
+  else if (hasCode("lapped_codec_lattice")) finding = String(esp.mdct_lattice_family || "MDCT").split("(")[0].trim();
+  else if (hasCode("sbr_replica")) finding = "HE-AAC SBR";
+  else if (hasCode("exciter_rectification")) finding = "Harmonic exciter / SBR";
+  else if (hasCode("nyquist_brickwall")) finding = esp.techo_hz ? `Brickwall ${(Number(esp.techo_hz) / 1000).toFixed(1)} kHz` : "Nyquist brickwall";
+  else if (hasCode("aliasing_mirror")) finding = "Aliasing mirror";
+  else if (hasCode("padded_16_in_24")) finding = "16-in-24 padded";
+  else if (hasCode("dither_16_in_24")) finding = "16-in-24 dither";
+  else if (hasCode("gain_comb_24")) finding = "24-bit gain comb";
+  else if (hasCode("empty_lsbs")) finding = "Empty LSBs";
+  else if (hasCode("noise_shaped_16_in_24")) finding = "16-in-24 shaped";
+  else if (hasCode("mp3_sfb21_islands")) finding = "MP3 sfb21";
+  else if (hasCode("opus_20k_cutoff")) finding = "20 kHz shelf";
+  else if (hasCode("hires_upscale_cutoff")) finding = fc > 0 ? `Source Nyquist ${(fc / 1000).toFixed(1)}k` : "Source Nyquist";
+  else if (hasCode("artificial_cutoff")) finding = fc > 0 ? `Cut-off ${(fc / 1000).toFixed(1)} kHz` : "Codec cut-off";
+  else if (hasCode("joint_stereo_collapse") || hasCode("stereo_phase_coupling")) finding = "Stereo collapse";
+  else if (hasCode("hires_no_ultrasonic") || hasCode("hires_below_cd")) finding = esp.techo_hz ? `No ultrasonic (${(Number(esp.techo_hz) / 1000).toFixed(1)}k)` : "No ultrasonic";
+  else if (hasCode("container_not_backed")) finding = "Band-limited container";
+  else if (hasCode("low_spectral_ceiling")) finding = "Low ceiling";
+  else if (hasCode("cutoff_jitter")) finding = "Cut-off jitter";
+  else if (hasCode("partial_lsbs")) finding = "Partial LSBs";
+  else if (coh === "convicted_hires_upscale") finding = "Album Hi-Res upscale";
+  else if (coh === "convicted_lossy" || hasCode("album_lossy_consistency")) finding = "Album lossy match";
+  else if (verdictClass === "ok") {
+    if (verdict === "PROBABLY LOSSLESS") {
+      if (coh === "rescued_lossless" || ev.coherencia_album) finding = "Album-verified";
+      else if (esp.decaimiento_acustico_suave || esp.rolloff_banda_limitada_genuina) finding = "Acoustic / archival";
+      else finding = "Likely lossless";
+    } else if (esp.es_transferencia_dsd) finding = "DSD transfer";
+    else if (bits >= 24 && sr >= 88200) finding = `Native ${bits}/${formatRateCompact(sr)}`;
+    else if (sr === 44100 && bits === 16) finding = "Clean CD";
+    else finding = "Clean";
+  } else if (verdictClass === "neutral") {
+    finding = "Indeterminate";
+  }
 
   return {
     id: `qd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -2531,14 +2583,15 @@ function normalizeQuickDropResult(ev, albumFolder, albumIndex = 0) {
     album_artist: "",
     track_number: parseQuickDropTrackNum(filename),
     verdict,
-    verdict_class: clsMap[verdict] || "neutral",
-    score: typeof ev.score === "number" ? Math.round(ev.score * 1000) / 10 : null,
+    verdict_class: verdictClass,
+    score: (verdictClass !== "neutral" && typeof ev.score === "number") ? Math.round(ev.score * 1000) / 10 : null,
     bit_depth: meta.bits_per_sample || null,
     sample_rate: meta.sample_rate || null,
     dr: ev.dr ?? null,
     ceiling_hz: esp.techo_hz ?? null,
     md5_status: md5.estado || "",
     accuraterip: ev.accuraterip || null,
+    album_coherence: ev.album_coherence_note || (ev.coherencia_album ? "Album coherence applied" : ""),
     primary_finding: finding,
     evidence,
     raw_result: ev,
@@ -3605,17 +3658,17 @@ async function initApp() {
       queued_albums: 4,
       total_albums: 10,
       done_albums: 1,
-      current_album: "Alma de Bolero Disco 1",
-      current_album_path: "Z:\\Rips_FLAC_Verifier\\Alma de Bolero Disco 1",
-      current_track_file: "07 - Historia de un Amor.flac",
+      current_album: "Midnight Sessions Disc 1",
+      current_album_path: "Z:\\FLAC_Library\\Midnight Sessions Disc 1",
+      current_track_file: "07 - Autumn Nocturne.flac",
       current_track_index: 7,
       current_track_total: 20,
       active_workers: 4,
       up_next: [
-        { title: "Alma de Bolero Disco 2", folder_path: "Z:\\Rips_FLAC_Verifier\\Alma de Bolero Disco 2", track_count: 18 },
-        { title: "Steven Wilson - Grace for Drowning (24-96)", folder_path: "Z:\\Rips_FLAC_Verifier\\Grace for Drowning", track_count: 12 },
-        { title: "Pink Floyd - Wish You Were Here", folder_path: "Z:\\Rips_FLAC_Verifier\\Wish You Were Here", track_count: 5 },
-        { title: "Miles Davis - Kind of Blue", folder_path: "Z:\\Rips_FLAC_Verifier\\Kind of Blue", track_count: 6 },
+        { title: "Midnight Sessions Disc 2", folder_path: "Z:\\FLAC_Library\\Midnight Sessions Disc 2", track_count: 18 },
+        { title: "Steven Wilson - Grace for Drowning (24-96)", folder_path: "Z:\\FLAC_Library\\Grace for Drowning", track_count: 12 },
+        { title: "Pink Floyd - Wish You Were Here", folder_path: "Z:\\FLAC_Library\\Wish You Were Here", track_count: 5 },
+        { title: "Miles Davis - Kind of Blue", folder_path: "Z:\\FLAC_Library\\Kind of Blue", track_count: 6 },
       ],
     };
     renderIndexerFooter();

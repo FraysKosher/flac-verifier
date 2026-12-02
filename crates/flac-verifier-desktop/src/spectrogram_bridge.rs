@@ -294,14 +294,38 @@ pub fn extract_forensic_markers(result: Option<&Value>) -> Vec<Value> {
         return Vec::new();
     };
     let spectrum = res.get("esp");
+    let esp_map = spectrum.and_then(|v| v.as_object());
     let meta = res.get("meta");
-    let forensic = res.get("bdi").and_then(|b| b.get("forense_bits"));
+    let bdi = res.get("bdi");
+    let forensic = bdi.and_then(|b| b.get("forense_bits"));
     let sr = meta
         .and_then(|m| m.get("sample_rate"))
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
+    let bits = meta
+        .and_then(|m| m.get("bits_per_sample"))
+        .and_then(|v| v.as_i64())
+        .filter(|&b| b > 0)
+        .unwrap_or(24);
     let nyquist = if sr > 0 { (sr as f64) * 0.5 } else { 0.0 };
     let mut markers: Vec<Value> = Vec::new();
+
+    let mut raw_codes: HashSet<String> = HashSet::new();
+    for arr_opt in [
+        res.get("hallazgos"),
+        res.get("finding_codes"),
+        spectrum.and_then(|s| s.get("finding_codes")),
+    ] {
+        if let Some(arr) = arr_opt.and_then(|v| v.as_array()) {
+            for entry in arr {
+                if let Some(s) = entry.as_str() {
+                    raw_codes.insert(s.to_string());
+                } else if let Some(c) = entry.get("code").and_then(|v| v.as_str()) {
+                    raw_codes.insert(c.to_string());
+                }
+            }
+        }
+    }
 
     if bool_opt(spectrum, "muro_brickwall_nyquist") {
         let ceiling = {
@@ -344,18 +368,13 @@ pub fn extract_forensic_markers(result: Option<&Value>) -> Vec<Value> {
             let a = f64_opt(spectrum, "frecuencia_corte");
             if a > 0.0 { a } else { f64_opt(spectrum, "techo_hz") }
         };
-        let has_lossy = bool_opt(spectrum, "sbr_qmf_detectado")
-            || bool_opt(spectrum, "islas_mdct_sfb21")
-            || bool_opt(spectrum, "sospecha_excitador_armonico")
-            || bool_opt(spectrum, "neural_vocoder_detected")
-            || bool_opt(spectrum, "spectral_folding_detected")
-            || bool_opt(spectrum, "sospecha_corte_opus_20k")
-            || bool_opt(spectrum, "modulacion_psicoacustica_20k");
         if fc > 0.0
             && !(bool_opt(spectrum, "rolloff_analogico_genuino")
                 || bool_opt(spectrum, "es_transferencia_dsd"))
         {
-            let is_hires_src_nyq = sr >= 88200 && !has_lossy && (20500.0..=24800.0).contains(&fc);
+            let is_hires_src_nyq = esp_map.is_some_and(|m| {
+                flac_verifier_core::verdict::is_hires_source_nyquist_cutoff(sr, m)
+            });
             let lbl = if is_hires_src_nyq {
                 format!("Source Nyquist cut-off {:.2} kHz", fc / 1000.0)
             } else {
@@ -365,14 +384,60 @@ pub fn extract_forensic_markers(result: Option<&Value>) -> Vec<Value> {
         }
     }
 
-    if bool_opt(spectrum, "sospecha_corte_opus_20k") {
-        let drop = f64_opt(spectrum, "caida_opus_20k_db");
-        let label = if drop > 0.0 {
-            format!("20.0 kHz shelf (-{drop:.0} dB)")
-        } else {
-            "20.0 kHz codec shelf".to_string()
+    if bool_opt(spectrum, "sbr_qmf_detectado") && !bool_opt(spectrum, "sospecha_excitador_armonico")
+    {
+        let z_sbr = f64_opt(spectrum, "sbr_qmf_z");
+        let freq = {
+            let fc = f64_opt(spectrum, "frecuencia_corte");
+            if fc > 4000.0 && (nyquist <= 0.0 || fc < nyquist) {
+                fc
+            } else if nyquist > 0.0 {
+                11_500.0_f64.min(nyquist * 0.65)
+            } else {
+                11_500.0
+            }
         };
-        markers.push(json!({"freq_hz": 20000.0, "label": label, "kind": "shelf"}));
+        let label = if z_sbr > 0.0 {
+            format!("HE-AAC SBR ({z_sbr:.1} σ)")
+        } else {
+            "HE-AAC SBR replication".to_string()
+        };
+        markers.push(json!({"freq_hz": freq, "label": label, "kind": "sbr"}));
+    }
+
+    if bool_opt(spectrum, "sospecha_corte_opus_20k")
+        && !(bool_opt(spectrum, "es_transferencia_dsd")
+            || bool_opt(spectrum, "rolloff_analogico_genuino"))
+    {
+        let drop = f64_opt(spectrum, "caida_opus_20k_db");
+        let convicted_lossy = res.get("album_coherence_action").and_then(|v| v.as_str())
+            == Some("convicted_lossy");
+        let corroborated = raw_codes.contains("opus_20k_cutoff")
+            || convicted_lossy
+            || esp_map.is_some_and(|m| {
+                let (_, other, sub) = flac_verifier_core::verdict::opus_corroboration_flags(m);
+                other || sub
+            });
+        if corroborated {
+            let label = if drop > 0.0 {
+                format!("20.0 kHz shelf (-{drop:.0} dB)")
+            } else {
+                "20.0 kHz codec shelf".to_string()
+            };
+            markers.push(json!({"freq_hz": 20000.0, "label": label, "kind": "shelf"}));
+        } else {
+            let label = if drop > 0.0 {
+                format!("20.0 kHz shelf (-{drop:.0} dB, inconclusive)")
+            } else {
+                "20.0 kHz shelf (inconclusive)".to_string()
+            };
+            markers.push(json!({
+                "freq_hz": 20000.0,
+                "label": label,
+                "kind": "shelf",
+                "subtle": true,
+            }));
+        }
     }
 
     if bool_opt(spectrum, "neural_vocoder_detected") {
@@ -393,7 +458,10 @@ pub fn extract_forensic_markers(result: Option<&Value>) -> Vec<Value> {
         markers.push(json!({"freq_hz": anchor, "label": label, "kind": "neural"}));
     }
 
-    if bool_opt(spectrum, "spectral_folding_detected") {
+    if esp_map.is_some_and(flac_verifier_core::verdict::has_confirmed_spectral_folding)
+        && !bool_opt(spectrum, "sbr_qmf_detectado")
+        && !bool_opt(spectrum, "sospecha_excitador_armonico")
+    {
         let pivot = f64_opt(spectrum, "spectral_folding_pivot_hz");
         if pivot > 0.0 {
             markers.push(json!({
@@ -404,11 +472,22 @@ pub fn extract_forensic_markers(result: Option<&Value>) -> Vec<Value> {
         }
     }
 
+    let bdi_aplica = bool_opt(bdi, "aplica");
+    let bdi_lsbs = bdi
+        .and_then(|b| b.get("lsbs"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let has_noise_shaped_24 = bool_opt(spectrum, "noise_shaped_16_in_24")
+        && bdi_aplica
+        && bdi_lsbs != "empty"
+        && !bool_opt(forensic, "es_padded_16_en_24")
+        && !bool_opt(forensic, "es_16bit_dither_en_24")
+        && !bool_opt(forensic, "es_24bit_escalado_en_peine");
     if markers.is_empty()
         && (bool_opt(forensic, "es_padded_16_en_24")
             || bool_opt(forensic, "es_16bit_dither_en_24")
             || bool_opt(forensic, "es_24bit_escalado_en_peine")
-            || bool_opt(spectrum, "noise_shaped_16_in_24"))
+            || has_noise_shaped_24)
     {
         let ceiling = {
             let th = f64_opt(spectrum, "techo_hz");
@@ -422,26 +501,9 @@ pub fn extract_forensic_markers(result: Option<&Value>) -> Vec<Value> {
         };
         markers.push(json!({
             "freq_hz": ceiling,
-            "label": "Inflated 24-bit container (16-bit core)",
+            "label": format!("Inflated {bits}-bit container (16-bit core)"),
             "kind": "bitdepth",
         }));
-    }
-
-    let mut raw_codes: HashSet<String> = HashSet::new();
-    for arr_opt in [
-        res.get("hallazgos"),
-        res.get("finding_codes"),
-        spectrum.and_then(|s| s.get("finding_codes")),
-    ] {
-        if let Some(arr) = arr_opt.and_then(|v| v.as_array()) {
-            for entry in arr {
-                if let Some(s) = entry.as_str() {
-                    raw_codes.insert(s.to_string());
-                } else if let Some(c) = entry.get("code").and_then(|v| v.as_str()) {
-                    raw_codes.insert(c.to_string());
-                }
-            }
-        }
     }
 
     let ceiling_hz = f64_opt(spectrum, "techo_hz");
@@ -455,10 +517,26 @@ pub fn extract_forensic_markers(result: Option<&Value>) -> Vec<Value> {
     let hires_verified_analog = (bool_opt(spectrum, "rolloff_analogico_genuino")
         || bool_opt(spectrum, "es_transferencia_dsd"))
         && matches!(verdict, "GENUINE LOSSLESS" | "PROBABLY LOSSLESS");
+    let rescued_lossless = verdict == "PROBABLY LOSSLESS"
+        && (res.get("album_coherence_action").and_then(|v| v.as_str()) == Some("rescued_lossless")
+            || bool_opt(Some(res), "coherencia_album"))
+        && !raw_codes.contains("hires_no_ultrasonic")
+        && !raw_codes.contains("hires_below_cd");
+
+    if bool_opt(spectrum, "es_transferencia_dsd") {
+        let freq = if ceiling_hz > 0.0 { ceiling_hz } else { 22000.0 };
+        markers.push(json!({
+            "freq_hz": freq,
+            "label": "DSD noise shaping",
+            "kind": "reference",
+            "subtle": true,
+        }));
+    }
 
     if sr >= 88200 && ceiling_hz > 0.0 {
         if !has_ceiling_marker
             && !hires_verified_analog
+            && !rescued_lossless
             && (ceiling_hz < 22050.0
                 || raw_codes.contains("hires_no_ultrasonic")
                 || raw_codes.contains("hires_below_cd")

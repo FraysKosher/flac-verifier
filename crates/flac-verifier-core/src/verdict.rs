@@ -2,7 +2,7 @@
 // Copyright (C) 2026 FLAC VERIFIER Contributors
 //! Verdict tree, scoring ledger, album-level coherence, and forensic evidence.
 //!
-//! Direct port of `_motor_veredicto.py` (Engine 17.3) with strict parity for:
+//! Direct port of `_motor_veredicto.py` (Engine 17.5) with strict parity for:
 //! - Exact `f64` accumulation order in `ScoreLedger` (thresholds evaluated on raw
 //!   floats before 4-decimal rounding);
 //! - Insertion-order tie-breaking matching Python `collections.Counter.most_common(1)`;
@@ -592,7 +592,69 @@ pub fn has_non_opus_codec_signature(spectrum: &Map<String, Value>) -> bool {
         || has_confirmed_spectral_folding(spectrum)
 }
 
-fn opus_corroboration_flags(spectrum: &Map<String, Value>) -> (bool, bool, bool) {
+pub fn has_celt_opus_signature(spectrum: &Map<String, Value>) -> bool {
+    let family = get_str(spectrum, "mdct_lattice_family").unwrap_or("");
+    if get_bool(spectrum, "mdct_lattice_detected")
+        && (family == "CELT-960 (Opus)" || family.contains("Opus"))
+    {
+        return true;
+    }
+    get_f64_or(spectrum, "celt_lattice_snr", 0.0) >= 3.8
+}
+
+fn dsd_band_label(spectrum: &Map<String, Value>) -> &'static str {
+    match get_str(spectrum, "perfil_dsd") {
+        Some("dsd128_40_80k") => "40-80 kHz",
+        Some("scarlet_30k") => "23-40 kHz",
+        _ => "24-40 kHz",
+    }
+}
+
+fn format_comb_detail(forensic: &Map<String, Value>) -> String {
+    let step_opt = forensic.get("paso_reticula_mediano").filter(|v| !v.is_null());
+    let entropy_opt = forensic.get("lsb8_entropia_bits").filter(|v| !v.is_null());
+    let bins_int = forensic.get("lsb8_cajones_ocupados").and_then(|v| v.as_i64());
+    let has_partial_bins = bins_int.is_some_and(|b| b > 0 && b < 256);
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(step) = step_opt {
+        let step_s = fmt_py_value(Some(step), "");
+        if !step_s.is_empty() {
+            if has_partial_bins {
+                parts.push(format!("lattice step {step_s}"));
+            } else {
+                parts.push(format!("global lattice step {step_s} integers"));
+            }
+        }
+    }
+    if let Some(ent) = entropy_opt {
+        let ent_s = fmt_py_value(Some(ent), "");
+        if !ent_s.is_empty() {
+            parts.push(format!("entropy {ent_s} bits"));
+        }
+    }
+    if let Some(b) = bins_int.filter(|&b| b > 0 && b < 256) {
+        parts.push(format!("{b}/256 bins occupied"));
+    }
+    if parts.is_empty() {
+        "periodic LSB quantisation grid".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn is_contradictory_clean_note(note: &str) -> bool {
+    let low = note.to_lowercase();
+    low.starts_with("inconclusive 20.00 khz shelf")
+        || low.starts_with("stationary harmonic/tonal programme")
+        || low.starts_with("borderline high-res bandwidth")
+        || low.starts_with("acoustic or low-brightness mix")
+        || low.starts_with("genuine analogue/archival transfer")
+        || low.starts_with("genuine analogue high-res master")
+        || low.starts_with("genuine 24-bit")
+        || low.starts_with("genuine 32-bit")
+}
+
+pub fn opus_corroboration_flags(spectrum: &Map<String, Value>) -> (bool, bool, bool) {
     let opus_eligible = get_bool(spectrum, "sospecha_corte_opus_20k")
         && !(get_bool(spectrum, "es_transferencia_dsd")
             || get_bool(spectrum, "rolloff_analogico_genuino"));
@@ -754,8 +816,8 @@ pub fn calculate_score(
             } else if has_hires_upscale_proof {
                 ledger.penalize(
                     format!(
-                        "Likely upscaled from 44.1/48 kHz: declares {:.1} kHz \
-                         but its spectral ceiling sits at {:.1} kHz (below the CD band)",
+                        "Audible band truncated inside a {:.1} kHz high-res container: \
+                         spectral ceiling sits at {:.1} kHz (well below the CD band)",
                         (sr as f64) / 1000.0,
                         ceiling / 1000.0
                     ),
@@ -785,6 +847,7 @@ pub fn calculate_score(
 
         ledger.add_votes(0.0, 3.0);
         if sr > 48000 {
+            let fmt_lbl = if is_hires { "high-res" } else { "container" };
             if ceiling >= 23000.0 || hires_analog_or_dsd {
                 ledger.add_votes(3.0, 0.0);
             } else if hires_borderline_22k {
@@ -792,7 +855,7 @@ pub fn calculate_score(
             } else if has_hires_upscale_proof {
                 ledger.penalize(
                     format!(
-                        "No ultrasonic content for {:.1} kHz high-res: \
+                        "No ultrasonic content for {:.1} kHz {fmt_lbl}: \
                          spectral ceiling is {:.1} kHz (below the \
                          {:.2} kHz CD limit, so the declared \
                          {:.1} kHz band is not backed by content)",
@@ -810,7 +873,7 @@ pub fn calculate_score(
             } else {
                 ledger.penalize(
                     format!(
-                        "No verified ultrasonic content for {:.1} kHz high-res: \
+                        "No verified ultrasonic content for {:.1} kHz {fmt_lbl}: \
                          spectral ceiling sits at {:.1} kHz (below the \
                          {:.2} kHz CD limit, so the declared \
                          {:.1} kHz band is not backed by content; no brickwall \
@@ -870,9 +933,9 @@ pub fn calculate_score(
         } else {
             ledger.penalize(
                 format!(
-                    "Unexplained low spectral ceiling (the high band is destroyed): \
-                     spectral ceiling drops to {:.1} kHz \
-                     ({:.0}% of Nyquist of {nyq_txt})",
+                    "Unexplained low spectral ceiling: upper band drops off at \
+                     {:.1} kHz ({:.0}% of Nyquist of {nyq_txt}) with no acoustic \
+                     roll-off profile",
                     ceiling / 1000.0,
                     rel_ceiling * 100.0
                 ),
@@ -922,10 +985,11 @@ pub fn calculate_score(
             );
         }
         if get_bool(spectrum, "es_transferencia_dsd") {
-            ledger.note(
+            let dsd_band = dsd_band_label(spectrum);
+            ledger.note(format!(
                 "Genuine DSD/SACD transfer: characteristic ultrasonic \
-                 noise-shaping profile detected in 24-40 kHz",
-            );
+                 noise-shaping profile detected in {dsd_band}"
+            ));
         }
 
         // 3. Cut-off.
@@ -1070,7 +1134,7 @@ pub fn calculate_score(
             };
             ledger.penalize(
                 format!(
-                    "Lossy joint-stereo signature (MP3/AAC): Side channel (L-R) \
+                    "Lossy joint-stereo signature (e.g. MP3/AAC/Vorbis): Side channel (L-R) \
                      collapses at high frequencies (Mid-Side drop {:.1} dB{delta_part})",
                     clean_zero(get_f64_or(spectrum, "caida_side_agudos_db", 0.0))
                 ),
@@ -1124,8 +1188,8 @@ pub fn calculate_score(
             } else {
                 ledger.penalize(
                     format!(
-                        "Frame-adaptive lossy codec signature: instantaneous \
-                         cut-off jitters across frames (IQR {:.0} Hz)",
+                        "Mild frame-to-frame cut-off variation (advisory): instantaneous \
+                         cut-off shifts across frames (IQR {:.0} Hz)",
                         iqr
                     ),
                     0.20,
@@ -1160,9 +1224,9 @@ pub fn calculate_score(
                 .unwrap_or(0.0);
             ledger.penalize(
                 format!(
-                    "Lowpass-disabled lossy codec signature (MP3 sfb21): \
-                     intermittent spectral islands in 16-20.5 kHz \
-                     (P90-P10 gap {:.1} dB, {:.0}% of frames zeroed)",
+                    "Intermittent high-frequency spectral islands (16-20.5 kHz, \
+                     typical of lowpass-disabled MP3 sfb21): \
+                     P90-P10 gap {:.1} dB, {:.0}% of frames zeroed",
                     clean_zero(get_f64_or(spectrum, "brecha_p90_p10_agudos_db", 0.0)),
                     clean_zero(sfb_ratio * 100.0)
                 ),
@@ -1246,16 +1310,24 @@ pub fn calculate_score(
         }
 
         if get_bool(spectrum, "neural_vocoder_detected") {
-            ledger.penalize(
+            let spacing = clean_zero(get_f64_or(spectrum, "vocoder_comb_spacing_hz", 0.0));
+            let comb_z = clean_zero(get_f64_or(spectrum, "vocoder_hf_comb_z", 0.0));
+            let ph_diff = clean_zero(get_f64_or(spectrum, "vocoder_phase_coh_diff", 0.0));
+            let vocoder_msg = if ph_diff >= 0.12 {
                 format!(
                     "AI super-resolution / neural vocoder synthesis signature: \
-                     periodic high-frequency spectral comb ({:.1} Hz spacing, \
-                     Z = {:.1} sigma) with phase-locked upper band \
-                     (phase coherence delta +{:.2})",
-                    clean_zero(get_f64_or(spectrum, "vocoder_comb_spacing_hz", 0.0)),
-                    clean_zero(get_f64_or(spectrum, "vocoder_hf_comb_z", 0.0)),
-                    clean_zero(get_f64_or(spectrum, "vocoder_phase_coh_diff", 0.0))
-                ),
+                     periodic high-frequency spectral comb ({spacing:.1} Hz spacing, \
+                     Z = {comb_z:.1} sigma) with phase-locked upper band \
+                     (phase coherence delta +{ph_diff:.2})"
+                )
+            } else {
+                format!(
+                    "Neural audio codec synthesis signature: periodic high-frequency \
+                     harmonic comb ({spacing:.1} Hz spacing, Z = {comb_z:.1} sigma)"
+                )
+            };
+            ledger.penalize(
+                vocoder_msg,
                 0.55,
                 true,
                 Some(EvidenceFamily::FilterbankLattice),
@@ -1311,10 +1383,16 @@ pub fn calculate_score(
                         "Steep 20.00 kHz codec low-pass shelf \
                          ({drop_20k:.0} dB) corroborated by filterbank evidence"
                     )
-                } else {
+                } else if has_celt_opus_signature(spectrum) {
                     format!(
                         "Opus (libopus) fullband transcode signature: steep 20.00 kHz \
-                         shelf ({drop_20k:.0} dB) corroborated by codec evidence"
+                         shelf ({drop_20k:.0} dB) corroborated by CELT/codec evidence"
+                    )
+                } else {
+                    format!(
+                        "Steep 20.00 kHz codec low-pass shelf ({drop_20k:.0} dB, \
+                         consistent with fullband Opus/high-rate codec) corroborated \
+                         by codec evidence"
                     )
                 };
                 ledger.penalize(
@@ -1386,9 +1464,9 @@ pub fn calculate_score(
             } else if category == "far_cutoff" || rel_ceiling < 0.88 {
                 ledger.penalize(
                     format!(
-                        "Repackaged {bits}-bit container from a band-limited/lossy source: \
-                         declares {bits} bits at {:.1} kHz but high frequencies are \
-                         {cutoff_txt} (declared resolution is not backed by the content)",
+                        "Band-limited audio inside a {bits}-bit/{:.1} kHz container: \
+                         high frequencies are {cutoff_txt} \
+                         (declared format is not backed by spectral bandwidth)",
                         (sr as f64) / 1000.0
                     ),
                     0.25,
@@ -1407,9 +1485,9 @@ pub fn calculate_score(
                 if !(bits_clean && without_codec_nor_brickwall) {
                     ledger.penalize(
                         format!(
-                            "Repackaged {bits}-bit container from a band-limited/lossy source: \
-                             declares {bits} bits at {:.1} kHz but high frequencies are \
-                             {cutoff_txt} (declared resolution is not backed by the content)",
+                            "Band-limited audio inside a {bits}-bit/{:.1} kHz container: \
+                             high frequencies are {cutoff_txt} \
+                             (declared format is not backed by spectral bandwidth)",
                             (sr as f64) / 1000.0
                         ),
                         0.25,
@@ -1428,6 +1506,10 @@ pub fn calculate_score(
                 }
             }
         }
+    } else if let Some(err) = get_str(spectrum, "error").filter(|s| !s.trim().is_empty()) {
+        ledger.note(format!(
+            "Spectral analysis skipped: {err} (no authenticity verdict can be issued)"
+        ));
     }
 
     // 6. LSB utilisation: it ONLY penalises (Block 4).
@@ -1439,11 +1521,20 @@ pub fn calculate_score(
         if lsbs == Some("empty") {
             let frac_s = fmt_py_value(bdi.get("fraccion_16bit_grid"), "?");
             let eff_s = fmt_py_value(bdi.get("resolucion_efectiva_bits"), "?");
+            let eff_lt_16 = bdi
+                .get("resolucion_efectiva_bits")
+                .and_then(|v| v.as_f64())
+                .is_some_and(|e| e < 16.0);
             if get_bool(forensic, "es_padded_16_en_24") {
                 let tz_s = fmt_py_value(forensic.get("trailing_zeros_lsb"), "8");
+                let src_lbl = if eff_lt_16 {
+                    "Lower-bit-depth audio"
+                } else {
+                    "16-bit audio"
+                };
                 ledger.penalize(
                     format!(
-                        "16-bit audio zero-padded inside a {bits}-bit container \
+                        "{src_lbl} zero-padded inside a {bits}-bit container \
                          (LSBs are empty: {frac_s}% of samples \
                          on the 16-bit grid, {tz_s} \
                          trailing zero bits; effective resolution \
@@ -1490,9 +1581,8 @@ pub fn calculate_score(
             let eff_s = fmt_py_value(bdi.get("resolucion_efectiva_bits"), "?");
             ledger.penalize(
                 format!(
-                    "Bit-depth upscale with later processing: LSBs partially inactive \
-                     ({frac_s}% on the 16-bit grid; \
-                     effective resolution ~{eff_s} bits \
+                    "Partially inactive LSBs (advisory): {frac_s}% of samples align \
+                     with the 16-bit grid (effective resolution ~{eff_s} bits \
                      in a {bits}-bit container)"
                 ),
                 0.15,
@@ -1509,9 +1599,18 @@ pub fn calculate_score(
         // Native-integer audit (zero padding and quantisation comb).
         if get_bool(forensic, "es_padded_16_en_24") && lsbs != Some("empty") {
             let tz_s = fmt_py_value(forensic.get("trailing_zeros_lsb"), "8");
+            let eff_lt_16 = bdi
+                .get("resolucion_efectiva_bits")
+                .and_then(|v| v.as_f64())
+                .is_some_and(|e| e < 16.0);
+            let src_lbl = if eff_lt_16 {
+                "Lower-bit-depth audio"
+            } else {
+                "16-bit audio"
+            };
             ledger.penalize(
                 format!(
-                    "16-bit audio zero-padded inside a {bits}-bit container \
+                    "{src_lbl} zero-padded inside a {bits}-bit container \
                      (the lowest {tz_s} bits are always \
                      zero across the whole file)"
                 ),
@@ -1523,15 +1622,7 @@ pub fn calculate_score(
             );
         }
         if get_bool(forensic, "es_24bit_escalado_en_peine") {
-            let step_s = fmt_py_value(forensic.get("paso_reticula_mediano"), "None");
-            let bins_int = forensic.get("lsb8_cajones_ocupados").and_then(|v| v.as_i64());
-            let entropy_s = fmt_py_value(forensic.get("lsb8_entropia_bits"), "None");
-            let comb_detail = match bins_int {
-                Some(b) if b > 0 && b < 256 => {
-                    format!("lattice step {step_s}, entropy {entropy_s} bits, {b}/256 bins occupied")
-                }
-                _ => format!("global lattice step {step_s} integers"),
-            };
+            let comb_detail = format_comb_detail(forensic);
             ledger.penalize(
                 format!(
                     "16-bit source gain-scaled into a {bits}-bit container \
@@ -1652,7 +1743,6 @@ const COHERENCE_FORBIDDEN_SPEC_KEYS: &[&str] = &[
     "modulacion_psicoacustica_20k",
     "mdct_lattice_detected",
     "neural_vocoder_detected",
-    "spectral_folding_detected",
     "noise_shaped_16_in_24",
 ];
 
@@ -1687,6 +1777,9 @@ pub fn deserves_album_coherence(result: &Map<String, Value>) -> bool {
         if get_bool(spectrum, key) {
             return false;
         }
+    }
+    if has_confirmed_spectral_folding(spectrum) {
+        return false;
     }
     let dark_sparse_iqr_ok = allows_dark_sparse_iqr_rescue(sr, spectrum, md5_state);
     if get_f64_or(spectrum, "iqr_corte_hz", 0.0) > 550.0 && !dark_sparse_iqr_ok {
@@ -1772,10 +1865,15 @@ pub fn deserves_album_coherence(result: &Map<String, Value>) -> bool {
         if allowed.iter().any(|t| low.contains(t)) {
             continue;
         }
-        if allow_24b_dark_vhs && low.contains("not backed by the content") {
+        if allow_24b_dark_vhs
+            && (low.contains("not backed by the content")
+                || low.contains("not backed by spectral bandwidth"))
+        {
             continue;
         }
-        if dark_sparse_iqr_ok && low.contains("cut-off jitters") {
+        if dark_sparse_iqr_ok
+            && (low.contains("cut-off jitters") || low.contains("cut-off shifts"))
+        {
             continue;
         }
         return false;
@@ -1979,6 +2077,9 @@ fn is_clean_batch_track(result: &Map<String, Value>) -> bool {
         if get_bool(spectrum, key) {
             return false;
         }
+    }
+    if has_confirmed_spectral_folding(spectrum) {
+        return false;
     }
     let bdi = get_obj(result, "bdi").unwrap_or(&empty);
     let forensic = get_obj(bdi, "forense_bits").unwrap_or(&empty);
@@ -2282,7 +2383,7 @@ fn evaluate_album_quorum(valid_tracks: &[(usize, &Map<String, Value>)]) -> Quoru
     } else if neural_count * 2 >= lattice_ref.len() {
         Some("neural vocoder/BWE".to_string())
     } else {
-        Some("20 kHz lossy/Opus".to_string())
+        Some("20 kHz lossy codec".to_string())
     };
 
     let mut lossy_candidates = Vec::new();
@@ -2415,19 +2516,33 @@ pub fn apply_album_coherence(results: &mut [Value]) -> usize {
                         continue;
                     };
                     let old_score = get_f64_or(r, "score", 0.0);
-                    let old_problems = get_str_list(r, "problemas");
+                    let had_old_problems = !get_str_list(r, "problemas").is_empty();
                     let mut notes = get_str_list(r, "notes");
-                    for item in old_problems {
-                        if !notes.contains(&item) {
-                            notes.push(item);
+                    if had_old_problems {
+                        let pre_note = {
+                            let empty = Map::new();
+                            let spec = get_obj(r, "esp").unwrap_or(&empty);
+                            let ceiling = get_f64_or(spec, "techo_hz", 0.0);
+                            if ceiling > 0.0 {
+                                let rel = get_f64_opt(spec, "techo_rel_nyquist")
+                                    .map(|v| format!(" ({:.0}% of Nyquist)", clean_zero(v * 100.0)))
+                                    .unwrap_or_default();
+                                format!(
+                                    "Pre-coherence observation: low spectral ceiling at {:.1} kHz{rel} \
+                                     — cleared by lossless album quorum",
+                                    ceiling / 1000.0
+                                )
+                            } else {
+                                "Pre-coherence spectral/container observation cleared by lossless album quorum"
+                                    .to_string()
+                            }
+                        };
+                        if !notes.contains(&pre_note) {
+                            notes.push(pre_note);
                         }
                     }
                     if !notes.iter().any(|n| n == ALBUM_COHERENCE_NOTE) {
                         notes.push(ALBUM_COHERENCE_NOTE.to_string());
-                    }
-                    let mut evid = get_str_list(r, "evidencias_forenses");
-                    if !evid.iter().any(|e| e == ALBUM_COHERENCE_NOTE) {
-                        evid.push(ALBUM_COHERENCE_NOTE.to_string());
                     }
                     r.insert(
                         "veredicto".to_string(),
@@ -2441,7 +2556,6 @@ pub fn apply_album_coherence(results: &mut [Value]) -> usize {
                         }
                     }
                     r.insert("notes".to_string(), json!(notes));
-                    r.insert("evidencias_forenses".to_string(), json!(evid));
                     r.insert("coherencia_album".to_string(), json!(true));
                     r.insert(
                         "album_coherence_note".to_string(),
@@ -2451,6 +2565,8 @@ pub fn apply_album_coherence(results: &mut [Value]) -> usize {
                         "album_coherence_action".to_string(),
                         json!(AlbumCoherenceAction::RescuedLossless.as_str()),
                     );
+                    let evid = forensic_evidence(r);
+                    r.insert("evidencias_forenses".to_string(), json!(evid));
                     updated += 1;
                 }
             }
@@ -2483,8 +2599,10 @@ pub fn apply_album_coherence(results: &mut [Value]) -> usize {
                     let old_score = get_f64_or(r, "score", 0.0);
                     let mut problems = get_str_list(r, "problemas");
                     problems.push(note.clone());
-                    let mut evid = get_str_list(r, "evidencias_forenses");
-                    evid.push(note.clone());
+                    let notes: Vec<String> = get_str_list(r, "notes")
+                        .into_iter()
+                        .filter(|n| !is_contradictory_clean_note(n))
+                        .collect();
 
                     r.insert(
                         "veredicto".to_string(),
@@ -2492,25 +2610,27 @@ pub fn apply_album_coherence(results: &mut [Value]) -> usize {
                     );
                     r.insert("score".to_string(), json!(old_score.min(0.35)));
                     r.insert("problemas".to_string(), json!(problems));
+                    r.insert("notes".to_string(), json!(notes));
                     if let Some(Value::Object(esp)) = r.get_mut("esp") {
                         let mut codes = get_str_list(esp, "finding_codes");
                         codes.push(FindingCode::HiresNoUltrasonic.as_str().to_string());
                         esp.insert("finding_codes".to_string(), json!(codes));
                     }
-                    r.insert("evidencias_forenses".to_string(), json!(evid));
                     r.insert("coherencia_album".to_string(), json!(true));
                     r.insert("album_coherence_note".to_string(), json!(note));
                     r.insert(
                         "album_coherence_action".to_string(),
                         json!(AlbumCoherenceAction::ConvictedHiresUpscale.as_str()),
                     );
+                    let evid = forensic_evidence(r);
+                    r.insert("evidencias_forenses".to_string(), json!(evid));
                     updated += 1;
                 }
             }
             AlbumQuorumKind::LossyCodec => {
                 let dominant_family = decision
                     .dominant_family
-                    .unwrap_or_else(|| "20 kHz lossy/Opus".to_string());
+                    .unwrap_or_else(|| "20 kHz lossy codec".to_string());
                 for idx in decision.candidate_indices {
                     let Some(r) = results[idx].as_object_mut() else {
                         continue;
@@ -2544,8 +2664,10 @@ pub fn apply_album_coherence(results: &mut [Value]) -> usize {
                     let old_score = get_f64_or(r, "score", 0.0);
                     let mut problems = get_str_list(r, "problemas");
                     problems.push(note.clone());
-                    let mut evid = get_str_list(r, "evidencias_forenses");
-                    evid.push(note.clone());
+                    let notes: Vec<String> = get_str_list(r, "notes")
+                        .into_iter()
+                        .filter(|n| !is_contradictory_clean_note(n))
+                        .collect();
 
                     r.insert(
                         "veredicto".to_string(),
@@ -2553,18 +2675,20 @@ pub fn apply_album_coherence(results: &mut [Value]) -> usize {
                     );
                     r.insert("score".to_string(), json!(old_score.min(0.35)));
                     r.insert("problemas".to_string(), json!(problems));
+                    r.insert("notes".to_string(), json!(notes));
                     if let Some(Value::Object(esp)) = r.get_mut("esp") {
                         let mut codes = get_str_list(esp, "finding_codes");
                         codes.push(FindingCode::AlbumLossyConsistency.as_str().to_string());
                         esp.insert("finding_codes".to_string(), json!(codes));
                     }
-                    r.insert("evidencias_forenses".to_string(), json!(evid));
                     r.insert("coherencia_album".to_string(), json!(true));
                     r.insert("album_coherence_note".to_string(), json!(note));
                     r.insert(
                         "album_coherence_action".to_string(),
                         json!(AlbumCoherenceAction::ConvictedLossy.as_str()),
                     );
+                    let evid = forensic_evidence(r);
+                    r.insert("evidencias_forenses".to_string(), json!(evid));
                     updated += 1;
                 }
             }
@@ -2583,8 +2707,23 @@ pub fn forensic_evidence(result: &Map<String, Value>) -> Vec<String> {
     let bdi = get_obj(result, "bdi").unwrap_or(&empty);
     let mut evidence = Vec::new();
     if get_bool(spectrum, "error") {
+        if let Some(err) = get_str(spectrum, "error").filter(|s| !s.trim().is_empty()) {
+            evidence.push(format!(
+                "Spectral analysis skipped: {err} (no authenticity verdict can be issued)"
+            ));
+        }
+        if get_obj(result, "md5").and_then(|m| get_str(m, "estado")) == Some("match") {
+            evidence.push("STREAMINFO MD5 verified (match)".to_string());
+        }
         return evidence;
     }
+
+    let verdict_str = get_str(result, "veredicto").unwrap_or("");
+    let coherence_action = get_str(result, "album_coherence_action").unwrap_or("");
+    let rescued_by_album = coherence_action == AlbumCoherenceAction::RescuedLossless.as_str();
+    let convicted_lossy_by_album =
+        coherence_action == AlbumCoherenceAction::ConvictedLossy.as_str();
+    let is_good_verdict = matches!(verdict_str, "GENUINE LOSSLESS" | "PROBABLY LOSSLESS");
 
     if let Some(ceiling) = get_f64_opt(spectrum, "techo_hz") {
         if ceiling > 0.0 {
@@ -2608,13 +2747,14 @@ pub fn forensic_evidence(result: &Map<String, Value>) -> Vec<String> {
         ));
     }
     if get_bool(spectrum, "es_transferencia_dsd") {
-        evidence.push("DSD/SACD noise-shaping profile in 24-40 kHz".to_string());
+        let dsd_band = dsd_band_label(spectrum);
+        evidence.push(format!("DSD/SACD noise-shaping profile in {dsd_band}"));
     } else if get_bool(spectrum, "rolloff_analogico_genuino") {
         evidence.push("Analogue high-res roll-off with a continuous ultrasonic floor".to_string());
     } else if get_bool(spectrum, "rolloff_banda_limitada_genuina") {
         evidence.push("Genuine analogue/archival high-frequency roll-off".to_string());
     }
-    if get_bool(spectrum, "es_estacionario") {
+    if get_bool(spectrum, "es_estacionario") && is_good_verdict {
         evidence.push("Stationary harmonic/tonal programme (sustained drone/synth guard)".to_string());
     }
     if get_bool(spectrum, "sospecha_joint_stereo") {
@@ -2640,7 +2780,9 @@ pub fn forensic_evidence(result: &Map<String, Value>) -> Vec<String> {
         evidence.push("Dual-mono: left and right carry the same programme".to_string());
     }
     let iqr = get_f64_or(spectrum, "iqr_corte_hz", 0.0);
-    if iqr > 550.0 {
+    let (iqr_suppressed_by_opus, opus_other_corroboration, opus_sub_lattice) =
+        opus_corroboration_flags(spectrum);
+    if iqr > 550.0 && !iqr_suppressed_by_opus && !rescued_by_album {
         evidence.push(format!("Instantaneous cut-off jitter: IQR {:.0} Hz", iqr));
     }
     let holes_ratio = get_f64_or(spectrum, "ratio_huecos_mdct", 0.0);
@@ -2650,15 +2792,28 @@ pub fn forensic_evidence(result: &Map<String, Value>) -> Vec<String> {
             holes_ratio * 100.0
         ));
     }
-    if get_bool(spectrum, "sospecha_corte_opus_20k") {
+    if get_bool(spectrum, "sospecha_corte_opus_20k")
+        && !(get_bool(spectrum, "es_transferencia_dsd")
+            || get_bool(spectrum, "rolloff_analogico_genuino"))
+    {
         let drop_20k = clean_zero(get_f64_or(spectrum, "caida_opus_20k_db", 0.0));
-        if has_non_opus_codec_signature(spectrum) {
+        let corroborated_20k =
+            opus_other_corroboration || opus_sub_lattice || convicted_lossy_by_album;
+        if !corroborated_20k {
+            evidence.push(format!(
+                "20.00 kHz shelf ({drop_20k:.0} dB): inconclusive (consistent with libopus or mastering low-pass)"
+            ));
+        } else if has_non_opus_codec_signature(spectrum) {
             evidence.push(format!(
                 "20.00 kHz cliff ({drop_20k:.0} dB): steep codec low-pass shelf"
             ));
-        } else {
+        } else if has_celt_opus_signature(spectrum) {
             evidence.push(format!(
                 "20.00 kHz cliff ({drop_20k:.0} dB): libopus fullband signature"
+            ));
+        } else {
+            evidence.push(format!(
+                "20.00 kHz cliff ({drop_20k:.0} dB): steep codec low-pass shelf (consistent with fullband Opus/high-rate codec)"
             ));
         }
     }
@@ -2674,21 +2829,24 @@ pub fn forensic_evidence(result: &Map<String, Value>) -> Vec<String> {
             clean_zero(get_f64_or(spectrum, "brecha_p90_p10_agudos_db", 0.0))
         ));
     }
-    if get_bool(spectrum, "sospecha_excitador_armonico") {
+    let has_exciter = get_bool(spectrum, "sospecha_excitador_armonico");
+    let has_sbr = get_bool(spectrum, "sbr_qmf_detectado");
+    if has_exciter {
         evidence.push(format!(
             "Harmonic exciter / SBR signature: r = {:.2}, {:.1} dB notch",
             clean_zero(get_f64_or(spectrum, "corr_env_excitador", 0.0)),
             clean_zero(get_f64_or(spectrum, "muesca_excitador_db", 0.0))
         ));
-    }
-    if get_bool(spectrum, "sbr_qmf_detectado") {
+    } else if has_sbr {
         evidence.push(format!(
             "Seamless QMF subband replication (HE-AAC SBR): r = {:.2}, Z = {:.1} sigma",
             clean_zero(get_f64_or(spectrum, "sbr_qmf_correlacion", 0.0)),
             clean_zero(get_f64_or(spectrum, "sbr_qmf_z", 0.0))
         ));
     }
-    if get_bool(spectrum, "modulacion_psicoacustica_20k") {
+    if get_bool(spectrum, "modulacion_psicoacustica_20k")
+        && !(get_bool(spectrum, "sospecha_corte_opus_20k") && iqr > 550.0)
+    {
         evidence.push(format!(
             "Upper-band psychoacoustic modulation (>20 kHz): {:.1} dB median drop, {:.1} dB P95-P05 spread",
             clean_zero(get_f64_or(spectrum, "caida_modulacion_20k_db", 0.0)),
@@ -2705,21 +2863,27 @@ pub fn forensic_evidence(result: &Map<String, Value>) -> Vec<String> {
         ));
     }
     if get_bool(spectrum, "neural_vocoder_detected") {
-        evidence.push(format!(
-            "Neural vocoder synthesis comb ({:.1} Hz, Z = {:.1} sigma, phase coherence +{:.2})",
-            clean_zero(get_f64_or(spectrum, "vocoder_comb_spacing_hz", 0.0)),
-            clean_zero(get_f64_or(spectrum, "vocoder_hf_comb_z", 0.0)),
-            clean_zero(get_f64_or(spectrum, "vocoder_phase_coh_diff", 0.0))
-        ));
+        let spacing = clean_zero(get_f64_or(spectrum, "vocoder_comb_spacing_hz", 0.0));
+        let comb_z = clean_zero(get_f64_or(spectrum, "vocoder_hf_comb_z", 0.0));
+        let ph_diff = clean_zero(get_f64_or(spectrum, "vocoder_phase_coh_diff", 0.0));
+        if ph_diff >= 0.12 {
+            evidence.push(format!(
+                "Neural vocoder synthesis comb ({spacing:.1} Hz, Z = {comb_z:.1} sigma, phase coherence +{ph_diff:.2})"
+            ));
+        } else {
+            evidence.push(format!(
+                "Neural audio codec harmonic comb ({spacing:.1} Hz, Z = {comb_z:.1} sigma)"
+            ));
+        }
     }
-    if has_confirmed_spectral_folding(spectrum) {
+    if has_confirmed_spectral_folding(spectrum) && !has_sbr && !has_exciter {
         evidence.push(format!(
             "Time-domain spectral folding BWE around {:.2} kHz (r = {:.2}, Z = {:.1} sigma)",
             clean_zero(get_f64_or(spectrum, "spectral_folding_pivot_hz", 0.0) / 1000.0),
             clean_zero(get_f64_or(spectrum, "spectral_folding_corr", 0.0)),
             clean_zero(get_f64_or(spectrum, "spectral_folding_z", 0.0))
         ));
-    } else if is_sub_ceiling_acoustic_folding(spectrum) {
+    } else if is_sub_ceiling_acoustic_folding(spectrum) && !has_sbr && !has_exciter {
         evidence.push(format!(
             "Sub-ceiling spectral mirroring around {:.2} kHz (r = {:.2}, Z = {:.1} sigma; studio effect on acoustic roll-off)",
             clean_zero(get_f64_or(spectrum, "spectral_folding_pivot_hz", 0.0) / 1000.0),
@@ -2733,33 +2897,44 @@ pub fn forensic_evidence(result: &Map<String, Value>) -> Vec<String> {
         .map(|m| get_i64_or(m, "bits_per_sample", 24))
         .filter(|&b| b != 0)
         .unwrap_or(24);
-    if get_bool(forensic, "es_padded_16_en_24") {
+    let lsbs_state = get_str(bdi, "lsbs");
+    let padded_flag = get_bool(forensic, "es_padded_16_en_24");
+    let comb_flag = get_bool(forensic, "es_24bit_escalado_en_peine");
+    let dither_flag = get_bool(forensic, "es_16bit_dither_en_24");
+    if padded_flag {
+        let eff_lt_16 = bdi
+            .get("resolucion_efectiva_bits")
+            .and_then(|v| v.as_f64())
+            .is_some_and(|e| e < 16.0);
+        let src_lbl = if eff_lt_16 {
+            "Lower-bit-depth content"
+        } else {
+            "16-bit content"
+        };
         evidence.push(format!(
-            "16-bit content zero-padded into a {bits_container}-bit container"
+            "{src_lbl} zero-padded into a {bits_container}-bit container"
         ));
     }
-    if get_bool(forensic, "es_24bit_escalado_en_peine") {
-        let step_s = fmt_py_value(forensic.get("paso_reticula_mediano"), "None");
-        let bins_int = forensic.get("lsb8_cajones_ocupados").and_then(|v| v.as_i64());
-        let entropy_s = fmt_py_value(forensic.get("lsb8_entropia_bits"), "None");
-        match bins_int {
-            Some(b) if b > 0 && b < 256 => evidence.push(format!(
-                "{bits_container}-bit quantisation comb: lattice step {step_s}, \
-                 entropy {entropy_s} bits, {b}/256 bins"
-            )),
-            _ => evidence.push(format!(
-                "{bits_container}-bit quantisation comb: global lattice step {step_s} integers"
-            )),
-        }
+    if comb_flag {
+        let comb_detail = format_comb_detail(forensic);
+        evidence.push(format!(
+            "{bits_container}-bit quantisation comb: {comb_detail}"
+        ));
     }
-    if get_bool(forensic, "es_16bit_dither_en_24") {
+    if dither_flag {
         let occ = clean_zero(get_f64_or(forensic, "lsb8_ocupacion_interior", 0.0) * 100.0);
         evidence.push(format!(
             "16-bit grid with boundary micro-dither in {bits_container}-bit \
              (interior LSB8 occupancy {occ:.2}%)"
         ));
     }
-    if get_bool(spectrum, "noise_shaped_16_in_24") {
+    if get_bool(spectrum, "noise_shaped_16_in_24")
+        && get_bool(bdi, "aplica")
+        && lsbs_state != Some("empty")
+        && !padded_flag
+        && !comb_flag
+        && !dither_flag
+    {
         let floor_txt = match get_f64_opt(spectrum, "quiet_hf_floor_dbfs") {
             Some(fq) => format!("{:.1} dBFS", clean_zero(fq)),
             None => "elevated".to_string(),
