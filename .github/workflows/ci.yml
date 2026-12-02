@@ -3,7 +3,21 @@ name: CI
 on:
   push:
     branches: [main, v4-rust]
+    paths-ignore:
+      - "README.md"
+      - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
+      - "AGENTS.md"
+      - "LICENSE"
+      - "docs/**"
   pull_request:
+    paths-ignore:
+      - "README.md"
+      - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
+      - "AGENTS.md"
+      - "LICENSE"
+      - "docs/**"
   workflow_dispatch:
 
 permissions:
@@ -17,6 +31,7 @@ jobs:
   rust-workspace:
     name: ${{ matrix.os }} · Rust Test & Clippy
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
