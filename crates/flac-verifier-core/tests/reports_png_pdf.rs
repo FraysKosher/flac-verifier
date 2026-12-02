@@ -375,8 +375,8 @@ fn pdf_14_strict_spec_xref_flate_streams_escaping_unicode_and_pagination() {
     assert!(aborted.ruta.is_none());
 }
 
-fn decompress_all_pdf_text_streams(pdf_bytes: &[u8]) -> String {
-    let mut all_text = String::new();
+fn extract_pdf_tj_strings(pdf_bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
     let mut pos = 0usize;
     while let Some(st_rel) = pdf_bytes[pos..].windows(7).position(|w| w == b"stream\n") {
         let stream_start = pos + st_rel + 7;
@@ -393,13 +393,73 @@ fn decompress_all_pdf_text_streams(pdf_bytes: &[u8]) -> String {
             .is_ok()
         {
             if let Ok(text) = String::from_utf8(decompressed) {
-                all_text.push_str(&text);
-                all_text.push('\n');
+                let bytes = text.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if bytes[i] == b'(' {
+                        i += 1;
+                        let mut depth = 1usize;
+                        let mut escaped = false;
+                        let mut lit = String::new();
+                        while i < bytes.len() && depth > 0 {
+                            let b = bytes[i];
+                            i += 1;
+                            if escaped {
+                                lit.push(b as char);
+                                escaped = false;
+                                continue;
+                            }
+                            match b {
+                                b'\\' => escaped = true,
+                                b'(' => {
+                                    depth += 1;
+                                    lit.push('(');
+                                }
+                                b')' => {
+                                    depth -= 1;
+                                    if depth > 0 {
+                                        lit.push(')');
+                                    }
+                                }
+                                _ => lit.push(b as char),
+                            }
+                        }
+                        // Confirm this literal string belongs to a `Tj` operator.
+                        let rest = bytes.get(i..).unwrap_or(&[]);
+                        let trimmed = rest
+                            .iter()
+                            .position(|b| !b.is_ascii_whitespace())
+                            .and_then(|pos| rest.get(pos..))
+                            .unwrap_or(&[]);
+                        if trimmed.starts_with(b"Tj") {
+                            out.push(lit);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
             }
         }
         pos = stream_end + 10;
     }
-    all_text
+    out
+}
+
+/// Checks whether a PDF's rendered `Tj` text contains `needle`, resilient to
+/// PDF line-wrapping across both whitespace and long space-less path segments.
+fn pdf_contains_text(pdf_bytes: &[u8], needle: &str) -> bool {
+    let chunks = extract_pdf_tj_strings(pdf_bytes);
+    let spaced = chunks.join(" ");
+    if spaced.contains(needle) {
+        return true;
+    }
+    let compact_haystack: String = chunks
+        .iter()
+        .flat_map(|s| s.chars())
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let compact_needle: String = needle.chars().filter(|c| !c.is_whitespace()).collect();
+    compact_haystack.contains(&compact_needle)
 }
 
 #[test]
@@ -408,7 +468,7 @@ fn pdf_and_export_path_privacy_toggles_omit_drive_paths_and_folder_names() {
     let album_dir = dir
         .path()
         .join("SecretUser")
-        .join("PrivateMusic")
+        .join("PrivateMusicArchiveLongSegment")
         .join("Visible Album Folder");
     fs::create_dir_all(&album_dir).unwrap();
 
@@ -436,10 +496,19 @@ fn pdf_and_export_path_privacy_toggles_omit_drive_paths_and_folder_names() {
     let out_default = dir.path().join("out_default");
     let res_default = generate_pdf_report(&album_dir, &tracks, Some(&out_default), |_| None);
     assert!(res_default.ok, "{:?}", res_default.error);
-    let txt_default = decompress_all_pdf_text_streams(&fs::read(res_default.ruta.unwrap()).unwrap());
-    assert!(txt_default.contains("Visible Album Folder"), "default PDF should keep album folder name");
-    assert!(!txt_default.contains("SecretUser"), "default PDF must omit parent user/drive path");
-    assert!(!txt_default.contains("PrivateMusic"), "default PDF must omit ancestor folders");
+    let bytes_default = fs::read(res_default.ruta.unwrap()).unwrap();
+    assert!(
+        pdf_contains_text(&bytes_default, "Visible Album Folder"),
+        "default PDF should keep album folder name"
+    );
+    assert!(
+        !pdf_contains_text(&bytes_default, "SecretUser"),
+        "default PDF must omit parent user/drive path"
+    );
+    assert!(
+        !pdf_contains_text(&bytes_default, "PrivateMusicArchiveLongSegment"),
+        "default PDF must omit ancestor folders"
+    );
 
     // 2. Folder names OFF (`include_folder_names: false`):
     //    hides the folder name too and falls back to the album tag instead of disk folder name.
@@ -455,13 +524,22 @@ fn pdf_and_export_path_privacy_toggles_omit_drive_paths_and_folder_names() {
         |_| None,
     );
     assert!(res_nofolder.ok, "{:?}", res_nofolder.error);
-    let txt_nofolder = decompress_all_pdf_text_streams(&fs::read(res_nofolder.ruta.unwrap()).unwrap());
-    assert!(!txt_nofolder.contains("Visible Album Folder"), "folder name must be hidden when toggled off");
-    assert!(!txt_nofolder.contains("SecretUser"), "drive/user path must remain hidden");
-    assert!(txt_nofolder.contains("Tagged Album Title"), "album tag should be used when folder names are off");
+    let bytes_nofolder = fs::read(res_nofolder.ruta.unwrap()).unwrap();
+    assert!(
+        !pdf_contains_text(&bytes_nofolder, "Visible Album Folder"),
+        "folder name must be hidden when toggled off"
+    );
+    assert!(
+        !pdf_contains_text(&bytes_nofolder, "SecretUser"),
+        "drive/user path must remain hidden"
+    );
+    assert!(
+        pdf_contains_text(&bytes_nofolder, "Tagged Album Title"),
+        "album tag should be used when folder names are off"
+    );
 
     // 3. Drive path ON (`include_drive_path: true, include_folder_names: true`):
-    //    preserves full local path for users who explicitly opt in.
+    //    preserves full local path for users who explicitly opt in (even across PDF line wraps).
     let out_full = dir.path().join("out_full");
     let res_full = generate_pdf_report_with_options(
         &album_dir,
@@ -474,8 +552,13 @@ fn pdf_and_export_path_privacy_toggles_omit_drive_paths_and_folder_names() {
         |_| None,
     );
     assert!(res_full.ok, "{:?}", res_full.error);
-    let txt_full = decompress_all_pdf_text_streams(&fs::read(res_full.ruta.unwrap()).unwrap());
-    assert!(txt_full.contains("SecretUser") && txt_full.contains("Visible Album Folder"));
+    let bytes_full = fs::read(res_full.ruta.unwrap()).unwrap();
+    assert!(
+        pdf_contains_text(&bytes_full, "SecretUser")
+            && pdf_contains_text(&bytes_full, "PrivateMusicArchiveLongSegment")
+            && pdf_contains_text(&bytes_full, "Visible Album Folder"),
+        "full-path PDF should preserve parent segments and folder name across line wraps"
+    );
 
     // 4. Shared export path sanitizer handles Windows, UNC, POSIX, and Unicode safely.
     let priv_default = PathPrivacyOptions::default();
