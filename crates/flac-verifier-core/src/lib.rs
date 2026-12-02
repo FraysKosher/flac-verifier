@@ -49,8 +49,8 @@ use crate::model::{ForensicBitsReport, Md5Status};
 use crate::spectral::{SpectralAccumulator, SpectralMode};
 use crate::verdict::finalize_track_verdict;
 
-pub const ENGINE_VERSION: &str = "17.3";
-pub const RUST_PORT_PHASE: &str = "phase5c-engine-17.3-native+wasm32+desktop+pdf+updater";
+pub const ENGINE_VERSION: &str = "17.4";
+pub const RUST_PORT_PHASE: &str = "phase5d-engine-17.4-native+wasm32+desktop+pdf+updater";
 
 #[cfg(not(target_arch = "wasm32"))]
 fn make_error(
@@ -327,7 +327,7 @@ fn analyze_stream_metrics<R: Read + Seek>(
             || flag("modulacion_psicoacustica_20k")
             || flag("mdct_lattice_detected")
             || flag("neural_vocoder_detected")
-            || flag("spectral_folding_detected")
+            || verdict::has_confirmed_spectral_folding(&esp)
             || esp.get("iqr_corte_hz").and_then(|v| v.as_f64()).unwrap_or(0.0) > 1800.0
             || esp.get("ratio_huecos_mdct").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.10;
 

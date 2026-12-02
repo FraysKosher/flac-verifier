@@ -311,3 +311,78 @@ fn spectral_modes_and_deterministic_golden_snapshot() {
     assert_eq!(r_center["veredicto"], "GENUINE LOSSLESS");
     assert_eq!(r_secs["veredicto"], "GENUINE LOSSLESS");
 }
+
+#[test]
+fn issue26_multiblock_folding_rejects_localized_effect_but_catches_global_attack_and_reads_album_tag() {
+    let sr = 44100u32;
+    let sr_f = sr as f64;
+
+    // Helper generating `seconds` of non-stationary stereo music with strong 2D
+    // spectral folding around `pivot` layered over a dynamic wideband musical bed
+    // (dynamic phrase envelope > 20 dB so `std_env >= 5.5 dB` and `es_estacionario == false`).
+    let make_folded_stereo = |seconds: f64, pivot: f64, seed: u64| -> Vec<f64> {
+        let base = gen_clean_stereo_program(sr, seconds, seed);
+        let n_frames = base.len() / 2;
+        let fold_freqs = [6800.0, 7350.0, 7910.0, 8480.0, 9020.0, 9450.0];
+        let mut out = Vec::with_capacity(base.len());
+        for i in 0..n_frames {
+            let t = (i as f64) / sr_f;
+            // Realistic musical phrase dynamics (quiet vs loud beats -> ~24 dB swing)
+            let beat = (t * 1.4).fract();
+            let phrase_env = if beat < 0.55 {
+                0.15 + 0.85 * (PI * beat / 0.55).sin()
+            } else {
+                0.04
+            };
+            let mut hi = 0.0;
+            for (idx, &f) in fold_freqs.iter().enumerate() {
+                let am = 0.5 + 0.5 * (2.0 * PI * (2.7 + (idx as f64) * 1.9) * t + (idx as f64) * 0.7).sin();
+                let fm = 25.0 * (2.0 * PI * (1.5 + (idx as f64) * 0.5) * t).sin();
+                hi += 0.14 * am * (2.0 * PI * (f + fm) * t).sin();
+                let f_mir = 2.0 * pivot - (f + fm);
+                hi += 0.10 * am * (2.0 * PI * f_mir * t).sin();
+            }
+            out.push(((base[i * 2] * 0.35 + hi) * phrase_env).clamp(-0.98, 0.98));
+            out.push(((base[i * 2 + 1] * 0.35 + hi * 0.94) * phrase_env).clamp(-0.98, 0.98));
+        }
+        out
+    };
+
+    // 1. Global multi-block folding attack (~10s -> 3+ active blocks >= 32768 frames):
+    //    MUST still trigger `spectral_folding_detected = true` and `PROBABLE UPSCALE`
+    //    AND extract `meta.album_tag` from Vorbis comments in memory.
+    let global_st = make_folded_stereo(10.0, 10000.0, 2601);
+    let mut opts_global = FlacEncodeOptions::new(sr, 2, 16);
+    opts_global
+        .vorbis_comments
+        .push(("ALBUM".to_string(), "Synthetic BWE Album".to_string()));
+    let global_bytes = encode_flac_f64(&global_st, &opts_global);
+    let global_res = analyze_flac_bytes(&global_bytes, "global_bwe.flac", SpectralMode::Full, None);
+    assert_eq!(global_res["meta"]["album_tag"], "Synthetic BWE Album");
+    assert_eq!(
+        global_res["esp"]["spectral_folding_detected"], true,
+        "global multi-block spectral folding attack must be detected: {}",
+        global_res["esp"]
+    );
+    assert_eq!(
+        global_res["veredicto"], "PROBABLE UPSCALE",
+        "global spectral folding attack must yield PROBABLE UPSCALE: {global_res:?}"
+    );
+
+    // 2. Localized single-passage folding (~3s folded vocal reverb passage + ~9s clean
+    //    wideband instrumental/climax blocks): multi-block persistence guard must reject
+    //    the isolated passage so genuine studio masters are not falsely flagged.
+    let mut localized_st = make_folded_stereo(3.0, 12000.0, 2602);
+    // Append 9 seconds of higher-energy clean wideband stereo so >= 2 clean blocks enter `chosen`.
+    let clean_tail = gen_clean_stereo_program(sr, 9.0, 2603);
+    localized_st.extend(clean_tail);
+    let localized_bytes = encode_flac_f64(&localized_st, &FlacEncodeOptions::new(sr, 2, 16));
+    let localized_res =
+        analyze_flac_bytes(&localized_bytes, "localized_reverb.flac", SpectralMode::Full, None);
+    assert_eq!(
+        localized_res["esp"]["spectral_folding_detected"], false,
+        "localized 1-block mirroring must not trigger global spectral_folding_detected: {}",
+        localized_res["esp"]
+    );
+    assert_ne!(localized_res["veredicto"], "PROBABLE UPSCALE");
+}

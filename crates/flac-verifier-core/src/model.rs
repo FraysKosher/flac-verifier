@@ -28,6 +28,10 @@ pub struct FlacMetadata {
     pub md5_hex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vendor: Option<String>,
+    /// Optional Vorbis `ALBUM` tag used by album-level coherence to avoid
+    /// cross-contaminating flat folders containing tracks from multiple albums.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_tag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -43,6 +47,7 @@ impl FlacMetadata {
             total_samples: None,
             md5_hex: None,
             vendor: None,
+            album_tag: None,
             error,
         }
     }

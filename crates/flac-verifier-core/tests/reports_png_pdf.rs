@@ -14,7 +14,8 @@ use flate2::read::ZlibDecoder;
 use serde_json::json;
 
 use flac_verifier_core::report_pdf::{
-    generate_pdf_report, generate_pdf_report_cancellable, report_path,
+    format_export_path, generate_pdf_report, generate_pdf_report_cancellable,
+    generate_pdf_report_with_options, report_path, PathPrivacyOptions,
 };
 use flac_verifier_core::report_png::{
     encode_png_rgb, render_spectrogram_rgb, save_spectrogram_png,
@@ -372,4 +373,138 @@ fn pdf_14_strict_spec_xref_flate_streams_escaping_unicode_and_pagination() {
     );
     assert!(!aborted.ok);
     assert!(aborted.ruta.is_none());
+}
+
+fn decompress_all_pdf_text_streams(pdf_bytes: &[u8]) -> String {
+    let mut all_text = String::new();
+    let mut pos = 0usize;
+    while let Some(st_rel) = pdf_bytes[pos..].windows(7).position(|w| w == b"stream\n") {
+        let stream_start = pos + st_rel + 7;
+        let Some(en_rel) = pdf_bytes[stream_start..]
+            .windows(10)
+            .position(|w| w == b"\nendstream")
+        else {
+            break;
+        };
+        let stream_end = stream_start + en_rel;
+        let mut decompressed = Vec::new();
+        if ZlibDecoder::new(&pdf_bytes[stream_start..stream_end])
+            .read_to_end(&mut decompressed)
+            .is_ok()
+        {
+            if let Ok(text) = String::from_utf8(decompressed) {
+                all_text.push_str(&text);
+                all_text.push('\n');
+            }
+        }
+        pos = stream_end + 10;
+    }
+    all_text
+}
+
+#[test]
+fn pdf_and_export_path_privacy_toggles_omit_drive_paths_and_folder_names() {
+    let dir = TempTestDir::new("pdf_privacy");
+    let album_dir = dir
+        .path()
+        .join("SecretUser")
+        .join("PrivateMusic")
+        .join("Visible Album Folder");
+    fs::create_dir_all(&album_dir).unwrap();
+
+    let tracks = vec![json!({
+        "indice_original": 0,
+        "archivo": "01 - Track One.flac",
+        "veredicto": "GENUINE LOSSLESS",
+        "score": 0.96,
+        "meta": {
+            "sample_rate": 44100,
+            "bits_per_sample": 16,
+            "canales": 2,
+            "duracion": 180.0,
+            "album_tag": "Tagged Album Title"
+        },
+        "md5": {"estado": "match"},
+        "dr": 11.0,
+        "esp": {"techo_hz": 22050.0, "clase_corte": "no_cutoff"},
+        "problemas": [],
+        "notes": []
+    })];
+
+    // 1. Default privacy (`include_drive_path: false, include_folder_names: true`):
+    //    omits local drive root & parent user folders, keeps album folder name.
+    let out_default = dir.path().join("out_default");
+    let res_default = generate_pdf_report(&album_dir, &tracks, Some(&out_default), |_| None);
+    assert!(res_default.ok, "{:?}", res_default.error);
+    let txt_default = decompress_all_pdf_text_streams(&fs::read(res_default.ruta.unwrap()).unwrap());
+    assert!(txt_default.contains("Visible Album Folder"), "default PDF should keep album folder name");
+    assert!(!txt_default.contains("SecretUser"), "default PDF must omit parent user/drive path");
+    assert!(!txt_default.contains("PrivateMusic"), "default PDF must omit ancestor folders");
+
+    // 2. Folder names OFF (`include_folder_names: false`):
+    //    hides the folder name too and falls back to the album tag instead of disk folder name.
+    let out_nofolder = dir.path().join("out_nofolder");
+    let res_nofolder = generate_pdf_report_with_options(
+        &album_dir,
+        &tracks,
+        Some(&out_nofolder),
+        PathPrivacyOptions {
+            include_drive_path: false,
+            include_folder_names: false,
+        },
+        |_| None,
+    );
+    assert!(res_nofolder.ok, "{:?}", res_nofolder.error);
+    let txt_nofolder = decompress_all_pdf_text_streams(&fs::read(res_nofolder.ruta.unwrap()).unwrap());
+    assert!(!txt_nofolder.contains("Visible Album Folder"), "folder name must be hidden when toggled off");
+    assert!(!txt_nofolder.contains("SecretUser"), "drive/user path must remain hidden");
+    assert!(txt_nofolder.contains("Tagged Album Title"), "album tag should be used when folder names are off");
+
+    // 3. Drive path ON (`include_drive_path: true, include_folder_names: true`):
+    //    preserves full local path for users who explicitly opt in.
+    let out_full = dir.path().join("out_full");
+    let res_full = generate_pdf_report_with_options(
+        &album_dir,
+        &tracks,
+        Some(&out_full),
+        PathPrivacyOptions {
+            include_drive_path: true,
+            include_folder_names: true,
+        },
+        |_| None,
+    );
+    assert!(res_full.ok, "{:?}", res_full.error);
+    let txt_full = decompress_all_pdf_text_streams(&fs::read(res_full.ruta.unwrap()).unwrap());
+    assert!(txt_full.contains("SecretUser") && txt_full.contains("Visible Album Folder"));
+
+    // 4. Shared export path sanitizer handles Windows, UNC, POSIX, and Unicode safely.
+    let priv_default = PathPrivacyOptions::default();
+    let priv_nofolder = PathPrivacyOptions {
+        include_drive_path: false,
+        include_folder_names: false,
+    };
+    let priv_full = PathPrivacyOptions {
+        include_drive_path: true,
+        include_folder_names: true,
+    };
+    assert_eq!(
+        format_export_path(r"C:\Users\Alice\Music\Album\01 - Song.flac", priv_default),
+        "Album/01 - Song.flac"
+    );
+    assert_eq!(
+        format_export_path(r"C:\Users\Alice\Music\Album\01 - Song.flac", priv_nofolder),
+        "01 - Song.flac"
+    );
+    assert_eq!(
+        format_export_path(r"C:\Users\Alice\Music\Album\01 - Song.flac", priv_full),
+        r"C:\Users\Alice\Music\Album\01 - Song.flac"
+    );
+    assert_eq!(
+        format_export_path(r"\\nas\share\Música\Álbum 日本語\02 - Canción.flac", priv_default),
+        "Álbum 日本語/02 - Canción.flac"
+    );
+    assert_eq!(
+        format_export_path("/Users/alice/Music/Album/03.flac", priv_nofolder),
+        "03.flac"
+    );
 }

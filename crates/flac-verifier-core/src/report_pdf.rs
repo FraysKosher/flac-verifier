@@ -106,6 +106,133 @@ pub struct PdfReportOutcome {
     pub error: Option<String>,
 }
 
+/// Controls how local drive paths and folder names appear in generated PDF
+/// reports and exported library logs.
+///
+/// Privacy-first default (`include_drive_path: false, include_folder_names: true`)
+/// omits local drive letters, mount roots, and usernames while keeping the album
+/// folder name or track filename readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathPrivacyOptions {
+    /// Include full local drive/root path (e.g. `C:\Users\...\Album`).
+    pub include_drive_path: bool,
+    /// Include folder names (e.g. album/parent folder name). When `false`,
+    /// all folder names and drive prefixes are omitted.
+    pub include_folder_names: bool,
+}
+
+impl Default for PathPrivacyOptions {
+    fn default() -> Self {
+        Self {
+            include_drive_path: false,
+            include_folder_names: true,
+        }
+    }
+}
+
+fn is_drive_or_prefix_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || seg == "?"
+        || seg.eq_ignore_ascii_case("UNC")
+}
+
+/// Splits a raw OS path (Windows or POSIX) into non-empty path segments,
+/// stripping leading drive/UNC prefix markers without unsafe UTF-8 indexing.
+fn non_prefix_segments(raw_path: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = raw_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    // Strip leading `\\?\`, `\\?\UNC\server\share` markers or `C:` drive prefix.
+    while let Some(&first) = parts.first() {
+        if is_drive_or_prefix_segment(first) {
+            parts.remove(0);
+        } else {
+            break;
+        }
+    }
+    parts
+}
+
+/// Sanitizes a track file path for CSV/JSON/text log exports according to
+/// `PathPrivacyOptions`.
+///
+/// - `include_drive_path: true, include_folder_names: true` -> original full path
+/// - `include_drive_path: false, include_folder_names: true` -> `<parent_folder>/<filename>`
+/// - `include_folder_names: false` -> `<filename>` only
+pub fn format_export_path(raw_path: &str, privacy: PathPrivacyOptions) -> String {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if privacy.include_drive_path && privacy.include_folder_names {
+        return trimmed.to_string();
+    }
+    let segs = non_prefix_segments(trimmed);
+    let Some(&file_name) = segs.last() else {
+        return String::new();
+    };
+    if !privacy.include_folder_names {
+        return file_name.to_string();
+    }
+    if segs.len() >= 2 {
+        format!("{}/{file_name}", segs[segs.len() - 2])
+    } else {
+        file_name.to_string()
+    }
+}
+
+/// Computes `(cover_label, footer_label)` for a PDF report from the analyzed
+/// path, track results, and `PathPrivacyOptions`.
+pub fn format_pdf_target_labels(
+    analyzed_path: &Path,
+    results: &[Value],
+    privacy: PathPrivacyOptions,
+) -> (String, String) {
+    let raw = analyzed_path.to_string_lossy();
+    let is_single_file = raw.to_ascii_lowercase().ends_with(".flac");
+    let segs = non_prefix_segments(&raw);
+    let basename = segs
+        .last()
+        .map(|s| (*s).to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| if is_single_file { "track.flac".to_string() } else { "Album".to_string() });
+
+    let tag_album = results.iter().find_map(|r| {
+        let raw_tag = r
+            .get("meta")
+            .and_then(|m| m.get("album_tag"))
+            .and_then(|v| v.as_str())
+            .or_else(|| r.get("album_tag").and_then(|v| v.as_str()))?;
+        let t = raw_tag.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("unknown album") {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    });
+
+    if !privacy.include_folder_names {
+        if is_single_file {
+            return (basename.clone(), basename);
+        }
+        if let Some(title) = tag_album {
+            return (title.clone(), title);
+        }
+        return (
+            "Omitted (folder names hidden)".to_string(),
+            "FLAC verification report".to_string(),
+        );
+    }
+
+    if privacy.include_drive_path {
+        (raw.into_owned(), basename)
+    } else {
+        (basename.clone(), basename)
+    }
+}
+
 // ─── Path sanitization & clean report naming ─────────────────────────────────
 
 fn is_windows_reserved_device_name(name: &str) -> bool {
@@ -734,7 +861,7 @@ fn sort_results_by_original_index(results: &[Value]) -> Vec<Value> {
 // ─── Page Builders ───────────────────────────────────────────────────────────
 
 fn build_cover_page(
-    analyzed_path: &Path,
+    target_label: &str,
     results: &[Value],
 ) -> PageBuilder {
     let mut page = PageBuilder::new();
@@ -768,9 +895,8 @@ fn build_cover_page(
     y += 12.0;
 
     // Metadata block (cap long paths cleanly at 4 lines so cover never collides with footer)
-    let path_str = analyzed_path.to_string_lossy();
     let meta_rows = [
-        ("Album analyzed:", path_str.as_ref()),
+        ("Album analyzed:", target_label),
         ("Analysis date:", &format_utc_datetime()),
         ("Engine version:", ENGINE_VERSION),
     ];
@@ -1395,6 +1521,28 @@ where
     generate_pdf_report_cancellable(analyzed_path, results, output_dir, None, grid_provider)
 }
 
+/// Generates a forensic PDF report using privacy-first default path options
+/// (local drive path omitted, folder name shown).
+pub fn generate_pdf_report_with_options<F>(
+    analyzed_path: &Path,
+    results: &[Value],
+    output_dir: Option<&Path>,
+    privacy: PathPrivacyOptions,
+    grid_provider: F,
+) -> PdfReportOutcome
+where
+    F: FnMut(&Value) -> Option<SpectrogramGrid>,
+{
+    generate_pdf_report_cancellable_with_options(
+        analyzed_path,
+        results,
+        output_dir,
+        None,
+        privacy,
+        grid_provider,
+    )
+}
+
 /// Cancellable variant of `generate_pdf_report`. When `cancel` becomes `true`,
 /// generation aborts promptly without falling back to uncached disk decoding
 /// and without writing any partial PDF file.
@@ -1403,6 +1551,28 @@ pub fn generate_pdf_report_cancellable<F>(
     results: &[Value],
     output_dir: Option<&Path>,
     cancel: Option<&AtomicBool>,
+    grid_provider: F,
+) -> PdfReportOutcome
+where
+    F: FnMut(&Value) -> Option<SpectrogramGrid>,
+{
+    generate_pdf_report_cancellable_with_options(
+        analyzed_path,
+        results,
+        output_dir,
+        cancel,
+        PathPrivacyOptions::default(),
+        grid_provider,
+    )
+}
+
+/// Cancellable PDF report generator with explicit `PathPrivacyOptions`.
+pub fn generate_pdf_report_cancellable_with_options<F>(
+    analyzed_path: &Path,
+    results: &[Value],
+    output_dir: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+    privacy: PathPrivacyOptions,
     mut grid_provider: F,
 ) -> PdfReportOutcome
 where
@@ -1440,11 +1610,8 @@ where
         }
     }
 
-    let album_label = analyzed_path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Album".to_string());
+    let (cover_target_label, album_label) =
+        format_pdf_target_labels(analyzed_path, &ordered, privacy);
 
     let mut doc = PdfDoc::new();
     let catalog_id = doc.alloc_id();
@@ -1468,7 +1635,7 @@ where
     );
 
     let mut built_pages: Vec<PageBuilder> = Vec::with_capacity(ordered.len() + 3);
-    built_pages.push(build_cover_page(analyzed_path, &ordered));
+    built_pages.push(build_cover_page(&cover_target_label, &ordered));
 
     for (idx, res) in ordered.iter().enumerate() {
         if is_cancelled() {

@@ -148,8 +148,21 @@ pub struct ParsedFlacHeader {
     pub total_samples: u64,
     pub md5_bytes: [u8; 16],
     pub vendor: Option<String>,
+    pub album_tag: Option<String>,
     /// Byte offset in the stream where the first audio frame begins.
     pub audio_data_offset: u64,
+}
+
+/// Normalizes a Vorbis `ALBUM` tag into a stable case-folded key for grouping.
+/// Returns an empty string for blank or placeholder `"Unknown Album"` values.
+pub fn normalize_album_tag(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lowered = collapsed.to_lowercase();
+    if lowered.is_empty() || lowered == "unknown album" {
+        String::new()
+    } else {
+        lowered
+    }
 }
 
 impl ParsedFlacHeader {
@@ -173,6 +186,7 @@ impl ParsedFlacHeader {
                 None
             },
             vendor: self.vendor.clone(),
+            album_tag: self.album_tag.clone(),
             error: None,
         }
     }
@@ -238,6 +252,7 @@ pub fn parse_flac_header_reader<R: Read>(reader: &mut R) -> Result<ParsedFlacHea
     md5_bytes.copy_from_slice(&si[18..34]);
 
     let mut vendor: Option<String> = None;
+    let mut album_tag: Option<String> = None;
 
     while !is_last {
         reader
@@ -274,6 +289,41 @@ pub fn parse_flac_header_reader<R: Read>(reader: &mut R) -> Result<ParsedFlacHea
                 if !trimmed.is_empty() {
                     vendor = Some(trimmed.to_string());
                 }
+                if album_tag.is_none() && end + 4 <= payload.len() {
+                    let count = u32::from_le_bytes([
+                        payload[end],
+                        payload[end + 1],
+                        payload[end + 2],
+                        payload[end + 3],
+                    ]) as usize;
+                    let mut pos = end + 4;
+                    for _ in 0..count.min(4096) {
+                        if pos + 4 > payload.len() {
+                            break;
+                        }
+                        let clen = u32::from_le_bytes([
+                            payload[pos],
+                            payload[pos + 1],
+                            payload[pos + 2],
+                            payload[pos + 3],
+                        ]) as usize;
+                        pos += 4;
+                        let Some(cend) = pos.checked_add(clen).filter(|&e| e <= payload.len()) else {
+                            break;
+                        };
+                        let entry = String::from_utf8_lossy(&payload[pos..cend]);
+                        pos = cend;
+                        if let Some((k_raw, v_raw)) = entry.split_once('=') {
+                            if k_raw.trim().eq_ignore_ascii_case("album") {
+                                let val = v_raw.trim();
+                                if !val.is_empty() {
+                                    album_tag = Some(val.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         } else {
             let mut remaining = blen;
@@ -296,6 +346,7 @@ pub fn parse_flac_header_reader<R: Read>(reader: &mut R) -> Result<ParsedFlacHea
         total_samples,
         md5_bytes,
         vendor,
+        album_tag,
         audio_data_offset: bytes_read,
     })
 }
@@ -1380,6 +1431,7 @@ mod tests {
             total_samples: 88200,
             md5_bytes: [0u8; 16],
             vendor: None,
+            album_tag: None,
             audio_data_offset: 42,
         };
         let cancel = AtomicBool::new(true);

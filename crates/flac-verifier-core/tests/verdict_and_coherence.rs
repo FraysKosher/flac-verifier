@@ -462,3 +462,174 @@ fn album_coherence_scenario_5_never_rescues_hard_proof_and_normalizes_mixed_path
     assert_eq!(apply_album_coherence(&mut split), 0);
     assert_eq!(split[4]["veredicto"], "SUSPICIOUS");
 }
+
+#[test]
+fn album_coherence_isolates_distinct_album_tags_inside_same_flat_folder() {
+    // 1. Clean quorum in "Album A" must NOT rescue a dark track from "Album B" in the same folder.
+    let mut flat_rescue = Vec::new();
+    for i in 1..=5 {
+        let mut m = cd_meta();
+        m.insert("album_tag".into(), json!("Album A"));
+        flat_rescue.push(make_track_result(
+            &format!("/music/FlatSingles/a_{i:02}.flac"),
+            m,
+            clean_spectrum(44100),
+            bdi_na(),
+        ));
+    }
+    let mut m_b = cd_meta();
+    m_b.insert("album_tag".into(), json!("Album B"));
+    let mut esp_dark = clean_spectrum(44100);
+    esp_dark.insert("techo_hz".into(), json!(13200.0));
+    esp_dark.insert("techo_rel_nyquist".into(), json!(13200.0 / 22050.0));
+    flat_rescue.push(make_track_result(
+        "/music/FlatSingles/b_01_dark.flac",
+        m_b,
+        esp_dark,
+        bdi_na(),
+    ));
+    assert_eq!(
+        apply_album_coherence(&mut flat_rescue),
+        0,
+        "clean tracks from Album A must not rescue Album B inside a flat folder"
+    );
+    assert_eq!(flat_rescue[5]["veredicto"], "SUSPICIOUS");
+
+    // 2. Lossy quorum in "Album A" must NOT convict a clean low-ceiling track from "Album B"
+    //    or an untagged track sitting in the same flat directory.
+    let mut flat_convict = Vec::new();
+    for i in 1..=4 {
+        let mut m = cd_meta();
+        m.insert("album_tag".into(), json!("Lossy Album A"));
+        let mut esp_lossy = clean_spectrum(44100);
+        esp_lossy.insert("mdct_lattice_detected".into(), json!(true));
+        esp_lossy.insert("mdct_lattice_family".into(), json!("PQMF-576 (MP3)"));
+        esp_lossy.insert("mdct_lattice_snr".into(), json!(16.0));
+        flat_convict.push(make_track_result(
+            &format!("/music/FlatMixed/lossy_{i:02}.flac"),
+            m,
+            esp_lossy,
+            bdi_na(),
+        ));
+    }
+    let mut m_clean_b = cd_meta();
+    m_clean_b.insert("album_tag".into(), json!("Clean Album B"));
+    let mut esp_border = clean_spectrum(44100);
+    esp_border.insert("techo_hz".into(), json!(14500.0));
+    esp_border.insert("techo_rel_nyquist".into(), json!(14500.0 / 22050.0));
+    esp_border.insert("decaimiento_acustico_suave".into(), json!(true));
+    esp_border.insert("mdct_lattice_snr".into(), json!(4.2));
+    flat_convict.push(make_track_result(
+        "/music/FlatMixed/clean_b_01.flac",
+        m_clean_b,
+        esp_border.clone(),
+        bdi_na(),
+    ));
+    // Untagged track in same folder must also stay isolated from tagged "Lossy Album A".
+    flat_convict.push(make_track_result(
+        "/music/FlatMixed/untagged_single.flac",
+        cd_meta(),
+        esp_border,
+        bdi_na(),
+    ));
+
+    assert_eq!(
+        apply_album_coherence(&mut flat_convict),
+        0,
+        "lossy quorum from Album A must never convict Album B or untagged tracks in same folder"
+    );
+    assert_ne!(flat_convict[4]["veredicto"], "PROBABLE UPSCALE");
+    assert_ne!(flat_convict[5]["veredicto"], "PROBABLE UPSCALE");
+}
+
+#[test]
+fn issue26_sub_ceiling_acoustic_folding_is_not_convicted_while_global_bwe_still_fails() {
+    // 1. Reproduce Daughter - The Wild Youth EP ("Medicine" & "Youth") metrics from #26:
+    //    sub-ceiling 12.02 kHz vocal reverb mirroring on genuine acoustic roll-off tracks
+    //    with zero other codec signatures must NOT trigger PROBABLE UPSCALE or form a
+    //    LossyCodec album quorum that convicts sibling tracks.
+    let mut ep_tracks = Vec::new();
+
+    // Track 01 - Home (clean acoustic pass)
+    let mut m_home = cd_meta();
+    m_home.insert("album_tag".into(), json!("The Wild Youth"));
+    let mut esp_home = clean_spectrum(44100);
+    esp_home.insert("techo_hz".into(), json!(14000.0));
+    esp_home.insert("techo_rel_nyquist".into(), json!(14000.0 / 22050.0));
+    esp_home.insert("decaimiento_acustico_suave".into(), json!(true));
+    esp_home.insert("mdct_lattice_snr".into(), json!(4.5));
+    ep_tracks.push(make_track_result(
+        "/music/WildYouth/01 - Home.flac",
+        m_home,
+        esp_home,
+        bdi_na(),
+    ));
+
+    // Tracks 02..04 with exact sub-ceiling 12.02 kHz mirroring profile
+    for (name, ceil_hz, corr, z) in [
+        ("02 - Medicine.flac", 11553.0, 0.4523, 34.29),
+        ("03 - Youth.flac", 11994.0, 0.2621, 23.09),
+        ("04 - Love.flac", 11800.0, 0.3100, 26.50),
+    ] {
+        let mut m = cd_meta();
+        m.insert("album_tag".into(), json!("The Wild Youth"));
+        let mut esp = clean_spectrum(44100);
+        esp.insert("techo_hz".into(), json!(ceil_hz));
+        esp.insert("techo_rel_nyquist".into(), json!(ceil_hz / 22050.0));
+        esp.insert("centroide_hz".into(), json!(390.0));
+        esp.insert("decaimiento_acustico_suave".into(), json!(true));
+        esp.insert("rolloff_banda_limitada_genuina".into(), json!(true));
+        esp.insert("spectral_folding_detected".into(), json!(true));
+        esp.insert("spectral_folding_pivot_hz".into(), json!(12015.5));
+        esp.insert("spectral_folding_corr".into(), json!(corr));
+        esp.insert("spectral_folding_z".into(), json!(z));
+        esp.insert("mdct_lattice_snr".into(), json!(5.4));
+        let res = make_track_result(&format!("/music/WildYouth/{name}"), m, esp, bdi_na());
+        assert!(
+            matches!(
+                res["veredicto"].as_str(),
+                Some("GENUINE LOSSLESS" | "PROBABLY LOSSLESS")
+            ),
+            "sub-ceiling acoustic studio mirroring on {name} must not be condemned: {res:?}"
+        );
+        let codes: Vec<&str> = res["esp"]["finding_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!codes.contains(&"spectral_folding_bwe"));
+        assert!(!codes.contains(&"low_spectral_ceiling"));
+        ep_tracks.push(res);
+    }
+
+    // Album coherence across the EP must NOT convict "01 - Home.flac".
+    let updated = apply_album_coherence(&mut ep_tracks);
+    assert_eq!(updated, 0);
+    assert!(matches!(
+        ep_tracks[0]["veredicto"].as_str(),
+        Some("GENUINE LOSSLESS" | "PROBABLY LOSSLESS")
+    ));
+
+    // 2. Real global AI BWE / unfiltered low-rate sampler attack (even on a dark acoustic
+    //    track where BWE extends the upper band above the pivot, e.g. pivot 10 kHz -> ceiling 17.5 kHz)
+    //    MUST still be caught as HardProof PROBABLE UPSCALE with `spectral_folding_bwe`.
+    let mut esp_real_bwe = clean_spectrum(44100);
+    esp_real_bwe.insert("techo_hz".into(), json!(17500.0));
+    esp_real_bwe.insert("techo_rel_nyquist".into(), json!(17500.0 / 22050.0));
+    esp_real_bwe.insert("decaimiento_acustico_suave".into(), json!(true));
+    esp_real_bwe.insert("rolloff_banda_limitada_genuina".into(), json!(true));
+    esp_real_bwe.insert("spectral_folding_detected".into(), json!(true));
+    esp_real_bwe.insert("spectral_folding_pivot_hz".into(), json!(10000.0));
+    esp_real_bwe.insert("spectral_folding_corr".into(), json!(0.52));
+    esp_real_bwe.insert("spectral_folding_z".into(), json!(28.4));
+    let ev_bwe = calculate_score(&cd_meta(), &mut esp_real_bwe, &bdi_na());
+    assert_eq!(
+        ev_bwe.verdict,
+        Verdict::ProbableUpscale,
+        "real global spectral folding BWE above pivot must remain PROBABLE UPSCALE: {ev_bwe:?}"
+    );
+    assert!(ev_bwe
+        .finding_codes
+        .contains(&FindingCode::SpectralFoldingBwe.as_str().to_string()));
+}

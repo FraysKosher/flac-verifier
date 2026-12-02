@@ -1163,7 +1163,58 @@ pub(crate) fn probe_spectral_folding_from_chosen(
     let Some((sig0, eff_sr0)) = extract_mid_and_decimate_for_probe(ranked[0], mc_pair, sr) else {
         return neutral;
     };
-    detect_spectral_folding_2d(&sig0, eff_sr0)
+    let mut res0 = detect_spectral_folding_2d(&sig0, eff_sr0);
+    let det0 = res0
+        .get("spectral_folding_detected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !det0 {
+        return res0;
+    }
+
+    // Short clips with only 1 eligible block keep direct single-block detection.
+    // On full tracks with >= 2 eligible blocks, require multi-block persistence
+    // around the same pivot (+-350 Hz) so a localized studio effect/reverb on a
+    // single vocal passage cannot condemn an entire lossless master while global
+    // BWE / unfiltered low-rate upsampling triggers consistently across blocks.
+    let eligible: Vec<&SelectedBlock> = ranked
+        .iter()
+        .copied()
+        .filter(|b| b.n_frames() >= 32768)
+        .collect();
+    if eligible.len() < 2 {
+        return res0;
+    }
+
+    let pivot0 = res0
+        .get("spectral_folding_pivot_hz")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let mut consistent_hits = 1usize;
+    let mut probed_extra = 0usize;
+    for blk in eligible.iter().skip(1).take(2) {
+        let Some((sig_i, eff_sr_i)) = extract_mid_and_decimate_for_probe(blk, mc_pair, sr) else {
+            continue;
+        };
+        probed_extra += 1;
+        let res_i = detect_spectral_folding_2d(&sig_i, eff_sr_i);
+        let det_i = res_i
+            .get("spectral_folding_detected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let piv_i = res_i
+            .get("spectral_folding_pivot_hz")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if det_i && (piv_i - pivot0).abs() <= 350.0 {
+            consistent_hits += 1;
+            break;
+        }
+    }
+    if probed_extra > 0 && consistent_hits < 2 {
+        res0.insert("spectral_folding_detected".into(), json!(false));
+    }
+    res0
 }
 
 // ─── DIAGNOSTIC PRE-ECHO & MODIFIED GROUP DELAY DISPERSION ───────────────────

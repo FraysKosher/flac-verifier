@@ -14,6 +14,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::bits::round_half_even;
+use crate::flac_io::normalize_album_tag;
 
 pub const LIMIT_CD_HZ: f64 = 22050.0;
 pub const ALBUM_COHERENCE_NOTE: &str =
@@ -512,13 +513,55 @@ fn most_common_first<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Option
 
 // ─── SHARED PREDICATES ───────────────────────────────────────────────────────
 
+/// Returns `true` when spectral folding sits at or below the track's own
+/// spectral ceiling on a genuine acoustic/archival smooth roll-off track with
+/// zero other codec or cutoff signatures (typical of a 24 kHz studio vocal
+/// reverb/effect mixed into a dark acoustic master rather than global AI BWE).
+pub fn is_sub_ceiling_acoustic_folding(spectrum: &Map<String, Value>) -> bool {
+    if !get_bool(spectrum, "spectral_folding_detected") {
+        return false;
+    }
+    if get_str(spectrum, "clase_corte") != Some("no_cutoff") {
+        return false;
+    }
+    if !(get_bool(spectrum, "decaimiento_acustico_suave")
+        && get_bool(spectrum, "rolloff_banda_limitada_genuina"))
+    {
+        return false;
+    }
+    let pivot = get_f64_or(spectrum, "spectral_folding_pivot_hz", 0.0);
+    let ceiling = get_f64_or(spectrum, "techo_hz", 0.0);
+    if pivot <= 0.0 || ceiling <= 0.0 || ceiling > pivot + 500.0 {
+        return false;
+    }
+    !get_bool(spectrum, "mdct_lattice_detected")
+        && !get_bool(spectrum, "sbr_qmf_detectado")
+        && !get_bool(spectrum, "islas_mdct_sfb21")
+        && !get_bool(spectrum, "sospecha_excitador_armonico")
+        && !get_bool(spectrum, "neural_vocoder_detected")
+        && !get_bool(spectrum, "sospecha_corte_opus_20k")
+        && !get_bool(spectrum, "modulacion_psicoacustica_20k")
+        && !get_bool(spectrum, "sospecha_joint_stereo")
+        && !get_bool(spectrum, "stereo_phase_coupling")
+        && !get_bool(spectrum, "clipping_reconstruccion_lossy")
+        && get_f64_or(spectrum, "iqr_corte_hz", 0.0) <= 550.0
+        && get_f64_or(spectrum, "ratio_huecos_mdct", 0.0) <= 0.10
+}
+
+/// Returns `true` when `spectral_folding_detected` represents confirmed BWE /
+/// unfiltered-sampler aliasing (excluding isolated sub-ceiling studio effects
+/// on smooth acoustic roll-off masters).
+pub fn has_confirmed_spectral_folding(spectrum: &Map<String, Value>) -> bool {
+    get_bool(spectrum, "spectral_folding_detected") && !is_sub_ceiling_acoustic_folding(spectrum)
+}
+
 pub fn has_lossy_codec_proof(spectrum: &Map<String, Value>) -> bool {
     get_bool(spectrum, "mdct_lattice_detected")
         || get_bool(spectrum, "sbr_qmf_detectado")
         || get_bool(spectrum, "islas_mdct_sfb21")
         || get_bool(spectrum, "sospecha_excitador_armonico")
         || get_bool(spectrum, "neural_vocoder_detected")
-        || get_bool(spectrum, "spectral_folding_detected")
+        || has_confirmed_spectral_folding(spectrum)
         || get_bool(spectrum, "sospecha_corte_opus_20k")
         || get_bool(spectrum, "modulacion_psicoacustica_20k")
 }
@@ -546,7 +589,7 @@ pub fn has_non_opus_codec_signature(spectrum: &Map<String, Value>) -> bool {
         || get_bool(spectrum, "islas_mdct_sfb21")
         || get_bool(spectrum, "sbr_qmf_detectado")
         || get_bool(spectrum, "neural_vocoder_detected")
-        || get_bool(spectrum, "spectral_folding_detected")
+        || has_confirmed_spectral_folding(spectrum)
 }
 
 fn opus_corroboration_flags(spectrum: &Map<String, Value>) -> (bool, bool, bool) {
@@ -603,7 +646,7 @@ fn is_codec_clean_core(
         && !get_bool(spectrum, "modulacion_psicoacustica_20k")
         && !get_bool(spectrum, "mdct_lattice_detected")
         && !get_bool(spectrum, "neural_vocoder_detected")
-        && !get_bool(spectrum, "spectral_folding_detected")
+        && !has_confirmed_spectral_folding(spectrum)
         && get_f64_or(spectrum, "iqr_corte_hz", 0.0) <= 550.0
         && get_f64_or(spectrum, "ratio_huecos_mdct", 0.0) <= 0.10
 }
@@ -1221,7 +1264,7 @@ pub fn calculate_score(
             );
         }
 
-        if get_bool(spectrum, "spectral_folding_detected")
+        if has_confirmed_spectral_folding(spectrum)
             && !get_bool(spectrum, "sbr_qmf_detectado")
             && !get_bool(spectrum, "sospecha_excitador_armonico")
         {
@@ -1241,6 +1284,18 @@ pub fn calculate_score(
                 Some(EvidenceTier::HardProof),
                 Some(FindingCode::SpectralFoldingBwe),
             );
+        } else if is_sub_ceiling_acoustic_folding(spectrum)
+            && !get_bool(spectrum, "sbr_qmf_detectado")
+            && !get_bool(spectrum, "sospecha_excitador_armonico")
+        {
+            ledger.note(format!(
+                "Sub-ceiling spectral mirroring around {:.2} kHz (r = {:.2}, \
+                 Z = {:.1} sigma) on an acoustic roll-off track: consistent with \
+                 a band-limited studio effect or reverb (no lossy codec signature detected)",
+                clean_zero(get_f64_or(spectrum, "spectral_folding_pivot_hz", 0.0) / 1000.0),
+                clean_zero(get_f64_or(spectrum, "spectral_folding_corr", 0.0)),
+                clean_zero(get_f64_or(spectrum, "spectral_folding_z", 0.0))
+            ));
         }
 
         // Steep 20.00 kHz shelf (libopus fullband or high-rate codec low-pass).
@@ -1767,7 +1822,7 @@ fn is_lossy_codec_quorum_track(result: &Map<String, Value>) -> bool {
     let spectrum = get_obj(result, "esp").unwrap_or(&empty);
     if get_bool(spectrum, "mdct_lattice_detected")
         || get_bool(spectrum, "neural_vocoder_detected")
-        || get_bool(spectrum, "spectral_folding_detected")
+        || has_confirmed_spectral_folding(spectrum)
     {
         return true;
     }
@@ -2218,7 +2273,7 @@ fn evaluate_album_quorum(valid_tracks: &[(usize, &Map<String, Value>)]) -> Quoru
         .iter()
         .filter(|r| {
             get_obj(r, "esp").is_some_and(|e| {
-                get_bool(e, "neural_vocoder_detected") || get_bool(e, "spectral_folding_detected")
+                get_bool(e, "neural_vocoder_detected") || has_confirmed_spectral_folding(e)
             })
         })
         .count();
@@ -2286,10 +2341,24 @@ fn normalized_folder_key(raw_path: &str) -> String {
     }
 }
 
+/// Extracts a normalized Vorbis `ALBUM` tag from a track result, if present.
+fn track_album_coherence_tag(obj: &Map<String, Value>) -> String {
+    let raw = get_obj(obj, "meta")
+        .and_then(|m| get_str(m, "album_tag"))
+        .or_else(|| get_str(obj, "album_tag"))
+        .unwrap_or("");
+    normalize_album_tag(raw)
+}
+
 /// Applies Vector 6 album-level coherence across a batch of track results in place.
 /// Returns the count of tracks updated.
+///
+/// Tracks are grouped by `(normalized_folder_key, normalized_album_tag)` when
+/// Vorbis `ALBUM` tags are present so flat folders containing multiple unrelated
+/// albums never cross-contaminate coherence quorums. Tracks lacking an `ALBUM`
+/// tag are grouped together only with other untagged tracks in the same folder.
 pub fn apply_album_coherence(results: &mut [Value]) -> usize {
-    // Preserve folder insertion order deterministically.
+    // Preserve album group insertion order deterministically.
     let mut group_keys: Vec<String> = Vec::new();
     let mut groups: Vec<Vec<usize>> = Vec::new();
 
@@ -2303,7 +2372,13 @@ pub fn apply_album_coherence(results: &mut [Value]) -> usize {
         let Some(path) = get_str(obj, "ruta").filter(|s| !s.is_empty()) else {
             continue;
         };
-        let key = normalized_folder_key(path);
+        let folder_key = normalized_folder_key(path);
+        let album_tag = track_album_coherence_tag(obj);
+        let key = if album_tag.is_empty() {
+            format!("{folder_key}\0untagged")
+        } else {
+            format!("{folder_key}\0album:{album_tag}")
+        };
         if let Some(pos) = group_keys.iter().position(|k| k == &key) {
             groups[pos].push(idx);
         } else {
@@ -2637,9 +2712,16 @@ pub fn forensic_evidence(result: &Map<String, Value>) -> Vec<String> {
             clean_zero(get_f64_or(spectrum, "vocoder_phase_coh_diff", 0.0))
         ));
     }
-    if get_bool(spectrum, "spectral_folding_detected") {
+    if has_confirmed_spectral_folding(spectrum) {
         evidence.push(format!(
             "Time-domain spectral folding BWE around {:.2} kHz (r = {:.2}, Z = {:.1} sigma)",
+            clean_zero(get_f64_or(spectrum, "spectral_folding_pivot_hz", 0.0) / 1000.0),
+            clean_zero(get_f64_or(spectrum, "spectral_folding_corr", 0.0)),
+            clean_zero(get_f64_or(spectrum, "spectral_folding_z", 0.0))
+        ));
+    } else if is_sub_ceiling_acoustic_folding(spectrum) {
+        evidence.push(format!(
+            "Sub-ceiling spectral mirroring around {:.2} kHz (r = {:.2}, Z = {:.1} sigma; studio effect on acoustic roll-off)",
             clean_zero(get_f64_or(spectrum, "spectral_folding_pivot_hz", 0.0) / 1000.0),
             clean_zero(get_f64_or(spectrum, "spectral_folding_corr", 0.0)),
             clean_zero(get_f64_or(spectrum, "spectral_folding_z", 0.0))
