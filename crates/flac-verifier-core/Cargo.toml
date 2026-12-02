@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Core pure-Rust forensic FLAC analysis engine (Engine 17.3)"
+description = "Core pure-Rust forensic FLAC analysis engine (Engine 17.4)"
 
 [dependencies]
 claxon.workspace = true

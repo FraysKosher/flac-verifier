@@ -5,6 +5,36 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.0] - 2026-12-02
+
+### Added
+
+- **Report & Export Path Privacy Controls (Engine 17.4 / Desktop / CLI, fixes #24, credit to `@Barough`):**
+  - Added two persistent Settings toggles (`report_include_drive_path`, **off by default**, and `report_include_folder_names`, **on by default**) governing local path disclosure across **PDF reports**, **CSV/JSON library exports**, and the **CLI** (`--include-drive-path`, `--hide-folder-names`).
+  - By default, PDF reports now display only the album folder name (or track filename for single-file audits) instead of full drive letters, mount roots, or usernames; disabling folder names hides directory names too (falling back to album tags or filenames), and private JSON exports omit `file_key` and `spec_cache_path`.
+- **SQLite Schema v2 with Flat Multi-Album Folder Splitting & Full-Library `Ctrl+K` Search (Desktop, fixes #25, credit to `@svs0z`):**
+  - Migrated `library.db` cleanly in-place (`SCHEMA_VERSION` 1 -> 2, preserving all roots, albums, tracks, review flags, notes, and Quick Drop history with zero data loss) by introducing a composite `albums.album_key UNIQUE` column while making `folder_key` non-unique.
+  - Flat directories containing tracks tagged with multiple distinct Vorbis `ALBUM` tags now split into independent albums with modal metadata inference (title, artist, year, and modal `sample_rate`/`bit_depth` instead of `last()`/`MAX()` stitching) and per-group embedded artwork extraction.
+  - Backed the `Ctrl+K` Command Palette with a debounced SQLite search (`fv_search_library`) across all indexed albums and tracks, and extended `Albums` search (`query_albums`) to match track titles and featured artists.
+  - Added `Disc N` section headers in `Album Detail` when multiple discs are present.
+
+### Changed
+
+- **Forensic Engine bumped from `17.3` to `17.4` (`crates/flac-verifier-core`, `crates/flac-verifier-wasm`, fixes #25 & #26):**
+  - **Tag-aware album coherence (`apply_album_coherence`):** extracts Vorbis `ALBUM` tags during header parsing on both native targets and `wasm32-unknown-unknown` and groups coherence quorums by `(normalized_folder_key, normalized_album_tag)` (isolating untagged tracks from tagged groups), preventing flat multi-album folders from cross-rescuing or cross-convicting unrelated albums.
+  - **Conservative `spectral_folding_bwe` guards (`pillars.rs`, `verdict.rs`, credit to `@EndzE`):**
+    - On full tracks with `>= 2` eligible analysis blocks (`>= 32768` frames), `probe_spectral_folding_from_chosen` now requires multi-block persistence around the same pivot (`±350 Hz`) so localized studio effects (such as a 24 kHz vocal reverb active only during quiet vocal passages) do not condemn a full-bandwidth lossless master, while preserving direct 1-block detection on short clips and 100% recall on global BWE attacks.
+    - Isolated sub-ceiling spectral mirroring (`techo_hz <= pivot_hz + 500 Hz`) on smooth acoustic/archival roll-off tracks with zero other codec signatures is now recorded as an informational technical note rather than a `HardProof` penalty, preserving the acoustic exemption and preventing false `LossyCodec` album-coherence convictions on sibling tracks.
+  - Rebuilt the `wasm32-unknown-unknown` SIMD128 `web/flac_verifier_wasm.wasm` bundle for Engine `17.4`.
+- **AccurateRip CDDA summary phrasing (`library_db.rs`):** refined album summaries to `"CDDA sector-aligned (AccurateRip CRC computed)"` with singular/plural and verdict-aware wording (`verified lossless` vs `probably lossless`).
+
+### Fixed
+
+- **Track artist display (`ui_v3/app.js`, #25):** `All Tracks` and `Track Inspector` now prefer `track.artist` over `album_artist`, and `Album Detail` displays individual track artists on compilations, soundtracks, or whenever a track artist differs from the album artist.
+- **Multi-disc SQLite track sorting (`library_db.rs`, #25):** tracks missing `DISCNUMBER` now sort alongside Disc `01` (`COALESCE(CAST(NULLIF(t.disc_number, '') AS INTEGER), 1)`) instead of sorting ahead of Disc `01`.
+- **Footer `Rescan` for Quick-Drop-promoted albums (`scan_manager.rs`, #25):** `enqueue_all_roots_scan` now incrementally checks standalone albums (`root_id IS NULL`) when no Library Folders are connected.
+- **CI macOS queue timeouts (`.github/workflows/ci.yml`):** added `paths-ignore` for pure documentation edits (`README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `AGENTS.md`, `LICENSE`, `docs/**`) and explicit `timeout-minutes: 45` on `rust-workspace`.
+
 ## [4.0.2] - 2026-12-01
 
 ### Fixed
