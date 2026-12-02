@@ -1022,6 +1022,30 @@ fn fv_promote_quick_drop(state: State<'_, AppState>) -> Value {
 }
 
 #[tauri::command]
+fn fv_remove_recent_quick_drop(state: State<'_, AppState>, drop_id: i64) -> Value {
+    match state.db.remove_recent_quick_drop(drop_id) {
+        Ok(removed) => json!({
+            "ok": true,
+            "removed": removed,
+            "recent_quick_drops": state.db.list_recent_quick_drops(10),
+        }),
+        Err(err) => json!({ "ok": false, "error": err }),
+    }
+}
+
+#[tauri::command]
+fn fv_clear_recent_quick_drops(state: State<'_, AppState>) -> Value {
+    match state.db.clear_recent_quick_drops() {
+        Ok(cleared) => json!({
+            "ok": true,
+            "cleared": cleared,
+            "recent_quick_drops": [],
+        }),
+        Err(err) => json!({ "ok": false, "error": err }),
+    }
+}
+
+#[tauri::command]
 async fn fv_generate_quick_drop_pdf(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2012,6 +2036,8 @@ fn main() {
             fv_start_quick_drop,
             fv_cancel_quick_drop,
             fv_promote_quick_drop,
+            fv_remove_recent_quick_drop,
+            fv_clear_recent_quick_drops,
             fv_generate_quick_drop_pdf,
             fv_generate_album_pdf,
             fv_export_tracks,

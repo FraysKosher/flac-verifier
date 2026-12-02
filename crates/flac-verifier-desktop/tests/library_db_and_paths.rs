@@ -1029,3 +1029,89 @@ fn desktop_coherence_respects_authoritative_finding_codes_indeterminate_counts_a
         .unwrap()
         .contains("indeterminate"));
 }
+
+#[test]
+fn recent_quick_drops_remove_and_clear_preserve_disk_files_and_indexed_library() {
+    let dir = TempTestDir::new("libdb_recent_drops_clear");
+    let db = LibraryDb::open(Some(&dir.path().join("library.db").to_string_lossy())).unwrap();
+
+    // Create a real FLAC file on disk and also index it into the persistent library
+    let album_dir = dir.path().join("IndexedAlbum");
+    let sig = gen_clean_stereo_program(44100, 0.2, 2801);
+    let flac_path = dir.write_file(
+        "IndexedAlbum/01 - Track.flac",
+        &encode_flac_f64(&sig, &FlacEncodeOptions::new(44100, 2, 16)),
+    );
+    db.upsert_album_results(
+        &album_dir.to_string_lossy(),
+        &[json!({
+            "archivo": "01 - Track.flac",
+            "ruta": flac_path.to_string_lossy(),
+            "veredicto": "GENUINE LOSSLESS",
+            "score": 0.98,
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+            "md5": {"estado": "match"},
+            "esp": {"techo_hz": 22050.0, "finding_codes": []}
+        })],
+        "17.5",
+        None,
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+
+    let d1 = db
+        .record_quick_drop(
+            &album_dir.to_string_lossy(),
+            Some("IndexedAlbum"),
+            1,
+            0,
+            "17.5",
+            &json!({"album_count": 1}),
+        )
+        .unwrap();
+    let d2 = db
+        .record_quick_drop(
+            &flac_path.to_string_lossy(),
+            Some("01 - Track.flac"),
+            1,
+            0,
+            "17.5",
+            &json!({"album_count": 1}),
+        )
+        .unwrap();
+    let d3 = db
+        .record_quick_drop(
+            &dir.path().join("AnotherDrop").to_string_lossy(),
+            Some("AnotherDrop"),
+            5,
+            2,
+            "17.5",
+            &json!({"album_count": 1}),
+        )
+        .unwrap();
+    assert_eq!(db.list_recent_quick_drops(10).len(), 3);
+
+    // 1. Remove a single entry by ID; missing ID returns false cleanly
+    let id2 = d2["id"].as_i64().unwrap();
+    assert!(db.remove_recent_quick_drop(id2).unwrap());
+    assert!(!db.remove_recent_quick_drop(id2).unwrap());
+    let remaining = db.list_recent_quick_drops(10);
+    assert_eq!(remaining.len(), 2);
+    let rem_ids: Vec<i64> = remaining.iter().filter_map(|r| r["id"].as_i64()).collect();
+    assert!(rem_ids.contains(&d1["id"].as_i64().unwrap()));
+    assert!(rem_ids.contains(&d3["id"].as_i64().unwrap()));
+    assert!(!rem_ids.contains(&id2));
+
+    // 2. Clear all remaining entries; second clear returns 0 cleanly
+    assert_eq!(db.clear_recent_quick_drops().unwrap(), 2);
+    assert!(db.list_recent_quick_drops(10).is_empty());
+    assert_eq!(db.clear_recent_quick_drops().unwrap(), 0);
+
+    // 3. Safety guarantee: disk files and indexed library albums/tracks remain untouched
+    assert!(flac_path.exists(), "clearing Quick Drop history must never delete files on disk");
+    let counts = db.get_sidebar_counts();
+    assert_eq!(counts["albums"], 1, "indexed library albums must remain untouched");
+    assert_eq!(counts["tracks"], 1, "indexed library tracks must remain untouched");
+}

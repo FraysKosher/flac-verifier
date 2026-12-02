@@ -180,6 +180,9 @@
 
     cancel_quick_drop: () => invoke("fv_cancel_quick_drop"),
     promote_quick_drop: () => invoke("fv_promote_quick_drop"),
+    remove_recent_quick_drop: (dropId) =>
+      invoke("fv_remove_recent_quick_drop", { dropId: Number(dropId) }),
+    clear_recent_quick_drops: () => invoke("fv_clear_recent_quick_drops"),
 
     generate_quick_drop_pdf: (pdfDestMode = "album", customPdfDir = "") =>
       invoke("fv_generate_quick_drop_pdf", {

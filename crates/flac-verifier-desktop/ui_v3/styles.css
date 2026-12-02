@@ -1510,12 +1510,42 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   letter-spacing: 0.05em;
   color: var(--text-tertiary);
 }
+.recent-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.recent-clear-btn {
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  transition: background 110ms, color 110ms, border-color 110ms;
+}
+.recent-clear-btn:hover {
+  background: var(--bad-bg);
+  border-color: var(--bad-border);
+  color: var(--bad);
+}
 .recent-list {
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-lg);
   overflow: hidden;
   background: var(--bg-surface);
 }
+.recent-item {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--border-hairline);
+  transition: background 100ms;
+}
+.recent-item:last-child { border-bottom: none; }
+.recent-item:hover { background: var(--bg-hover); }
 .recent-row {
   padding: 10px 14px;
   display: flex;
@@ -1528,6 +1558,31 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 }
 .recent-row:last-child { border-bottom: none; }
 .recent-row:hover { background: var(--bg-hover); }
+.recent-item .recent-row {
+  flex: 1;
+  min-width: 0;
+  border-bottom: none;
+  padding-right: 8px;
+}
+.recent-item .recent-row:hover { background: transparent; }
+.recent-remove-btn {
+  width: 26px;
+  height: 26px;
+  margin-right: 10px;
+  border-radius: var(--radius-sm);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+  opacity: 0.55;
+  transition: opacity 110ms, background 110ms, color 110ms;
+}
+.recent-item:hover .recent-remove-btn,
+.recent-remove-btn:focus-visible { opacity: 1; }
+.recent-remove-btn:hover {
+  background: var(--bad-bg);
+  color: var(--bad);
+}
 
 .drop-library-card {
   margin-top: 16px;

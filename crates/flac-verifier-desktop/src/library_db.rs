@@ -1952,6 +1952,25 @@ impl LibraryDb {
         .unwrap_or_default()
     }
 
+    pub fn remove_recent_quick_drop(&self, drop_id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM recent_quick_drops WHERE id = ?1",
+                params![drop_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(deleted > 0)
+    }
+
+    pub fn clear_recent_quick_drops(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let deleted = conn
+            .execute("DELETE FROM recent_quick_drops", [])
+            .map_err(|e| e.to_string())?;
+        Ok(deleted)
+    }
+
     pub fn active_cover_hashes(&self) -> HashSet<String> {
         let Ok(conn) = self.conn.lock() else {
             return HashSet::new();

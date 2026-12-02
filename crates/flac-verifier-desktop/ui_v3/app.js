@@ -1786,18 +1786,26 @@ function renderQuickDrop() {
 
   const recentHTML = state.recentQuickDrops.length ? `
     <div class="recent-head">
-      <span>Recent One-Off Audits</span>
-      <span>Click to re-audit</span>
+      <span>Recently Checked</span>
+      <div class="recent-head-actions">
+        <span class="recent-head-hint">Click to re-audit</span>
+        <button type="button" class="recent-clear-btn" id="btn-drop-clear-recent" title="Clear recently checked history (does not delete files or library albums)">Clear all</button>
+      </div>
     </div>
     <div class="recent-list">
       ${state.recentQuickDrops.map((r) => `
-        <button class="recent-row" data-recent-path="${esc(r.path)}">
-          <div style="flex:1;min-width:0">
-            <div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.label)}</div>
-            <div style="font-size:11.5px;color:var(--text-tertiary)">${r.track_count} tracks · ${r.flagged_count} flagged · Engine ${esc(r.engine_version || state.engineVersion)}</div>
-          </div>
-          <span class="mono" style="font-size:11px;color:var(--text-tertiary)">${esc((r.scanned_at || "").slice(0, 10))}</span>
-        </button>
+        <div class="recent-item">
+          <button type="button" class="recent-row" data-recent-path="${esc(r.path)}" title="Click to re-audit ${esc(r.label)}">
+            <div style="flex:1;min-width:0">
+              <div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.label)}</div>
+              <div style="font-size:11.5px;color:var(--text-tertiary)">${r.track_count} ${Number(r.track_count) === 1 ? "track" : "tracks"} · ${r.flagged_count} flagged · Engine ${esc(r.engine_version || state.engineVersion)}</div>
+            </div>
+            <span class="mono" style="font-size:11px;color:var(--text-tertiary)">${esc((r.scanned_at || "").slice(0, 10))}</span>
+          </button>
+          <button type="button" class="recent-remove-btn" data-remove-recent-id="${r.id}" title="Remove from recently checked list" aria-label="Remove ${esc(r.label)} from recently checked list">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
       `).join("")}
     </div>` : "";
 
@@ -1952,6 +1960,37 @@ function renderQuickDrop() {
   $$("[data-recent-path]").forEach((btn) => {
     btn.onclick = () => launchQuickDrop(btn.dataset.recentPath);
   });
+  $$("[data-remove-recent-id]").forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const dropId = Number(btn.dataset.removeRecentId);
+      if (!api() || !Number.isFinite(dropId)) return;
+      const res = await api().remove_recent_quick_drop(dropId);
+      if (res && res.ok) {
+        state.recentQuickDrops = Array.isArray(res.recent_quick_drops)
+          ? res.recent_quick_drops
+          : state.recentQuickDrops.filter((r) => Number(r.id) !== dropId);
+        renderQuickDrop();
+        showToast("Removed from recently checked list");
+      } else {
+        showToast((res && res.error) || "Could not remove item from history");
+      }
+    };
+  });
+  const clearRecentBtn = $("#btn-drop-clear-recent");
+  if (clearRecentBtn) {
+    clearRecentBtn.onclick = async () => {
+      if (!api()) return;
+      const res = await api().clear_recent_quick_drops();
+      if (res && res.ok) {
+        state.recentQuickDrops = [];
+        renderQuickDrop();
+        showToast("Cleared recently checked history");
+      } else {
+        showToast((res && res.error) || "Could not clear recently checked history");
+      }
+    };
+  }
 }
 
 async function generateQuickDropPdf() {
