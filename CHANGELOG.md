@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.2] - 2026-12-02
+
+### Added
+
+- **Quick Drop "Recently Checked" management (`crates/flac-verifier-desktop`, fixes #28, credit to `@Barough`):**
+  - Added a per-item remove (`×`) button on each row and a **Clear all** button in the Quick Drop **Recently Checked** header backed by `LibraryDb::remove_recent_quick_drop` and `LibraryDb::clear_recent_quick_drops`.
+  - Both actions modify only the `recent_quick_drops` history table in SQLite and never delete audio files on disk or indexed albums in your Library.
+
+### Changed
+
+- **Forensic Engine bumped from `17.4` to `17.5` (`crates/flac-verifier-core`, `crates/flac-verifier-wasm`, Desktop & Web):**
+  - Full forensic honesty and cross-surface coherence audit across Core verdicts, `forensic_evidence()`, `apply_album_coherence()`, PDF/PNG reports, Desktop SQLite/spectrograms/UI, and Web WASM without altering DSP thresholds or scoring.
+  - Replaced the raw `spectral_folding_detected` check in `COHERENCE_FORBIDDEN_SPEC_KEYS` with `has_confirmed_spectral_folding()`, preventing exempted sub-ceiling acoustic mirroring from blocking lossless album coherence quorums while keeping global BWE folding blocked.
+  - Made `esp.finding_codes` from `flac-verifier-core` authoritative in Desktop `library_db`, `spectrogram_bridge`, `report_png`, and Quick Drop normalization so exempted flags never hijack `primary_finding`, smart tags, or spectrogram markers.
+  - Standardized `indeterminate` handling (`score —`, explicit skip explanation, `indeterminate_count` on albums), accurate offline CDDA AccurateRip `sector_aligned` checks, DSD profile frequency bands (`40-80 kHz` / `23-40 kHz` / `24-40 kHz`), EnCodec neural comb phrasing, `GainComb24` formatting, and Web UI presentation (`web/display.js` with `ok` tone for `PROBABLY LOSSLESS` and separated `CORRUPT MD5` / `INDETERMINATE` states).
+  - Rebuilt the `wasm32-unknown-unknown` SIMD128 `web/flac_verifier_wasm.wasm` bundle for Engine `17.5` and added regression tests across Core, PDF/PNG, Desktop, and Web (111 Rust tests + 25 Web/WASM tests).
+
 ## [4.1.1] - 2026-12-02
 
 ### Fixed

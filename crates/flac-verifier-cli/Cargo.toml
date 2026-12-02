@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Multi-OS CLI for FLAC VERIFIER (Engine 17.4)"
+description = "Multi-OS CLI for FLAC VERIFIER (Engine 17.5)"
 
 [[bin]]
 name = "flac-verifier-rs"

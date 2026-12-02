@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use crate::paths::is_portable_mode;
 
-pub const APP_VERSION: &str = "4.1.1";
+pub const APP_VERSION: &str = "4.1.2";
 
 /// Windows `CreateProcessW` flags for spawning the hidden `powershell.exe`
 /// updater wrapper (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`).
@@ -1290,37 +1290,37 @@ mod tests {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(
             windows_installer_filename(APP_VERSION),
-            "FLAC_Verifier_Setup_4.1.1-win64.exe"
+            "FLAC_Verifier_Setup_4.1.2-win64.exe"
         );
         assert_eq!(
             windows_portable_filename(APP_VERSION),
-            "FLAC_Verifier_4.1.1-win64-portable.zip"
+            "FLAC_Verifier_4.1.2-win64-portable.zip"
         );
         assert_eq!(SHA256SUMS_FILENAME, "SHA256SUMS.txt");
 
         let valid_sha = "a".repeat(64);
-        let setup_name = windows_installer_filename("4.1.1");
-        let port_name = windows_portable_filename("4.1.1");
+        let setup_name = windows_installer_filename("4.1.2");
+        let port_name = windows_portable_filename("4.1.2");
         let raw = format!(
             r#"{{
-                "version": "4.1.1",
-                "release_url": "https://github.com/FraysKosher/flac-verifier/releases/tag/v4.1.1",
+                "version": "4.1.2",
+                "release_url": "https://github.com/FraysKosher/flac-verifier/releases/tag/v4.1.2",
                 "installer": {{
                     "filename": "{setup_name}",
-                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.1.1/{setup_name}",
+                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.1.2/{setup_name}",
                     "sha256": "{valid_sha}",
                     "size": 5608220
                 }},
                 "portable": {{
                     "filename": "{port_name}",
-                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.1.1/{port_name}",
+                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.1.2/{port_name}",
                     "sha256": "{valid_sha}",
                     "size": 5375929
                 }}
             }}"#
         );
         let parsed = parse_manifest(raw.as_bytes()).expect("valid manifest");
-        assert_eq!(parsed["version"], "4.1.1");
+        assert_eq!(parsed["version"], "4.1.2");
         assert_eq!(parsed["installer"]["filename"], setup_name);
         assert_eq!(parsed["installer"]["sha256"], valid_sha);
         assert_eq!(parsed["portable"]["filename"], port_name);

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "WebAssembly SIMD128 Engine 17.4 binding for FLAC VERIFIER Web"
+description = "WebAssembly SIMD128 Engine 17.5 binding for FLAC VERIFIER Web"
 
 [lib]
 crate-type = ["cdylib"]

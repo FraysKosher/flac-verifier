@@ -115,7 +115,7 @@ jobs:
           $portSha  = (Get-FileHash -LiteralPath $portablePath -Algorithm SHA256).Hash.ToLowerInvariant()
           $baseDl   = "https://github.com/FraysKosher/flac-verifier/releases/download/$tag"
           $coreLib  = Get-Content -LiteralPath "crates\flac-verifier-core\src\lib.rs" -Raw
-          $engVer   = if ($coreLib -match 'pub const ENGINE_VERSION:\s*&str\s*=\s*"([^"]+)"') { $Matches[1] } else { "17.4" }
+          $engVer   = if ($coreLib -match 'pub const ENGINE_VERSION:\s*&str\s*=\s*"([^"]+)"') { $Matches[1] } else { "17.5" }
           $manifest = [ordered]@{
             version      = $ver
             tag          = $tag

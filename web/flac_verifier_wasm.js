@@ -13,7 +13,7 @@ const MODE_CODES = {
 };
 
 export const SIMD_UNSUPPORTED_MESSAGE =
-  'Your browser does not support WebAssembly SIMD128, which is required by FLAC Verifier Web (v4.1.1 · Engine 17.5). '
+  'Your browser does not support WebAssembly SIMD128, which is required by FLAC Verifier Web (v4.1.2 · Engine 17.5). '
   + 'Update to a modern Chrome, Edge, Firefox, or Safari release, or download the native Desktop app from GitHub Releases.';
 
 // Minimal valid WebAssembly module exercising a single `v128.const` SIMD128 opcode.
