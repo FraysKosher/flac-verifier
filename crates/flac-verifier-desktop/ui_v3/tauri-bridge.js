@@ -52,6 +52,8 @@
     bootstrap: () => invoke("fv_bootstrap"),
     set_theme: (mode) => invoke("fv_set_theme", { mode: String(mode || "dark") }),
     save_preferences: (prefs) => invoke("fv_save_preferences", { prefs: prefs || {} }),
+    search_library: (query = "", limit = 10) =>
+      invoke("fv_search_library", { query: String(query || ""), limit: Number(limit || 10) }),
     get_overview: () => invoke("fv_get_overview"),
 
     get_albums: (rootId = null, verdictPill = "all", search = "", sortBy = null, sortDesc = null) =>

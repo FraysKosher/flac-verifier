@@ -22,7 +22,7 @@
         <polyline points="42,56 48,62 62,48" stroke="#5cb2bc" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <span class="brand-name">FLAC Verifier</span>
-      <span class="brand-ver" id="brand-ver">4.0.2</span>
+      <span class="brand-ver" id="brand-ver">4.1.0</span>
     </div>
 
     <div class="sidebar-scroll">
@@ -117,7 +117,7 @@
       </div>
       <div class="db-caption">
         <span id="db-mode-label">library.db · SQLite</span>
-        <span id="engine-ver-footer">Engine 17.3</span>
+        <span id="engine-ver-footer">Engine 17.4</span>
       </div>
       <button class="update-pill" id="btn-update-pill" hidden>
         <span class="pulse-dot" style="background:var(--accent)"></span>
@@ -223,7 +223,7 @@
       <div class="stat-strip" id="stat-strip">
         <span class="stat-pair"><i class="stat-dot" style="background:var(--ok)"></i>Genuine <b id="st-ok">0</b></span>
         <span class="stat-pair"><i class="stat-dot" style="background:var(--bad)"></i>Flagged <b id="st-bad">0</b></span>
-        <span class="stat-pair">Engine <b id="st-engine">17.3</b></span>
+        <span class="stat-pair">Engine <b id="st-engine">17.4</b></span>
       </div>
     </div>
 
@@ -405,6 +405,20 @@
           <input class="text-input" id="inp-settings-pdf-dir" type="text" placeholder="Choose custom PDF folder…">
           <button class="btn-secondary" id="btn-settings-pick-pdf">Browse…</button>
         </div>
+      </div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Include drive path in reports &amp; exports</div>
+          <div class="settings-sub">Off by default for privacy — omits local drive letters, mount roots, and usernames from PDF reports and CSV/JSON exports.</div>
+        </div>
+        <label class="opt-check"><input type="checkbox" id="chk-settings-report-drive-path"></label>
+      </div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Include folder names in reports &amp; exports</div>
+          <div class="settings-sub">When off, hides album and parent folder names from PDF reports and CSV/JSON exports (shows filenames or album tags only).</div>
+        </div>
+        <label class="opt-check"><input type="checkbox" id="chk-settings-report-folder-names" checked></label>
       </div>
       <div class="settings-row">
         <div>

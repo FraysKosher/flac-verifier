@@ -182,7 +182,23 @@ fn fv_save_preferences(state: State<'_, AppState>, prefs: Value) -> Value {
         *guard = updated.clone();
         updated
     };
+    state.scanner.set_pdf_privacy(copy.path_privacy_options());
     json!({ "ok": true, "settings": copy })
+}
+
+#[tauri::command]
+fn fv_search_library(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Value {
+    let q = query.unwrap_or_default();
+    let cap = limit.unwrap_or(10).clamp(1, 50);
+    let mut res = state.db.search_command_palette(&q, cap);
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+    }
+    res
 }
 
 #[tauri::command]
@@ -1172,10 +1188,15 @@ async fn fv_export_tracks(
         offset: 0,
     };
 
+    let privacy = state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .path_privacy_options();
     let res = if ext == "json" {
-        state.db.export_tracks_json(&target, &q)
+        state.db.export_tracks_json_with_privacy(&target, &q, privacy)
     } else {
-        state.db.export_tracks_csv(&target, &q)
+        state.db.export_tracks_csv_with_privacy(&target, &q, privacy)
     };
     Ok(match res {
         Ok(count) => json!({ "ok": true, "path": target, "count": count }),
@@ -1841,6 +1862,7 @@ fn main() {
                 specs_dir.clone(),
                 event_sink,
             ));
+            scanner.set_pdf_privacy(initial_settings.path_privacy_options());
 
             let startup_offline = initial_settings.offline_mode;
             app.manage(AppState {
@@ -1965,6 +1987,7 @@ fn main() {
             fv_bootstrap,
             fv_set_theme,
             fv_save_preferences,
+            fv_search_library,
             fv_get_overview,
             fv_get_albums,
             fv_get_album_detail,

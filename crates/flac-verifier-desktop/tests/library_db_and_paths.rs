@@ -14,13 +14,17 @@ use std::thread;
 
 use serde_json::json;
 
-use flac_verifier_desktop::library_db::{LibraryDb, TrackQuery, SCHEMA_VERSION};
+use flac_verifier_core::report_pdf::PathPrivacyOptions;
+use flac_verifier_desktop::library_db::{
+    summarize_album_coherence, LibraryDb, TrackQuery, SCHEMA_VERSION,
+};
 #[cfg(windows)]
 use flac_verifier_desktop::paths::normalize_path;
 use flac_verifier_desktop::paths::{
     discover_albums, is_portable_mode, path_key, resolve_data_dir, DATA_DIR_ENV_VAR,
     PORTABLE_FLAG_NAME,
 };
+use flac_verifier_desktop::scan_manager::ScanManager;
 
 use common::{encode_flac_f64, gen_clean_stereo_program, FlacEncodeOptions, TempTestDir};
 
@@ -387,4 +391,523 @@ fn global_track_views_group_by_album_and_preserve_numeric_track_order() {
         ],
         "global track views must keep albums grouped and tracks in numeric album order"
     );
+}
+
+#[test]
+fn sqlite_v1_to_v2_migration_preserves_all_data_with_zero_loss() {
+    let dir = TempTestDir::new("libdb_mig_v1_v2");
+    let db_path = dir.path().join("library.db");
+    let root_path = dir.path().join("MusicRoot");
+    let album_path = root_path.join("Artist - Classic Album");
+    fs::create_dir_all(&album_path).unwrap();
+    let track1_path = album_path.join("01 - Opening.flac");
+    let track2_path = album_path.join("02 - Acoustic.flac");
+
+    // 1. Seed an exact schema v1 database (albums.folder_key UNIQUE, NO album_key column)
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw v1 sqlite");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO schema_meta(key, value) VALUES('schema_version', '1');
+             CREATE TABLE library_roots (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 path TEXT NOT NULL,
+                 path_key TEXT NOT NULL UNIQUE,
+                 label TEXT NOT NULL,
+                 added_at TEXT NOT NULL,
+                 last_scanned_at TEXT,
+                 enabled INTEGER NOT NULL DEFAULT 1
+             );
+             CREATE TABLE albums (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 root_id INTEGER REFERENCES library_roots(id) ON DELETE SET NULL,
+                 folder_path TEXT NOT NULL,
+                 folder_key TEXT NOT NULL UNIQUE,
+                 title TEXT NOT NULL,
+                 artist TEXT NOT NULL,
+                 year TEXT NOT NULL DEFAULT '',
+                 cover_hash TEXT,
+                 track_count INTEGER NOT NULL DEFAULT 0,
+                 flagged_count INTEGER NOT NULL DEFAULT 0,
+                 suspicious_count INTEGER NOT NULL DEFAULT 0,
+                 reviewed_count INTEGER NOT NULL DEFAULT 0,
+                 sample_rate INTEGER,
+                 bit_depth INTEGER,
+                 coherence_summary TEXT NOT NULL DEFAULT '',
+                 engine_version TEXT NOT NULL DEFAULT '',
+                 updated_at TEXT NOT NULL
+             );
+             CREATE TABLE tracks (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+                 file_path TEXT NOT NULL,
+                 file_key TEXT NOT NULL UNIQUE,
+                 filename TEXT NOT NULL,
+                 track_number TEXT NOT NULL DEFAULT '',
+                 disc_number TEXT NOT NULL DEFAULT '',
+                 title TEXT NOT NULL,
+                 artist TEXT NOT NULL DEFAULT '',
+                 file_size INTEGER NOT NULL DEFAULT 0,
+                 file_mtime REAL NOT NULL DEFAULT 0.0,
+                 engine_version TEXT NOT NULL DEFAULT '',
+                 verdict TEXT NOT NULL DEFAULT '',
+                 verdict_class TEXT NOT NULL DEFAULT 'neutral',
+                 score REAL,
+                 bit_depth INTEGER,
+                 sample_rate INTEGER,
+                 dr REAL,
+                 ceiling_hz REAL,
+                 md5_status TEXT NOT NULL DEFAULT '',
+                 accuraterip_json TEXT,
+                 primary_finding TEXT NOT NULL DEFAULT '',
+                 finding_codes_json TEXT NOT NULL DEFAULT '[]',
+                 smart_tags_json TEXT NOT NULL DEFAULT '[]',
+                 evidence_json TEXT NOT NULL DEFAULT '[]',
+                 raw_result_json TEXT NOT NULL DEFAULT '{}',
+                 spec_cache_path TEXT,
+                 reviewed INTEGER NOT NULL DEFAULT 0,
+                 reviewed_note TEXT NOT NULL DEFAULT '',
+                 reviewed_at TEXT,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE TABLE recent_quick_drops (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 path TEXT NOT NULL,
+                 path_key TEXT NOT NULL,
+                 label TEXT NOT NULL,
+                 track_count INTEGER NOT NULL DEFAULT 0,
+                 flagged_count INTEGER NOT NULL DEFAULT 0,
+                 engine_version TEXT NOT NULL DEFAULT '',
+                 scanned_at TEXT NOT NULL,
+                 summary_json TEXT NOT NULL DEFAULT '{}'
+             );",
+        )
+        .expect("create exact v1 schema");
+
+        let r_str = root_path.to_string_lossy().into_owned();
+        let a_str = album_path.to_string_lossy().into_owned();
+        let t1_str = track1_path.to_string_lossy().into_owned();
+        let t2_str = track2_path.to_string_lossy().into_owned();
+
+        conn.execute(
+            "INSERT INTO library_roots(id, path, path_key, label, added_at, enabled)
+             VALUES(10, ?1, ?2, 'LegacyRoot', '2026-01-01T00:00:00Z', 1)",
+            rusqlite::params![r_str, path_key(&r_str)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO albums(
+                id, root_id, folder_path, folder_key, title, artist, year, cover_hash,
+                track_count, flagged_count, suspicious_count, reviewed_count,
+                sample_rate, bit_depth, coherence_summary, engine_version, updated_at
+             ) VALUES(
+                42, 10, ?1, ?2, 'Classic Album', 'Classic Artist', '1999', '0123456789abcdef',
+                2, 0, 0, 1, 44100, 16, 'All tracks verified lossless', '17.3', '2026-01-01T00:00:00Z'
+             )",
+            rusqlite::params![a_str, path_key(&a_str)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks(
+                id, album_id, file_path, file_key, filename, track_number, disc_number,
+                title, artist, file_size, file_mtime, engine_version, verdict, verdict_class,
+                score, bit_depth, sample_rate, dr, ceiling_hz, md5_status,
+                primary_finding, raw_result_json, reviewed, reviewed_note, reviewed_at, updated_at
+             ) VALUES
+             (100, 42, ?1, ?2, '01 - Opening.flac', '01', '01', 'Opening', 'Classic Artist',
+              12345, 1700000000.0, '17.3', 'GENUINE LOSSLESS', 'ok', 96.0, 16, 44100, 11.2,
+              22050.0, 'match', '', '{\"archivo\":\"01 - Opening.flac\"}', 0, '', NULL, '2026-01-01T00:00:00Z'),
+             (101, 42, ?3, ?4, '02 - Acoustic.flac', '02', '01', 'Acoustic', 'Classic Artist',
+              23456, 1700000000.0, '17.3', 'SUSPICIOUS', 'warn', 55.0, 16, 44100, 12.8,
+              14000.0, 'match', 'Low ceiling', '{\"archivo\":\"02 - Acoustic.flac\"}',
+              1, 'Verified vinyl master', '2026-01-02T12:34:56Z', '2026-01-01T00:00:00Z')",
+            rusqlite::params![t1_str, path_key(&t1_str), t2_str, path_key(&t2_str)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO recent_quick_drops(path, path_key, label, track_count, flagged_count, engine_version, scanned_at, summary_json)
+             VALUES(?1, ?2, 'Legacy Drop', 4, 1, '17.3', '2026-01-03T00:00:00Z', '{\"album_count\":1}')",
+            rusqlite::params![a_str, path_key(&a_str)],
+        )
+        .unwrap();
+    }
+
+    // 2. Open with v2 LibraryDb -> must migrate in-place with ZERO data loss
+    let db = LibraryDb::open(Some(&db_path.to_string_lossy())).expect("migrate v1 -> v2");
+    assert_eq!(db.schema_version(), 2);
+
+    let roots = db.list_roots();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0]["id"], 10);
+    assert_eq!(roots[0]["label"], "LegacyRoot");
+
+    let alb = db.get_album(42).expect("migrated album id 42 must survive");
+    assert_eq!(alb["title"], "Classic Album");
+    assert_eq!(alb["artist"], "Classic Artist");
+    assert_eq!(alb["cover_hash"], "0123456789abcdef");
+    assert_eq!(alb["reviewed_count"], 1);
+
+    let t1 = db.get_track(100, true).expect("track 100 must survive");
+    assert_eq!(t1["title"], "Opening");
+    assert_eq!(t1["reviewed"], false);
+
+    let t2 = db.get_track(101, true).expect("track 101 must survive");
+    assert_eq!(t2["title"], "Acoustic");
+    assert_eq!(t2["reviewed"], true);
+    assert_eq!(t2["reviewed_note"], "Verified vinyl master");
+    assert_eq!(t2["reviewed_at"], "2026-01-02T12:34:56Z");
+
+    let drops = db.list_recent_quick_drops(10);
+    assert_eq!(drops.len(), 1);
+    assert_eq!(drops[0]["label"], "Legacy Drop");
+
+    // 3. Migrated v2 DB must now accept multiple distinct albums sharing the same folder_key
+    let flat_dir = dir.path().join("FlatFolder");
+    fs::create_dir_all(&flat_dir).unwrap();
+    let multi = db
+        .upsert_folder_results(
+            &flat_dir.to_string_lossy(),
+            &[
+                json!({
+                    "archivo": "a.flac",
+                    "ruta": flat_dir.join("a.flac").to_string_lossy(),
+                    "veredicto": "GENUINE LOSSLESS",
+                    "score": 0.95,
+                    "meta": {"sample_rate": 44100, "bits_per_sample": 16, "album_tag": "First Split"},
+                    "md5": {"estado": "match"},
+                    "esp": {"techo_hz": 22050.0},
+                }),
+                json!({
+                    "archivo": "b.flac",
+                    "ruta": flat_dir.join("b.flac").to_string_lossy(),
+                    "veredicto": "GENUINE LOSSLESS",
+                    "score": 0.95,
+                    "meta": {"sample_rate": 44100, "bits_per_sample": 16, "album_tag": "Second Split"},
+                    "md5": {"estado": "match"},
+                    "esp": {"techo_hz": 22050.0},
+                }),
+            ],
+            "17.4",
+            None,
+            true,
+            false,
+            |_, _| None,
+        )
+        .expect("split albums in migrated v2 db");
+    assert_eq!(multi.len(), 2);
+}
+
+#[test]
+fn flat_multi_album_folder_splits_cleanly_with_modal_format_and_preserves_reviews() {
+    let dir = TempTestDir::new("libdb_flat_split");
+    let db = LibraryDb::open(Some(&dir.path().join("library.db").to_string_lossy())).unwrap();
+    let flat = dir.path().join("Downloads");
+    fs::create_dir_all(&flat).unwrap();
+
+    let sig = gen_clean_stereo_program(44100, 0.25, 901);
+    let write_tagged = |fname: &str, comments: &[(&str, &str)]| {
+        let mut opts = FlacEncodeOptions::new(44100, 2, 16);
+        for &(k, v) in comments {
+            opts.vorbis_comments.push((k.to_string(), v.to_string()));
+        }
+        dir.write_file(&format!("Downloads/{fname}"), &encode_flac_f64(&sig, &opts))
+    };
+
+    let p1 = write_tagged(
+        "cancion1.flac",
+        &[
+            ("TITLE", "Song A1"),
+            ("ARTIST", "Artist Alpha"),
+            ("ALBUMARTIST", "Artist Alpha"),
+            ("ALBUM", "Alpha Album"),
+            ("DATE", "2012"),
+            ("TRACKNUMBER", "01"),
+        ],
+    );
+    let p2 = write_tagged(
+        "cancion2.flac",
+        &[
+            ("TITLE", "Song A2"),
+            ("ARTIST", "Artist Alpha"),
+            ("ALBUMARTIST", "Artist Alpha"),
+            ("ALBUM", "Alpha Album"),
+            ("DATE", "2012"),
+            ("TRACKNUMBER", "02"),
+        ],
+    );
+    let p3 = write_tagged(
+        "cancion3.flac",
+        &[
+            ("TITLE", "Song A3 Bonus"),
+            ("ARTIST", "Artist Alpha"),
+            ("ALBUMARTIST", "Artist Alpha"),
+            ("ALBUM", "Alpha Album"),
+            ("DATE", "2012"),
+            ("TRACKNUMBER", "03"),
+        ],
+    );
+    let p4 = write_tagged(
+        "cancion4.flac",
+        &[
+            ("TITLE", "Song B1"),
+            ("ARTIST", "Artist Beta"),
+            ("ALBUMARTIST", "Artist Beta"),
+            ("ALBUM", "Beta Album"),
+            ("DATE", "1989"),
+            ("TRACKNUMBER", "10"),
+        ],
+    );
+
+    let mk = |p: &std::path::Path, bits: i64, verdict: &str| {
+        json!({
+            "archivo": p.file_name().unwrap().to_string_lossy(),
+            "ruta": p.to_string_lossy(),
+            "veredicto": verdict,
+            "score": if verdict == "SUSPICIOUS" { 0.55 } else { 0.95 },
+            "meta": {"sample_rate": 44100, "bits_per_sample": bits},
+            "md5": {"estado": "match"},
+            "esp": {"techo_hz": 22050.0},
+            "problemas": [],
+            "notes": [],
+        })
+    };
+
+    // 2 tracks of Alpha at 16-bit + 1 bonus track at 24-bit -> modal bit_depth must be 16 (not 24)
+    let results = vec![
+        mk(&p1, 16, "GENUINE LOSSLESS"),
+        mk(&p2, 16, "SUSPICIOUS"),
+        mk(&p3, 24, "GENUINE LOSSLESS"),
+        mk(&p4, 16, "GENUINE LOSSLESS"),
+    ];
+    let created = db
+        .upsert_folder_results(
+            &flat.to_string_lossy(),
+            &results,
+            "17.4",
+            None,
+            true,
+            true,
+            |_, _| None,
+        )
+        .unwrap();
+    assert_eq!(created.len(), 2, "flat folder with 2 distinct ALBUM tags must create 2 albums");
+
+    let alpha = created.iter().find(|a| a["title"] == "Alpha Album").unwrap();
+    let beta = created.iter().find(|a| a["title"] == "Beta Album").unwrap();
+    assert_eq!(alpha["artist"], "Artist Alpha");
+    assert_eq!(alpha["year"], "2012");
+    assert_eq!(alpha["track_count"], 3);
+    assert_eq!(alpha["bit_depth"], 16, "modal bit depth must reflect majority 16-bit tracks");
+    assert_eq!(beta["artist"], "Artist Beta");
+    assert_eq!(beta["year"], "1989");
+    assert_eq!(beta["track_count"], 1);
+
+    // Mark Song A2 reviewed and re-upsert -> review must persist
+    let alpha_tracks = db.query_tracks(&TrackQuery {
+        album_id: alpha["id"].as_i64(),
+        ..Default::default()
+    });
+    let a2_id = alpha_tracks
+        .iter()
+        .find(|t| t["title"] == "Song A2")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    db.set_track_reviewed(a2_id, true, "Checked").unwrap();
+
+    db.upsert_folder_results(
+        &flat.to_string_lossy(),
+        &results,
+        "17.4",
+        None,
+        true,
+        true,
+        |_, _| None,
+    )
+    .unwrap();
+    assert_eq!(db.get_track(a2_id, false).unwrap()["reviewed"], true);
+}
+
+#[test]
+fn multidisc_sorting_album_track_search_export_privacy_and_accuraterip_copy() {
+    let dir = TempTestDir::new("libdb_ux_fixes");
+    let db = LibraryDb::open(Some(&dir.path().join("library.db").to_string_lossy())).unwrap();
+    let alb_dir = dir.path().join("SecretUser").join("Double Album");
+    fs::create_dir_all(&alb_dir).unwrap();
+
+    let sig = gen_clean_stereo_program(44100, 0.2, 902);
+    let write_track = |fname: &str, title: &str, artist: &str, trk: &str, disc: &str| {
+        let mut opts = FlacEncodeOptions::new(44100, 2, 16);
+        opts.vorbis_comments.push(("TITLE".into(), title.into()));
+        opts.vorbis_comments.push(("ARTIST".into(), artist.into()));
+        opts.vorbis_comments.push(("ALBUMARTIST".into(), "Various Artists".into()));
+        opts.vorbis_comments.push(("ALBUM".into(), "Soundtrack Anthology".into()));
+        opts.vorbis_comments.push(("TRACKNUMBER".into(), trk.into()));
+        if !disc.is_empty() {
+            opts.vorbis_comments.push(("DISCNUMBER".into(), disc.into()));
+        }
+        dir.write_file(
+            &format!("SecretUser/Double Album/{fname}"),
+            &encode_flac_f64(&sig, &opts),
+        )
+    };
+
+    let p_d1_t1 = write_track("01.flac", "Disc One First", "Singer One", "01", "01");
+    let p_nodisc_t2 = write_track("02.flac", "Missing Disc Second", "Featured Guest", "02", "");
+    let p_d2_t1 = write_track("03.flac", "Disc Two Opener", "Singer Three", "01", "02");
+
+    let mk = |p: &std::path::Path| {
+        json!({
+            "archivo": p.file_name().unwrap().to_string_lossy(),
+            "ruta": p.to_string_lossy(),
+            "veredicto": "GENUINE LOSSLESS",
+            "score": 0.96,
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+            "md5": {"estado": "match"},
+            "accuraterip": {"aplica": true, "sector_aligned": true},
+            "esp": {"techo_hz": 22050.0},
+            "problemas": [],
+            "notes": [],
+        })
+    };
+
+    let alb = db
+        .upsert_album_results(
+            &alb_dir.to_string_lossy(),
+            &[mk(&p_d2_t1), mk(&p_nodisc_t2), mk(&p_d1_t1)],
+            "17.4",
+            None,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+    let aid = alb["id"].as_i64().unwrap();
+
+    // 1. Missing DISCNUMBER sorts alongside Disc 1 (track 02 after Disc 01 track 01, before Disc 02)
+    let ordered_titles: Vec<String> = db
+        .query_tracks(&TrackQuery {
+            album_id: Some(aid),
+            sort_by: "num".into(),
+            sort_desc: false,
+            ..Default::default()
+        })
+        .into_iter()
+        .map(|t| t["title"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ordered_titles,
+        vec!["Disc One First", "Missing Disc Second", "Disc Two Opener"],
+        "missing DISCNUMBER must sort as Disc 1 instead of ahead of Disc 01"
+    );
+
+    // 2. query_albums finds albums matching a track's title or featured artist
+    let by_title = db.query_albums(None, "all", "Disc Two Opener", "artist", false);
+    assert_eq!(by_title.len(), 1);
+    let by_artist = db.query_albums(None, "all", "Featured Guest", "artist", false);
+    assert_eq!(by_artist.len(), 1);
+
+    // 3. Command palette SQLite search returns matching albums + tracks
+    let cmd = db.search_command_palette("Featured Guest", 10);
+    assert_eq!(cmd["albums"].as_array().unwrap().len(), 1);
+    assert_eq!(cmd["tracks"].as_array().unwrap().len(), 1);
+
+    // 4. CSV & JSON exports obey PathPrivacyOptions
+    let csv_priv = dir.path().join("priv.csv");
+    db.export_tracks_csv_with_privacy(
+        &csv_priv.to_string_lossy(),
+        &TrackQuery::default(),
+        PathPrivacyOptions::default(),
+    )
+    .unwrap();
+    let csv_txt = fs::read_to_string(&csv_priv).unwrap();
+    assert!(!csv_txt.contains("SecretUser"), "default private CSV must omit drive/user path");
+    assert!(csv_txt.contains("Double Album/01.flac"));
+
+    let json_nofolder = dir.path().join("nofolder.json");
+    db.export_tracks_json_with_privacy(
+        &json_nofolder.to_string_lossy(),
+        &TrackQuery::default(),
+        PathPrivacyOptions {
+            include_drive_path: false,
+            include_folder_names: false,
+        },
+    )
+    .unwrap();
+    let json_txt = fs::read_to_string(&json_nofolder).unwrap();
+    assert!(!json_txt.contains("SecretUser"));
+    assert!(!json_txt.contains("Double Album"));
+    assert!(!json_txt.contains("file_key"), "private JSON export must omit local file_key");
+    assert!(json_txt.contains("\"01.flac\""));
+
+    // 5. AccurateRip copy reflects local CDDA sector alignment & singular/verdict wording
+    let single_prob = summarize_album_coherence(&[json!({
+        "veredicto": "PROBABLY LOSSLESS",
+        "accuraterip": {"aplica": true},
+    })]);
+    assert!(
+        single_prob.contains("CDDA sector-aligned (AccurateRip CRC computed)")
+            && single_prob.contains("track probably lossless"),
+        "unexpected single-track summary: {single_prob}"
+    );
+    let multi_gen = summarize_album_coherence(&[
+        json!({"veredicto": "GENUINE LOSSLESS", "accuraterip": {"aplica": true}}),
+        json!({"veredicto": "GENUINE LOSSLESS", "accuraterip": {"aplica": true}}),
+    ]);
+    assert!(
+        multi_gen.contains("CDDA sector-aligned (AccurateRip CRC computed)")
+            && multi_gen.contains("all tracks verified lossless"),
+        "unexpected multi-track summary: {multi_gen}"
+    );
+}
+
+#[test]
+fn footer_rescan_includes_quick_drop_standalone_albums_without_roots() {
+    let dir = TempTestDir::new("libdb_standalone_rescan");
+    let db = Arc::new(
+        LibraryDb::open(Some(&dir.path().join("library.db").to_string_lossy())).unwrap(),
+    );
+    let standalone_dir = dir.path().join("StandaloneQuickDrop");
+    let sig = gen_clean_stereo_program(44100, 0.2, 903);
+    let flac_path = dir.write_file(
+        "StandaloneQuickDrop/01 - Track.flac",
+        &encode_flac_f64(&sig, &FlacEncodeOptions::new(44100, 2, 16)),
+    );
+
+    // Promote a standalone album with root_id = None and outdated engine_version = "17.3"
+    db.upsert_album_results(
+        &standalone_dir.to_string_lossy(),
+        &[json!({
+            "archivo": "01 - Track.flac",
+            "ruta": flac_path.to_string_lossy(),
+            "veredicto": "GENUINE LOSSLESS",
+            "score": 0.95,
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+            "md5": {"estado": "match"},
+            "esp": {"techo_hz": 22050.0},
+        })],
+        "17.3",
+        None,
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    assert!(db.list_roots().is_empty());
+    assert_eq!(db.list_standalone_album_folders().len(), 1);
+
+    let scanner = ScanManager::new(
+        Arc::clone(&db),
+        "17.4",
+        dir.path().join("covers").to_string_lossy().into_owned(),
+        dir.path().join("specs").to_string_lossy().into_owned(),
+        Arc::new(|_| {}),
+    );
+    let res = scanner.enqueue_all_roots_scan(false, 1, true, false, "album", None);
+    assert_eq!(
+        res["queued"], 1,
+        "footer Rescan must queue outdated Quick-Drop standalone albums even with no Library Folders: {res}"
+    );
+    scanner.shutdown();
 }

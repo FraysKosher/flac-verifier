@@ -22,7 +22,7 @@ use flac_verifier_core::batch::{
     analyze_files_parallel, collect_flac_files, run_batch_two_phase,
 };
 use flac_verifier_core::cache::to_json_line;
-use flac_verifier_core::report_pdf::generate_pdf_report;
+use flac_verifier_core::report_pdf::{generate_pdf_report_with_options, PathPrivacyOptions};
 use flac_verifier_core::report_png::save_spectrogram_png;
 use flac_verifier_core::spectral::SpectralMode;
 use flac_verifier_core::spectrogram::{
@@ -57,6 +57,7 @@ struct ParsedArgs {
     use_cache: bool,
     save_png: bool,
     generate_pdf: bool,
+    pdf_privacy: PathPrivacyOptions,
     output_dir: Option<PathBuf>,
     target_path: Option<PathBuf>,
     files: Vec<PathBuf>,
@@ -89,6 +90,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, String> {
             use_cache: true,
             save_png: false,
             generate_pdf: false,
+            pdf_privacy: PathPrivacyOptions::default(),
             output_dir: None,
             target_path: None,
             files: Vec::new(),
@@ -106,6 +108,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, String> {
             use_cache: true,
             save_png: false,
             generate_pdf: false,
+            pdf_privacy: PathPrivacyOptions::default(),
             output_dir: None,
             target_path: None,
             files: Vec::new(),
@@ -123,6 +126,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut use_cache = true;
     let mut save_png = false;
     let mut generate_pdf = false;
+    let mut pdf_privacy = PathPrivacyOptions::default();
     let mut output_dir: Option<PathBuf> = None;
     let mut target_path: Option<PathBuf> = None;
     let mut files: Vec<PathBuf> = Vec::new();
@@ -211,6 +215,8 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, String> {
             "--no-cache" => use_cache = false,
             "--png" => save_png = true,
             "--pdf" => generate_pdf = true,
+            "--include-drive-path" => pdf_privacy.include_drive_path = true,
+            "--hide-folder-names" => pdf_privacy.include_folder_names = false,
             "--output-dir" => {
                 let d = take_value("--output-dir", inline_val, &mut idx)?;
                 let clean = d.trim().trim_matches('"');
@@ -242,6 +248,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, String> {
         use_cache,
         save_png,
         generate_pdf,
+        pdf_privacy,
         output_dir,
         target_path,
         files,
@@ -319,6 +326,7 @@ fn run_ndjson_path(
     use_cache: bool,
     save_png: bool,
     generate_pdf: bool,
+    pdf_privacy: PathPrivacyOptions,
     output_dir: Option<PathBuf>,
 ) -> ExitCode {
     let files = match collect_flac_files(&target) {
@@ -418,10 +426,11 @@ fn run_ndjson_path(
             .iter()
             .filter(|r| r.get("desde_cache").and_then(|v| v.as_bool()).unwrap_or(false))
             .count();
-        let report = generate_pdf_report(
+        let report = generate_pdf_report_with_options(
             &target,
             &summary.results,
             output_dir.as_deref(),
+            pdf_privacy,
             |r| {
                 r.get("ruta")
                     .and_then(|v| v.as_str())
@@ -467,7 +476,7 @@ fn main() -> ExitCode {
         eprintln!(
             "flac-verifier-rs ({RUST_PORT_PHASE})\n\
              Usage:\n  \
-               flac-verifier-rs --path <file_or_dir> [--mode full|center|seconds] [--seconds N] [--workers N] [--no-cache] [--png] [--pdf] [--output-dir <dir>]\n  \
+               flac-verifier-rs --path <file_or_dir> [--mode full|center|seconds] [--seconds N] [--workers N] [--no-cache] [--png] [--pdf] [--include-drive-path] [--hide-folder-names] [--output-dir <dir>]\n  \
                flac-verifier-rs --analyze [--mode full|center|seconds] [--seconds N] [--workers N] <path1.flac> ...\n  \
                flac-verifier-rs --batch [--mode full|center|seconds] [--seconds N] [--workers N] <path1.flac> ...\n  \
                flac-verifier-rs --phase1 <path1.flac> ...\n  \
@@ -508,6 +517,7 @@ fn main() -> ExitCode {
             parsed.use_cache,
             parsed.save_png,
             parsed.generate_pdf,
+            parsed.pdf_privacy,
             parsed.output_dir,
         );
     }
@@ -612,5 +622,23 @@ mod tests {
 
         let v = parse_cli_args(&sv(&["--version"])).unwrap();
         assert!(v.show_version);
+    }
+
+    #[test]
+    fn pdf_privacy_flags_default_private_and_toggle_cleanly() {
+        let def = parse_cli_args(&sv(&["--path", "/music/album", "--pdf"])).unwrap();
+        assert!(!def.pdf_privacy.include_drive_path);
+        assert!(def.pdf_privacy.include_folder_names);
+
+        let custom = parse_cli_args(&sv(&[
+            "--path",
+            "/music/album",
+            "--pdf",
+            "--include-drive-path",
+            "--hide-folder-names",
+        ]))
+        .unwrap();
+        assert!(custom.pdf_privacy.include_drive_path);
+        assert!(!custom.pdf_privacy.include_folder_names);
     }
 }

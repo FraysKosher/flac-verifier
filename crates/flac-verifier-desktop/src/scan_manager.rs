@@ -16,7 +16,9 @@ use std::time::Instant;
 
 use flac_verifier_core::batch::{collect_flac_files, run_batch_two_phase_cancellable};
 use flac_verifier_core::bits::round_half_even;
-use flac_verifier_core::report_pdf::{generate_pdf_report_cancellable, PdfReportOutcome};
+use flac_verifier_core::report_pdf::{
+    generate_pdf_report_cancellable_with_options, PathPrivacyOptions, PdfReportOutcome,
+};
 use flac_verifier_core::spectral::SpectralMode;
 use flac_verifier_core::spectrogram::SpectrogramGrid;
 use serde_json::{json, Value};
@@ -131,6 +133,7 @@ pub struct ScanManager {
     generated_pdfs: Arc<Mutex<HashSet<String>>>,
     album_pdfs: Arc<Mutex<HashMap<i64, String>>>,
     stale_album_pdfs: Arc<Mutex<HashSet<i64>>>,
+    pdf_privacy: Arc<Mutex<PathPrivacyOptions>>,
 }
 
 impl ScanManager {
@@ -155,7 +158,16 @@ impl ScanManager {
             generated_pdfs: Arc::new(Mutex::new(HashSet::new())),
             album_pdfs: Arc::new(Mutex::new(HashMap::new())),
             stale_album_pdfs: Arc::new(Mutex::new(HashSet::new())),
+            pdf_privacy: Arc::new(Mutex::new(PathPrivacyOptions::default())),
         }
+    }
+
+    pub fn set_pdf_privacy(&self, privacy: PathPrivacyOptions) {
+        *self.pdf_privacy.lock().unwrap_or_else(|e| e.into_inner()) = privacy;
+    }
+
+    pub fn pdf_privacy(&self) -> PathPrivacyOptions {
+        *self.pdf_privacy.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn is_known_generated_pdf(&self, pdf_path: &str) -> bool {
@@ -520,11 +532,18 @@ impl ScanManager {
         let mut total_queued = 0u64;
         let mut total_skipped = 0u64;
         let mut total_discovered = 0u64;
+        let mut scanned_root_keys: Vec<String> = Vec::new();
         for root in self.db.list_roots() {
             let enabled = root.get("enabled").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
             let online = root.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
             if !enabled || !online {
                 continue;
+            }
+            if let Some(rp) = root.get("path").and_then(|v| v.as_str()) {
+                let rk = path_key(rp);
+                if !rk.is_empty() {
+                    scanned_root_keys.push(rk);
+                }
             }
             if let Some(rid) = root.get("id").and_then(|v| v.as_i64()) {
                 if let Ok(info) = self.enqueue_root_scan(
@@ -542,6 +561,71 @@ impl ScanManager {
                 }
             }
         }
+
+        // Also incrementally check Quick-Drop-promoted standalone albums (`root_id IS NULL`)
+        // so footer Rescan does not skip them when no Library Folders are connected.
+        let effective_force = force || no_cache;
+        let clean_mode = if pdf_dest_mode == "custom" {
+            "custom".to_string()
+        } else {
+            "album".to_string()
+        };
+        let norm_pdf_dir = custom_pdf_dir
+            .map(normalize_path)
+            .filter(|s| !s.is_empty());
+        let mut standalone_tasks: Vec<LibraryAlbumTask> = Vec::new();
+        let mut standalone_skipped = 0usize;
+        let mut seen_standalone: HashSet<String> = HashSet::new();
+
+        for folder in self.db.list_standalone_album_folders() {
+            let fkey = path_key(&folder);
+            if fkey.is_empty() || !seen_standalone.insert(fkey.clone()) {
+                continue;
+            }
+            if scanned_root_keys
+                .iter()
+                .any(|rk| crate::library_db::path_key_is_under(&fkey, rk))
+            {
+                continue;
+            }
+            if !Path::new(&folder).is_dir() {
+                continue;
+            }
+            // Only collect `.flac` files directly in this standalone folder (non-recursive)
+            // so rescanning a single Quick-Drop folder does not walk unrelated sibling subdirs.
+            for item in discover_albums(&folder) {
+                if path_key(&item.folder_path) != fkey {
+                    continue;
+                }
+                total_discovered += 1;
+                let plan = self.db.plan_incremental_scan(
+                    &item.folder_path,
+                    &item.flac_files,
+                    &self.engine_version,
+                    effective_force,
+                );
+                if !plan.album_needs_scan && !pdf {
+                    standalone_skipped += 1;
+                    total_skipped += 1;
+                    continue;
+                }
+                standalone_tasks.push(LibraryAlbumTask {
+                    folder_path: item.folder_path,
+                    flac_files: item.flac_files,
+                    root_id: None,
+                    workers,
+                    no_cache,
+                    pdf,
+                    pdf_dest_mode: clean_mode.clone(),
+                    custom_pdf_dir: norm_pdf_dir.clone(),
+                });
+            }
+        }
+        if !standalone_tasks.is_empty() {
+            total_queued += standalone_tasks.len() as u64;
+            self.enqueue_library_tasks(standalone_tasks, standalone_skipped, None);
+        }
+
         json!({
             "queued": total_queued,
             "skipped": total_skipped,
@@ -640,6 +724,7 @@ impl ScanManager {
             let lib_cancel = Arc::clone(&self.lib_cancel);
             let throttle = Arc::clone(&self.last_progress_push);
             let generated_pdfs = Arc::clone(&self.generated_pdfs);
+            let pdf_privacy = Arc::clone(&self.pdf_privacy);
 
             match thread::Builder::new()
                 .name("flac-library-scanner".into())
@@ -654,6 +739,7 @@ impl ScanManager {
                         lib_cancel,
                         throttle,
                         generated_pdfs,
+                        pdf_privacy,
                     );
                 }) {
                 Ok(handle) => {
@@ -798,6 +884,7 @@ impl ScanManager {
         let drop_cancel = Arc::clone(&self.drop_cancel);
         let throttle = Arc::clone(&self.last_progress_push);
         let generated_pdfs = Arc::clone(&self.generated_pdfs);
+        let pdf_privacy = Arc::clone(&self.pdf_privacy);
 
         match thread::Builder::new()
             .name("flac-quick-drop".into())
@@ -812,6 +899,7 @@ impl ScanManager {
                     drop_cancel,
                     throttle,
                     generated_pdfs,
+                    pdf_privacy,
                 );
             }) {
             Ok(handle) => {
@@ -846,26 +934,27 @@ impl ScanManager {
             if results.is_empty() {
                 continue;
             }
-            let flac_paths: Vec<String> = results
-                .iter()
-                .filter_map(|r| r.get("ruta").and_then(|v| v.as_str()).map(normalize_path))
-                .filter(|s| !s.is_empty())
-                .collect();
-            let cover_hash = covers::extract_album_cover(
-                &folder_path,
-                if flac_paths.is_empty() { None } else { Some(&flac_paths) },
-                Some(&self.covers_dir),
-            );
-            if let Ok(alb) = self.db.upsert_album_results(
+            if let Ok(albs) = self.db.upsert_folder_results(
                 &folder_path,
                 &results,
                 &self.engine_version,
                 None,
-                cover_hash.as_deref(),
                 false,
                 true,
+                |group_paths, allow_sidecar| {
+                    covers::extract_album_cover_with_options(
+                        &folder_path,
+                        if group_paths.is_empty() {
+                            None
+                        } else {
+                            Some(group_paths)
+                        },
+                        Some(&self.covers_dir),
+                        allow_sidecar,
+                    )
+                },
             ) {
-                saved.push(alb);
+                saved.extend(albs);
             }
         }
         saved
@@ -896,6 +985,7 @@ impl ScanManager {
             results.push(val);
         }
 
+        let privacy = self.pdf_privacy();
         let outcome = render_pdf_with_spec_cache(
             Path::new(&norm_folder),
             &results,
@@ -903,6 +993,7 @@ impl ScanManager {
             &self.specs_dir,
             Some((&self.db, &meta_by_path)),
             None,
+            privacy,
         );
         if outcome.ok {
             if let Some(ref p) = outcome.ruta {
@@ -967,6 +1058,7 @@ impl ScanManager {
             }
         }
 
+        let privacy = self.pdf_privacy();
         let mut pdf_paths = Vec::new();
         let mut errors = Vec::new();
         for (target_path, results) in ordered_pairs {
@@ -977,6 +1069,7 @@ impl ScanManager {
                 &self.specs_dir,
                 None,
                 None,
+                privacy,
             );
             if outcome.ok {
                 if let Some(p) = outcome.ruta {
@@ -1155,8 +1248,15 @@ fn render_pdf_with_spec_cache(
     specs_dir: &str,
     db_hint: Option<(&LibraryDb, &HashMap<String, TrackSpecHint>)>,
     cancel: Option<&AtomicBool>,
+    privacy: PathPrivacyOptions,
 ) -> PdfReportOutcome {
-    generate_pdf_report_cancellable(analyzed_path, results, output_dir, cancel, |res| {
+    generate_pdf_report_cancellable_with_options(
+        analyzed_path,
+        results,
+        output_dir,
+        cancel,
+        privacy,
+        |res| {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return None;
         }
@@ -1220,6 +1320,7 @@ fn library_worker_loop(
     lib_cancel: Arc<AtomicBool>,
     throttle: Arc<Mutex<Option<Instant>>>,
     generated_pdfs: Arc<Mutex<HashSet<String>>>,
+    pdf_privacy: Arc<Mutex<PathPrivacyOptions>>,
 ) {
     let (lock, cvar) = &*lib_state;
     {
@@ -1344,21 +1445,27 @@ fn library_worker_loop(
 
         let mut errors: Vec<String> = Vec::new();
         let album_row: Option<Value> = if !summary.results.is_empty() {
-            let cover_hash = covers::extract_album_cover(
-                &task.folder_path,
-                Some(&task.flac_files),
-                Some(&covers_dir),
-            );
-            match db.upsert_album_results(
+            match db.upsert_folder_results(
                 &task.folder_path,
                 &summary.results,
                 &engine_version,
                 task.root_id,
-                cover_hash.as_deref(),
                 true,
                 true,
+                |group_paths, allow_sidecar| {
+                    covers::extract_album_cover_with_options(
+                        &task.folder_path,
+                        if group_paths.is_empty() {
+                            Some(&task.flac_files)
+                        } else {
+                            Some(group_paths)
+                        },
+                        Some(&covers_dir),
+                        allow_sidecar,
+                    )
+                },
             ) {
-                Ok(row) => Some(row),
+                Ok(rows) => rows.into_iter().next(),
                 Err(err) => {
                     errors.push(err);
                     None
@@ -1375,6 +1482,7 @@ fn library_worker_loop(
             } else {
                 None
             };
+            let privacy = *pdf_privacy.lock().unwrap_or_else(|e| e.into_inner());
             let outcome = render_pdf_with_spec_cache(
                 Path::new(&task.folder_path),
                 &summary.results,
@@ -1382,6 +1490,7 @@ fn library_worker_loop(
                 &specs_dir,
                 None,
                 Some(&lib_cancel),
+                privacy,
             );
             if outcome.ok {
                 if let Some(p) = outcome.ruta {
@@ -1470,6 +1579,7 @@ fn quick_drop_worker_loop(
     drop_cancel: Arc<AtomicBool>,
     throttle: Arc<Mutex<Option<Instant>>>,
     generated_pdfs: Arc<Mutex<HashSet<String>>>,
+    pdf_privacy: Arc<Mutex<PathPrivacyOptions>>,
 ) {
     let total_albums = job.album_targets.len();
     let mut total_tracks = 0usize;
@@ -1566,6 +1676,7 @@ fn quick_drop_worker_loop(
                 } else {
                     None
                 };
+                let privacy = *pdf_privacy.lock().unwrap_or_else(|e| e.into_inner());
                 let outcome = render_pdf_with_spec_cache(
                     Path::new(target),
                     &summary.results,
@@ -1573,6 +1684,7 @@ fn quick_drop_worker_loop(
                     &specs_dir,
                     None,
                     Some(&drop_cancel),
+                    privacy,
                 );
                 if outcome.ok {
                     if let Some(p) = outcome.ruta {

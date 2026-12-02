@@ -47,8 +47,8 @@ const VIEW_TITLES = {
 };
 
 const state = {
-  appVersion: "4.0.2",
-  engineVersion: "17.3",
+  appVersion: "4.1.0",
+  engineVersion: "17.4",
   portable: false,
   theme: "dark",
   cpuCount: 8,
@@ -65,6 +65,8 @@ const state = {
     albums_sort_desc: false,
     library_pdf: false,
     library_no_cache: false,
+    report_include_drive_path: false,
+    report_include_folder_names: true,
   },
   counts: {
     albums: 0, tracks: 0, genuine: 0, suspicious: 0, flagged: 0,
@@ -159,6 +161,8 @@ const state = {
 };
 
 let searchTimer = null;
+let cmdSearchTimer = null;
+let cmdSearchSeq = 0;
 let specPrefetchTimer = null;
 let virtualBound = null;
 let dragDepth = 0;
@@ -361,7 +365,7 @@ function renderSidebarChrome() {
   $("#engine-ver-footer").textContent = `Engine ${state.engineVersion}`;
   $("#db-mode-label").textContent = state.portable ? "Portable · SQLite" : "library.db · SQLite";
 
-  $("#brand-ver").textContent = String(state.appVersion || "4.0.2");
+  $("#brand-ver").textContent = String(state.appVersion || "4.1.0");
 
   // Active nav highlighting
   $$(".nav-item").forEach((btn) => {
@@ -1581,6 +1585,20 @@ function renderTrackRowHTML(t, showAlbum) {
   const md5Glyph = md5 === "match" ? "✓" : (md5 === "mismatch" ? "✕" : "—");
   const md5Color = md5 === "match" ? "var(--ok)" : (md5 === "mismatch" ? "var(--bad)" : "var(--text-tertiary)");
 
+  const trackArtist = String(t.artist || "").trim();
+  const displayArtist = trackArtist || String(t.album_artist || "").trim();
+  const activeAlbArtist = state.activeAlbum ? String(state.activeAlbum.artist || "").trim() : "";
+  const showDetailArtist = !showAlbum
+    && trackArtist.length > 0
+    && (
+      !activeAlbArtist
+      || activeAlbArtist.toLowerCase() === "various artists"
+      || trackArtist.toLowerCase() !== activeAlbArtist.toLowerCase()
+    );
+  const subText = showAlbum
+    ? (displayArtist + (t.album_title ? (displayArtist ? " — " : "") + t.album_title : ""))
+    : (showDetailArtist ? trackArtist : "");
+
   return `
     <tr class="track-row ${sel} ${rev}" data-track-id="${t.id}">
       <td class="mono" style="color:var(--text-tertiary)">${esc(t.track_number || "—")}</td>
@@ -1589,7 +1607,7 @@ function renderTrackRowHTML(t, showAlbum) {
           ${showAlbum ? `<div class="mini-cover">${renderCoverHTML(t.cover_hash, seed)}</div>` : ""}
           <div class="track-text">
             <div class="track-name" title="${esc(t.title)}">${esc(t.title)}</div>
-            ${showAlbum ? `<div class="track-sub" title="${esc((t.album_artist || t.artist) + " — " + (t.album_title || ""))}">${esc(t.album_artist || t.artist || "")}${t.album_title ? " — " + esc(t.album_title) : ""}</div>` : ""}
+            ${subText ? `<div class="track-sub" title="${esc(subText)}">${esc(subText)}</div>` : ""}
           </div>
         </div>
       </td>
@@ -1648,6 +1666,28 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "") {
     return;
   }
 
+  // Insert fixed-height multi-disc section headers in Album Detail when >1 disc is present.
+  let displayRows = rows.map((t) => ({ _discHeader: false, track: t }));
+  if (!showAlbum && state.view === "album_detail" && state.sortKey === "num" && !state.sortDesc) {
+    const parseDisc = (t) => {
+      const n = Number.parseInt(String(t.disc_number || ""), 10);
+      return Number.isFinite(n) && n > 0 ? n : 1;
+    };
+    const distinctDiscs = new Set(rows.map(parseDisc));
+    if (distinctDiscs.size > 1) {
+      displayRows = [];
+      let curDisc = null;
+      for (const t of rows) {
+        const d = parseDisc(t);
+        if (d !== curDisc) {
+          curDisc = d;
+          displayRows.push({ _discHeader: true, disc: d });
+        }
+        displayRows.push({ _discHeader: false, track: t });
+      }
+    }
+  }
+
   let lastRange = "";
   const paintSlice = () => {
     const heroEl = vp.querySelector(".album-hero");
@@ -1655,17 +1695,22 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "") {
     const scrollTop = Math.max(0, vp.scrollTop - headerOffset);
     const viewH = vp.clientHeight || 680;
     const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
-    const endIdx = Math.min(rows.length, Math.ceil((scrollTop + viewH) / ROW_HEIGHT) + OVERSCAN);
+    const endIdx = Math.min(displayRows.length, Math.ceil((scrollTop + viewH) / ROW_HEIGHT) + OVERSCAN);
     const key = `${startIdx}:${endIdx}:${state.selectedTrack ? state.selectedTrack.id : ""}`;
     if (key === lastRange) return;
     lastRange = key;
 
     const topPad = startIdx * ROW_HEIGHT;
-    const botPad = (rows.length - endIdx) * ROW_HEIGHT;
+    const botPad = (displayRows.length - endIdx) * ROW_HEIGHT;
     let html = "";
     if (topPad > 0) html += `<tr class="spacer-row" style="height:${topPad}px"><td colspan="1"></td></tr>`;
     for (let i = startIdx; i < endIdx; i++) {
-      html += renderTrackRowHTML(rows[i], showAlbum);
+      const item = displayRows[i];
+      if (item._discHeader) {
+        html += `<tr class="disc-header-row"><td colspan="8">Disc ${item.disc}</td></tr>`;
+      } else {
+        html += renderTrackRowHTML(item.track, showAlbum);
+      }
     }
     if (botPad > 0) html += `<tr class="spacer-row" style="height:${botPad}px"><td colspan="1"></td></tr>`;
     tbody.innerHTML = html;
@@ -1998,7 +2043,7 @@ function formatInspectorTitle(t) {
 }
 
 function formatInspectorSubtitle(t) {
-  const artist = String(t.album_artist || t.artist || "").trim();
+  const artist = String(t.artist || t.album_artist || "").trim();
   const album = String(t.album_title || "").trim();
   if (artist && album) return `${artist} — ${album}`;
   return artist || album || "";
@@ -2836,6 +2881,15 @@ function renderSettingsModal() {
   $("#settings-pdf-dir-row").hidden = dest !== "custom";
   $("#inp-settings-pdf-dir").value = state.settings.custom_pdf_dir || "";
 
+  const incFolders = state.settings.report_include_folder_names !== false;
+  const driveChk = $("#chk-settings-report-drive-path");
+  const folderChk = $("#chk-settings-report-folder-names");
+  if (folderChk) folderChk.checked = incFolders;
+  if (driveChk) {
+    driveChk.checked = incFolders && Boolean(state.settings.report_include_drive_path);
+    driveChk.disabled = !incFolders;
+  }
+
   $("#chk-offline-mode").checked = Boolean(state.settings.offline_mode);
   const info = state.updateInfo;
   const installBtn = $("#btn-install-update");
@@ -2868,9 +2922,8 @@ function closeCmd() {
   $("#cmd-modal").classList.remove("open");
 }
 
-function renderCmd(query) {
-  const lq = String(query || "").toLowerCase().trim();
-  const base = [
+function buildCmdBaseItems() {
+  return [
     { kind: "Action", label: "Add Music Library Folder…", meta: "Library", run: () => triggerAddLibraryFolder() },
     { kind: "Action", label: "Toggle Dark / Light Theme", meta: "Appearance", run: () => toggleTheme() },
     { kind: "Action", label: "Settings & Updates", meta: state.settings.offline_mode ? "Offline" : `v${state.appVersion}`, run: () => openSettings() },
@@ -2879,30 +2932,9 @@ function renderCmd(query) {
     { kind: "View", label: "Open Quick Drop", meta: "One-off audit", run: () => navigateView("drop") },
     { kind: "Action", label: "Run Incremental Library Scan", meta: `Engine ${state.engineVersion}`, run: () => api() && api().rescan_library(null, false) },
   ];
-  const albumCmds = state.albums.slice(0, 20).map((a) => ({
-    kind: "Album",
-    label: `${a.artist} — ${a.title}`,
-    meta: formatAlbumFormat(a.bit_depth, a.sample_rate),
-    run: () => {
-      state.view = "album_detail";
-      state.albumId = a.id;
-      state.smartFilter = null;
-      state.pill = "all";
-      updatePillUI();
-      refreshCurrentView();
-    },
-  }));
-  const trackCmds = state.tracks.slice(0, 20).map((t) => ({
-    kind: "Track",
-    label: t.title,
-    meta: t.primary_finding || t.verdict,
-    run: () => selectLibraryTrack(t.id),
-  }));
+}
 
-  const items = [...base, ...albumCmds, ...trackCmds]
-    .filter((i) => !lq || i.label.toLowerCase().includes(lq) || String(i.meta).toLowerCase().includes(lq))
-    .slice(0, 10);
-
+function paintCmdItems(items) {
   state.cmdItems = items;
   state.cmdActiveIdx = Math.min(state.cmdActiveIdx, Math.max(0, items.length - 1));
   $("#cmd-results").innerHTML = items.map((i, idx) => `
@@ -2918,6 +2950,66 @@ function renderCmd(query) {
       closeCmd();
     };
   });
+}
+
+function mapAlbumsToCmd(albums) {
+  return (albums || []).map((a) => ({
+    kind: "Album",
+    label: `${a.artist} — ${a.title}`,
+    meta: formatAlbumFormat(a.bit_depth, a.sample_rate),
+    run: () => {
+      state.view = "album_detail";
+      state.albumId = a.id;
+      state.smartFilter = null;
+      state.pill = "all";
+      updatePillUI();
+      refreshCurrentView();
+    },
+  }));
+}
+
+function mapTracksToCmd(tracks) {
+  return (tracks || []).map((t) => {
+    const artist = String(t.artist || t.album_artist || "").trim();
+    return {
+      kind: "Track",
+      label: artist ? `${artist} — ${t.title}` : t.title,
+      meta: t.primary_finding || t.verdict,
+      run: () => selectLibraryTrack(t.id),
+    };
+  });
+}
+
+function renderCmd(query) {
+  const rawQuery = String(query || "").trim();
+  const lq = rawQuery.toLowerCase();
+  const base = buildCmdBaseItems().filter(
+    (i) => !lq || i.label.toLowerCase().includes(lq) || String(i.meta).toLowerCase().includes(lq)
+  );
+
+  // Instant in-memory preview while the debounced SQLite search runs across the full library.
+  const localAlbums = mapAlbumsToCmd(state.albums.slice(0, 20)).filter(
+    (i) => !lq || i.label.toLowerCase().includes(lq) || String(i.meta).toLowerCase().includes(lq)
+  );
+  const localTracks = mapTracksToCmd(state.tracks.slice(0, 20)).filter(
+    (i) => !lq || i.label.toLowerCase().includes(lq) || String(i.meta).toLowerCase().includes(lq)
+  );
+  paintCmdItems([...base, ...localAlbums, ...localTracks].slice(0, 10));
+
+  clearTimeout(cmdSearchTimer);
+  const seq = ++cmdSearchSeq;
+  if (!api() || typeof api().search_library !== "function") return;
+  cmdSearchTimer = setTimeout(async () => {
+    const res = await api().search_library(rawQuery, 10);
+    if (seq !== cmdSearchSeq || !$("#cmd-modal").classList.contains("open")) return;
+    if (!res || !res.ok) return;
+    const dbAlbums = mapAlbumsToCmd(res.albums);
+    const dbTracks = mapTracksToCmd(res.tracks);
+    const merged = rawQuery
+      ? [...dbAlbums, ...dbTracks, ...base].slice(0, 10)
+      : [...base, ...dbAlbums, ...dbTracks].slice(0, 10);
+    paintCmdItems(merged);
+  }, rawQuery ? 90 : 0);
 }
 
 function bindStaticEvents() {
@@ -3120,6 +3212,28 @@ function bindStaticEvents() {
       await api().save_preferences({ custom_pdf_dir: picked.path });
     }
   };
+  const drivePathChk = $("#chk-settings-report-drive-path");
+  if (drivePathChk) {
+    drivePathChk.onchange = async (e) => {
+      const enabled = e.target.checked;
+      state.settings.report_include_drive_path = enabled;
+      if (api()) await api().save_preferences({ report_include_drive_path: enabled });
+    };
+  }
+  const folderNamesChk = $("#chk-settings-report-folder-names");
+  if (folderNamesChk) {
+    folderNamesChk.onchange = async (e) => {
+      const enabled = e.target.checked;
+      state.settings.report_include_folder_names = enabled;
+      const updates = { report_include_folder_names: enabled };
+      if (!enabled) {
+        state.settings.report_include_drive_path = false;
+        updates.report_include_drive_path = false;
+      }
+      renderSettingsModal();
+      if (api()) await api().save_preferences(updates);
+    };
+  }
 
   $("#search-input").addEventListener("input", (e) => {
     state.search = e.target.value;
@@ -3259,7 +3373,8 @@ function bindStaticEvents() {
     else {
       const res = await api().rescan_library(null, false);
       if (res && res.scan && res.scan.queued === 0) {
-        showToast("Library already up to date");
+        const empty = Number(res.scan.discovered || 0) === 0 && Number(state.counts.albums || 0) === 0;
+        showToast(empty ? "No library folders or albums to scan" : "Library already up to date");
       }
     }
   };

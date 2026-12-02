@@ -226,11 +226,26 @@ fn read_sidecar_bytes(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Extracts and caches one `320x320` WebP cover for an album folder.
+/// Extracts and caches one `320x320` cover for an album folder.
 pub fn extract_album_cover(
     album_folder: &str,
     flac_paths: Option<&[String]>,
     cache_dir: Option<&str>,
+) -> Option<String> {
+    extract_album_cover_with_options(album_folder, flac_paths, cache_dir, true)
+}
+
+/// Extracts and caches one `320x320` cover for an album group.
+///
+/// When `allow_sidecar` is `false` (used when a flat directory contains tracks
+/// from multiple distinct albums), only embedded `METADATA_BLOCK_PICTURE` art
+/// from that group's tracks is used so a stray `cover.jpg` cannot stamp onto
+/// unrelated albums.
+pub fn extract_album_cover_with_options(
+    album_folder: &str,
+    flac_paths: Option<&[String]>,
+    cache_dir: Option<&str>,
+    allow_sidecar: bool,
 ) -> Option<String> {
     let folder_norm = normalize_path(album_folder);
     let files: Vec<PathBuf> = if let Some(list) = flac_paths {
@@ -270,11 +285,13 @@ pub fn extract_album_cover(
         }
     }
 
-    // 2. Sidecar files in the album directory.
-    for sidecar in find_sidecar_candidates(&folder_norm) {
-        if let Some(raw) = read_sidecar_bytes(&sidecar) {
-            if let Some(cached) = cache_cover_bytes(&raw, cache_dir) {
-                return Some(cached);
+    // 2. Sidecar files in the album directory (disabled for split flat folders).
+    if allow_sidecar {
+        for sidecar in find_sidecar_candidates(&folder_norm) {
+            if let Some(raw) = read_sidecar_bytes(&sidecar) {
+                if let Some(cached) = cache_cover_bytes(&raw, cache_dir) {
+                    return Some(cached);
+                }
             }
         }
     }

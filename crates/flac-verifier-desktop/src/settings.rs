@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use flac_verifier_core::report_pdf::PathPrivacyOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -18,6 +19,10 @@ const VALID_ALBUM_SORTS: &[&str] = &[
     "artist", "title", "flagged", "year", "format", "tracks", "recent",
 ];
 const VALID_STARTUP_VIEWS: &[&str] = &["auto", "drop", "albums"];
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct V3Settings {
@@ -33,6 +38,10 @@ pub struct V3Settings {
     pub albums_sort_desc: bool,
     pub library_pdf: bool,
     pub library_no_cache: bool,
+    #[serde(default)]
+    pub report_include_drive_path: bool,
+    #[serde(default = "default_true")]
+    pub report_include_folder_names: bool,
 }
 
 impl Default for V3Settings {
@@ -50,11 +59,20 @@ impl Default for V3Settings {
             albums_sort_desc: false,
             library_pdf: false,
             library_no_cache: false,
+            report_include_drive_path: false,
+            report_include_folder_names: true,
         }
     }
 }
 
 impl V3Settings {
+    pub fn path_privacy_options(&self) -> PathPrivacyOptions {
+        PathPrivacyOptions {
+            include_drive_path: self.report_include_drive_path,
+            include_folder_names: self.report_include_folder_names,
+        }
+    }
+
     pub fn merge_json(&mut self, obj: &serde_json::Map<String, Value>) {
         if let Some(v) = obj.get("theme").and_then(|v| v.as_str()) {
             if matches!(v, "dark" | "light") {
@@ -103,6 +121,12 @@ impl V3Settings {
         }
         if let Some(v) = obj.get("library_no_cache").and_then(|v| v.as_bool()) {
             self.library_no_cache = v;
+        }
+        if let Some(v) = obj.get("report_include_drive_path").and_then(|v| v.as_bool()) {
+            self.report_include_drive_path = v;
+        }
+        if let Some(v) = obj.get("report_include_folder_names").and_then(|v| v.as_bool()) {
+            self.report_include_folder_names = v;
         }
     }
 }
