@@ -114,12 +114,14 @@ jobs:
           $setupSha = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $portSha  = (Get-FileHash -LiteralPath $portablePath -Algorithm SHA256).Hash.ToLowerInvariant()
           $baseDl   = "https://github.com/FraysKosher/flac-verifier/releases/download/$tag"
+          $coreLib  = Get-Content -LiteralPath "crates\flac-verifier-core\src\lib.rs" -Raw
+          $engVer   = if ($coreLib -match 'pub const ENGINE_VERSION:\s*&str\s*=\s*"([^"]+)"') { $Matches[1] } else { "17.4" }
           $manifest = [ordered]@{
             version      = $ver
             tag          = $tag
             published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
             release_url  = "https://github.com/FraysKosher/flac-verifier/releases/tag/$tag"
-            notes        = "FLAC VERIFIER $tag (Engine 17.3 · Pure Rust)"
+            notes        = "FLAC VERIFIER $tag (Engine $engVer · Pure Rust)"
             installer    = [ordered]@{
               filename = $setupName
               url      = "$baseDl/$setupName"
