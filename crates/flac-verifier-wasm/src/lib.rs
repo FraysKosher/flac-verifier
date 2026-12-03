@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FLAC VERIFIER Contributors
 //! Zero-dependency WebAssembly (`wasm32-unknown-unknown`) C-ABI entry point
-//! for FLAC VERIFIER Engine 17.5.
+//! for FLAC VERIFIER Engine 17.6.
 //!
 //! Exports:
 //! - `fv_engine_version_ptr` / `fv_engine_version_len`
 //! - `fv_alloc` / `fv_dealloc`
 //! - `fv_result_ptr` / `fv_result_len` / `fv_result_clear`
-//! - `fv_analyze_flac`           -> full Engine 17.5 forensic JSON (16/24/32-bit RFC 9639)
+//! - `fv_analyze_flac`           -> full Engine 17.6 forensic JSON (16/24/32-bit RFC 9639)
 //! - `fv_apply_album_coherence`  -> album-level coherence over a JSON array of tracks
 //! - `fv_spectrogram_grid`       -> compact binary header (32 B) + `[height, width]` u8 dBFS grid
 
@@ -98,7 +98,7 @@ pub extern "C" fn fv_result_clear() {
     });
 }
 
-/// Runs full Engine 17.5 forensic analysis over in-memory FLAC bytes.
+/// Runs full Engine 17.6 forensic analysis over in-memory FLAC bytes.
 ///
 /// `mode_code`: `0` = full, `1` = center, `2` = seconds.
 /// `seconds`: positive duration when `mode_code == 2`, ignored otherwise.

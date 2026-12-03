@@ -36,7 +36,7 @@
     "copyright": "Copyright (C) 2026 FLAC VERIFIER Contributors",
     "license": "AGPL-3.0-or-later",
     "category": "Music",
-    "shortDescription": "Forensic FLAC authenticity verifier (Engine 17.5)",
+    "shortDescription": "Forensic FLAC authenticity verifier (Engine 17.6)",
     "longDescription": "Open-source forensic audio verifier that detects lossy transcodes (MP3, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural upscales, upscaled Hi-Res, and fake 24/32-bit FLAC containers with a persistent SQLite library, interactive Canvas spectrograms, and pure-Rust PDF reports.",
     "icon": [
       "icons/32x32.png",

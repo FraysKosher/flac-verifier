@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FLAC VERIFIER Contributors
-//! Core Rust engine facade for FLAC VERIFIER (Engine 17.5).
+//! Core Rust engine facade for FLAC VERIFIER (Engine 17.6).
 //!
 //! Native targets expose disk streaming, LPT parallel batching (`batch`), and
 //! Windows-safe per-track caching (`cache`). All forensic DSP, RFC 9639 32-bit
@@ -49,8 +49,8 @@ use crate::model::{ForensicBitsReport, Md5Status};
 use crate::spectral::{SpectralAccumulator, SpectralMode};
 use crate::verdict::finalize_track_verdict;
 
-pub const ENGINE_VERSION: &str = "17.5";
-pub const RUST_PORT_PHASE: &str = "phase5e-engine-17.5-native+wasm32+desktop+pdf+updater";
+pub const ENGINE_VERSION: &str = "17.6";
+pub const RUST_PORT_PHASE: &str = "phase5e-engine-17.6-native+wasm32+desktop+pdf+updater";
 
 #[cfg(not(target_arch = "wasm32"))]
 fn make_error(
@@ -411,7 +411,7 @@ pub fn analyze_file_phase3a_cancellable(
     analyze_stream_metrics(file, &header, &filename, &path_str, mode, seconds, cancel)
 }
 
-/// Runs the complete Engine 17.5 single-pass forensic analysis on one FLAC file on disk.
+/// Runs the complete Engine 17.6 single-pass forensic analysis on one FLAC file on disk.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn analyze_file_full(path: &Path, mode: SpectralMode, seconds: Option<f64>) -> Value {
     analyze_file_full_cancellable(path, mode, seconds, None)
@@ -436,7 +436,7 @@ pub fn analyze_file_full_cancellable(
     val
 }
 
-/// Runs the complete Engine 17.5 single-pass forensic analysis directly over an
+/// Runs the complete Engine 17.6 single-pass forensic analysis directly over an
 /// in-memory FLAC byte slice (used by `wasm32` and zero-disk tests).
 pub fn analyze_flac_bytes(
     bytes: &[u8],

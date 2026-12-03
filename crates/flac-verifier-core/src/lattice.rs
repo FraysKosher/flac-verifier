@@ -2,7 +2,7 @@
 // Copyright (C) 2026 FLAC VERIFIER Contributors
 //! Phase 3C-2 Pillar 1: orthogonal lapped transform & subband lattice inversion.
 //!
-//! Direct pure-Rust port of `_motor_espectral.py` (Engine 17.5):
+//! Direct pure-Rust port of `_motor_espectral.py` (Engine 17.6):
 //! - 6 standardized codec filterbank families:
 //!   1. `MDCT-1024 (Vorbis/AAC)` (Vorbis, KBD alpha=4, Sine + 128-sample subgrids +
 //!      mid-band 8.5-14.8 kHz & sub-splice 3.5-9.5 kHz probes + fractional TDAC)

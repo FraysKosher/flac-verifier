@@ -2,7 +2,7 @@
 // Copyright (C) 2026 FLAC VERIFIER Contributors
 //! Verdict tree, scoring ledger, album-level coherence, and forensic evidence.
 //!
-//! Direct port of `_motor_veredicto.py` (Engine 17.5) with strict parity for:
+//! Direct port of `_motor_veredicto.py` (Engine 17.6) with strict parity for:
 //! - Exact `f64` accumulation order in `ScoreLedger` (thresholds evaluated on raw
 //!   floats before 4-decimal rounding);
 //! - Insertion-order tie-breaking matching Python `collections.Counter.most_common(1)`;
@@ -1453,6 +1453,12 @@ pub fn calculate_score(
             let native_24b_tail_ok = category != "far_cutoff"
                 && (acoustic_exemption || band_limited_exemption)
                 && get_bool(spectrum, "native_24bit_hf_tail");
+            let native_24b_analog_ok = category == "no_cutoff"
+                && (acoustic_exemption || band_limited_exemption)
+                && get_bool(spectrum, "native_24bit_analog_floor")
+                && !get_bool(spectrum, "stereo_phase_coupling")
+                && !get_bool(spectrum, "noise_shaped_16_in_24")
+                && get_f64_or(spectrum, "mdct_lattice_snr", 0.0) < 5.5;
 
             if native_24b_tail_ok {
                 ledger.note(format!(
@@ -1461,7 +1467,18 @@ pub fn calculate_score(
                      {bits}-bit/{:.1} kHz format",
                     (sr as f64) / 1000.0
                 ));
+            } else if native_24b_analog_ok {
+                ledger.note(format!(
+                    "Genuine {bits}-bit analogue/tape master: continuous broadband floor \
+                     up to Nyquist backs the declared {bits}-bit/{:.1} kHz format",
+                    (sr as f64) / 1000.0
+                ));
             } else if category == "far_cutoff" || rel_ceiling < 0.88 {
+                let container_tier = if category == "far_cutoff" {
+                    EvidenceTier::HardProof
+                } else {
+                    EvidenceTier::SoftBlocking
+                };
                 ledger.penalize(
                     format!(
                         "Band-limited audio inside a {bits}-bit/{:.1} kHz container: \
@@ -1472,7 +1489,7 @@ pub fn calculate_score(
                     0.25,
                     true,
                     Some(EvidenceFamily::BitDepthContainer),
-                    None,
+                    Some(container_tier),
                     Some(FindingCode::ContainerNotBacked),
                 );
             } else if (0.88..0.95).contains(&rel_ceiling) {
@@ -1493,7 +1510,7 @@ pub fn calculate_score(
                         0.25,
                         true,
                         Some(EvidenceFamily::BitDepthContainer),
-                        None,
+                        Some(EvidenceTier::SoftBlocking),
                         Some(FindingCode::ContainerNotBacked),
                     );
                 } else {

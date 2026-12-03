@@ -3,7 +3,7 @@
 //! FLAC VERIFIER v3 desktop shell built on Tauri v2 + native Edge WebView2.
 //!
 //! Presentation & orchestration shell only: all forensic audio decoding and
-//! scoring executes inside `flac-verifier-core` (Engine 17.5).
+//! scoring executes inside `flac-verifier-core` (Engine 17.6).
 
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 

@@ -386,3 +386,197 @@ fn issue26_multiblock_folding_rejects_localized_effect_but_catches_global_attack
     );
     assert_ne!(localized_res["veredicto"], "PROBABLE UPSCALE");
 }
+
+#[test]
+fn native_24bit_analog_floor_end_to_end_clean_and_adversarial_fixtures() {
+    use common::DeterministicRng;
+    use std::f64::consts::PI;
+
+    // Synthesize a warm, dynamic, non-stationary stereo acoustic/synth programme
+    // whose musical harmonics roll off smoothly (3rd-order analog warmth) while an
+    // optional continuous broadband noise floor sits at `floor_dbfs` up to Nyquist.
+    let make_warm_stereo =
+        |sr: u32, dur_s: f64, lowpass_cutoff_hz: f64, floor_dbfs: f64, seed: u64| -> Vec<f64> {
+            let n = (sr as f64 * dur_s).round() as usize;
+            let mut rng = DeterministicRng::new(seed);
+            let mut l = vec![0.0_f64; n];
+            let mut r = vec![0.0_f64; n];
+
+            let note_frames = ((sr as f64) * 0.70) as usize;
+            let chords: [[f64; 5]; 4] = [
+                [110.0, 164.81, 220.0, 261.63, 329.63],
+                [98.0, 146.83, 196.0, 246.94, 293.66],
+                [130.81, 196.0, 261.63, 329.63, 392.0],
+                [87.31, 130.81, 174.61, 220.0, 261.63],
+            ];
+            let n_notes = n.div_ceil(note_frames);
+            for idx in 0..n_notes {
+                let start = idx * note_frames;
+                let end = (start + note_frames).min(n);
+                let amp_scale = 0.45 + 0.55 * (0.5 + 0.5 * ((idx as f64) * 1.3 + (seed as f64)).sin());
+                let chord = chords[idx % chords.len()];
+                for i in start..end {
+                    let seg_t = ((i - start) as f64) / (sr as f64);
+                    let env = (1.0 - (-seg_t / 0.008).exp()) * (-seg_t / 0.30).exp();
+                    let mut sl = 0.0;
+                    let mut sr_v = 0.0;
+                    for (k, &f0) in chord.iter().enumerate() {
+                        let pan = 0.5 + 0.30 * ((k as f64) * 1.7 + (idx as f64) * 0.6).sin();
+                        for h in 1..=12 {
+                            let fh = f0 * (h as f64);
+                            let sig = (1.0 / (h as f64).powf(1.55))
+                                * amp_scale
+                                * 0.14
+                                * (2.0 * PI * fh * seg_t).sin();
+                            sl += sig * (1.0 - pan);
+                            sr_v += sig * pan;
+                        }
+                    }
+                    let tr_env = (-seg_t / 0.035).exp() * amp_scale * 0.16;
+                    sl += tr_env * rng.next_normal();
+                    sr_v += tr_env * rng.next_normal();
+                    l[i] += sl * env;
+                    r[i] += sr_v * env;
+                }
+            }
+
+            // Smooth 5-pole cascade IIR low-pass (analog warmth, NOT brickwall) so the
+            // musical spectrum decays cleanly below -95 dBFS by 18 kHz and `floor_dbfs`
+            // genuinely controls the high-frequency noise floor.
+            let alpha = 1.0 - (-2.0 * PI * lowpass_cutoff_hz / (sr as f64)).exp();
+            for _ in 0..5 {
+                let mut yl = 0.0;
+                let mut yr = 0.0;
+                for i in 0..n {
+                    yl += alpha * (l[i] - yl);
+                    yr += alpha * (r[i] - yr);
+                    l[i] = yl;
+                    r[i] = yr;
+                }
+            }
+
+            let peak = l
+                .iter()
+                .chain(r.iter())
+                .fold(1e-12_f64, |acc, &v| acc.max(v.abs()));
+            let norm = 0.78 / peak;
+            let sigma = 10.0_f64.powf(floor_dbfs / 20.0);
+            let mut out = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let common = rng.next_normal() * (sigma * 0.35);
+                let hl = common + rng.next_normal() * (sigma * 0.936);
+                let hr = common + rng.next_normal() * (sigma * 0.936);
+                out.push((l[i] * norm + hl).clamp(-0.999, 0.999));
+                out.push((r[i] * norm + hr).clamp(-0.999, 0.999));
+            }
+            out
+        };
+
+    // 1. Clean 24-bit/44.1 kHz analog-tape master (-70 dBFS continuous tape hiss)
+    let clean_44 = make_warm_stereo(44100, 10.0, 4800.0, -70.0, 3101);
+    let res_44 = analyze_flac_bytes(
+        &encode_flac_f64(&clean_44, &FlacEncodeOptions::new(44100, 2, 24)),
+        "analog_tape_24_441.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(
+        res_44["esp"]["native_24bit_analog_floor"], true,
+        "24/44.1 analog-tape master must set native_24bit_analog_floor: {}",
+        res_44["esp"]
+    );
+    assert!(
+        matches!(
+            res_44["veredicto"].as_str(),
+            Some("GENUINE LOSSLESS" | "PROBABLY LOSSLESS")
+        ),
+        "24/44.1 analog-tape master must pass cleanly: {res_44:?}"
+    );
+    assert!(res_44["problemas"].as_array().unwrap().is_empty());
+
+    // 2. Clean 24-bit/48 kHz analog-tape master (-68 dBFS continuous tape hiss to 24 kHz)
+    let clean_48 = make_warm_stereo(48000, 10.0, 5000.0, -68.0, 3102);
+    let res_48 = analyze_flac_bytes(
+        &encode_flac_f64(&clean_48, &FlacEncodeOptions::new(48000, 2, 24)),
+        "analog_tape_24_48.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(
+        res_48["esp"]["native_24bit_analog_floor"], true,
+        "24/48 analog-tape master must set native_24bit_analog_floor: {}",
+        res_48["esp"]
+    );
+    assert!(
+        matches!(
+            res_48["veredicto"].as_str(),
+            Some("GENUINE LOSSLESS" | "PROBABLY LOSSLESS")
+        ),
+        "24/48 analog-tape master must pass cleanly: {res_48:?}"
+    );
+
+    // 3. Adversarial: 16-bit flat TPDF floor (-93 dBFS) inside 24-bit/44.1 kHz MUST NOT qualify
+    let tpdf_93 = make_warm_stereo(44100, 10.0, 4200.0, -93.0, 3103);
+    let res_tpdf = analyze_flac_bytes(
+        &encode_flac_f64(&tpdf_93, &FlacEncodeOptions::new(44100, 2, 24)),
+        "flat_tpdf_93_in_24.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(
+        res_tpdf["esp"]["native_24bit_analog_floor"], false,
+        "-93 dBFS 16-bit TPDF floor must NOT trigger native_24bit_analog_floor: {}",
+        res_tpdf["esp"]
+    );
+    assert_eq!(res_tpdf["veredicto"], "SUSPICIOUS");
+
+    // 4. Adversarial: 18 kHz brickwall cutoff inside 24-bit/44.1 kHz MUST stay PROBABLE UPSCALE
+    let brick_18k = lowpass_brickwall_interleaved(&clean_44, 2, 44100, 18000.0, 64);
+    let res_brick = analyze_flac_bytes(
+        &encode_flac_f64(&brick_18k, &FlacEncodeOptions::new(44100, 2, 24)),
+        "brickwall_18k_in_24.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(res_brick["esp"]["native_24bit_analog_floor"], false);
+    assert_eq!(res_brick["veredicto"], "PROBABLE UPSCALE");
+
+    // 5. Adversarial: 44.1 -> 48 kHz brickwall (22.05 kHz cutoff in 48 kHz) MUST stay rejected
+    let brick_44_in_48 = lowpass_brickwall_interleaved(&clean_48, 2, 48000, 22000.0, 64);
+    let res_up48 = analyze_flac_bytes(
+        &encode_flac_f64(&brick_44_in_48, &FlacEncodeOptions::new(48000, 2, 24)),
+        "cd_441_in_24_48.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(res_up48["esp"]["native_24bit_analog_floor"], false);
+    assert!(matches!(
+        res_up48["veredicto"].as_str(),
+        Some("SUSPICIOUS" | "PROBABLE UPSCALE")
+    ));
+
+    // 6. Adversarial: 16-in-24 gain-comb on the exact dark analog-tape mix MUST remain PROBABLE UPSCALE
+    let comb_dark_i32: Vec<i32> = clean_44
+        .iter()
+        .map(|&s| {
+            let q16 = (s.clamp(-0.999, 0.999) * 32767.0).round() as i32;
+            ((q16 as f64) * 256.0 * 0.73).round() as i32
+        })
+        .collect();
+    let res_comb = analyze_flac_bytes(
+        &common::encode_flac_i32(&comb_dark_i32, &FlacEncodeOptions::new(44100, 2, 24)),
+        "gain_comb_dark_24.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(res_comb["veredicto"], "PROBABLE UPSCALE");
+    assert!(
+        res_comb["esp"]["finding_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "gain_comb_24"),
+        "expected gain_comb_24 finding code: {}",
+        res_comb["esp"]
+    );
+}

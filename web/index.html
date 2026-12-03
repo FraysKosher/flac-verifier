@@ -20,7 +20,7 @@
 <meta property="og:image:height" content="640">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="FLAC Verifier — Free Online Fake FLAC Detector">
-<meta name="twitter:description" content="Open-source forensic FLAC authenticity verifier (Engine 17.5). Catches MP3/AAC/Opus/WMA transcodes, AI upscales, upscaled Hi-Res, and fake 24-bit locally in your browser.">
+<meta name="twitter:description" content="Open-source forensic FLAC authenticity verifier (Engine 17.6). Catches MP3/AAC/Opus/WMA transcodes, AI upscales, upscaled Hi-Res, and fake 24-bit locally in your browser.">
 <meta name="twitter:image" content="https://frayskosher.github.io/flac-verifier/social-preview.png">
 <link rel="stylesheet" href="style.css">
 <script type="application/ld+json">
@@ -39,7 +39,7 @@
       "codeRepository": "https://github.com/FraysKosher/flac-verifier",
       "isAccessibleForFree": true,
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
-      "description": "Free, open-source fake FLAC detector and lossless audio verifier (Engine 17.5) that detects MP3/AAC/Vorbis/Opus/WMA/AC-3 transcodes, AI/neural vocoder upscales, upscaled 96/192 kHz Hi-Res, and fake 24-bit containers locally with zero uploads."
+      "description": "Free, open-source fake FLAC detector and lossless audio verifier (Engine 17.6) that detects MP3/AAC/Vorbis/Opus/WMA/AC-3 transcodes, AI/neural vocoder upscales, upscaled 96/192 kHz Hi-Res, and fake 24-bit containers locally with zero uploads."
     },
     {
       "@type": "FAQPage",
@@ -49,7 +49,7 @@
           "name": "How can I check if a FLAC file is genuinely lossless or a fake transcode?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Drop a FLAC file or album folder into FLAC Verifier. It runs Engine 17.5 completely locally in your browser via WebAssembly (nothing is uploaded) to verify STREAMINFO MD5 integrity, invert codec transform lattices (MP3 PQMF-576, AAC/Vorbis MDCT-1024, WMA MDCT-2048, Opus CELT-960, AC-3 MDCT-512, Musepack PQMF-32, HE-AAC SBR), detect AI/neural upscales, audit 24-bit LSBs, and distinguish true 96/192 kHz Hi-Res or DSD transfers from upsamples."
+            "text": "Drop a FLAC file or album folder into FLAC Verifier. It runs Engine 17.6 completely locally in your browser via WebAssembly (nothing is uploaded) to verify STREAMINFO MD5 integrity, invert codec transform lattices (MP3 PQMF-576, AAC/Vorbis MDCT-1024, WMA MDCT-2048, Opus CELT-960, AC-3 MDCT-512, Musepack PQMF-32, HE-AAC SBR), detect AI/neural upscales, audit 24-bit LSBs, and distinguish true 96/192 kHz Hi-Res or DSD transfers from upsamples."
           }
         },
         {
@@ -73,7 +73,7 @@
           "name": "Is there a desktop app for large FLAC libraries and PDF reports?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes. FLAC Verifier v4.1.3 is available free and open-source (AGPLv3+) on GitHub with native Desktop apps for Windows, macOS Universal, and Linux (Tauri v2 + pure Rust Engine 17.5), featuring a persistent SQLite library, offline album cover cache, interactive Magma Canvas spectrograms, per-album pure-Rust PDF reports, and SHA-256 verified Windows updates."
+            "text": "Yes. FLAC Verifier v4.1.3 is available free and open-source (AGPLv3+) on GitHub with native Desktop apps for Windows, macOS Universal, and Linux (Tauri v2 + pure Rust Engine 17.6), featuring a persistent SQLite library, offline album cover cache, interactive Magma Canvas spectrograms, per-album pure-Rust PDF reports, and SHA-256 verified Windows updates."
           }
         }
       ]
@@ -87,7 +87,7 @@
   <div class="brand">
     <img class="brand-logo" src="favicon.png" width="22" height="22" alt="FLAC Verifier">
     <h1>FLAC Verifier</h1>
-    <span class="brand-ver">v4.1.3 · Engine 17.5 · Rust/WASM</span>
+    <span class="brand-ver">v4.1.3 · Engine 17.6 · Rust/WASM</span>
   </div>
   <span class="topbar-sep" aria-hidden="true"></span>
   <span id="state" role="status">Idle</span>
@@ -116,7 +116,7 @@
       <label class="row check"><input id="ignore-cache" type="checkbox"> Ignore cache</label>
     </div>
     <div class="rail-section">
-      <div class="rail-kicker">Forensic Engine 17.5 · Rust/WASM</div>
+      <div class="rail-kicker">Forensic Engine 17.6 · Rust/WASM</div>
       <ul class="rail-specs">
         <li>STREAMINFO MD5 check</li>
         <li>MP3 · AAC · Opus · WMA · AC-3</li>
@@ -151,7 +151,7 @@
           </svg>
         </div>
         <div class="drop-title">Drop a FLAC folder or audio files here</div>
-        <div class="drop-sub">Runs v4.1.3 · Engine 17.5 locally via Rust/WASM SIMD128 · Nothing is uploaded</div>
+        <div class="drop-sub">Runs v4.1.3 · Engine 17.6 locally via Rust/WASM SIMD128 · Nothing is uploaded</div>
         <div class="drop-actions">
           <button type="button" class="primary" data-pick="folder">Choose folder</button>
           <button type="button" data-pick="files">Choose FLAC files</button>
@@ -160,7 +160,7 @@
       <p id="start-error" class="error" hidden></p>
       <div class="seo-card">
         <h2>Free Online Fake FLAC Detector &amp; Lossless Audio Verifier</h2>
-        <p>Check whether your FLAC files are <strong>genuinely lossless</strong> or lossy transcodes (MP3 128–320k fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural upscales, upsampled 96/192&nbsp;kHz Hi-Res, or fake 16-in-24/32-bit containers. Runs <strong>Engine 17.5</strong> 100% locally in your browser via WebAssembly — nothing is uploaded.</p>
+        <p>Check whether your FLAC files are <strong>genuinely lossless</strong> or lossy transcodes (MP3 128–320k fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural upscales, upsampled 96/192&nbsp;kHz Hi-Res, or fake 16-in-24/32-bit containers. Runs <strong>Engine 17.6</strong> 100% locally in your browser via WebAssembly — nothing is uploaded.</p>
         <div class="seo-faq">
           <details>
             <summary>How does it catch fullband MP3 320, Opus, AAC, or AI upscales?</summary>

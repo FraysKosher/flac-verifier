@@ -3,7 +3,7 @@
 //! Pure-Rust Magma spectrogram rasterizer and minimal PNG encoder.
 //!
 //! Renders crisp Spek-style spectrograms (Magma LUT, kHz frequency axis,
-//! `mm:ss` time axis, `-130..0 dB` colorbar, and Engine 17.5 forensic markers)
+//! `mm:ss` time axis, `-130..0 dB` colorbar, and Engine 17.6 forensic markers)
 //! directly from a `SpectrogramGrid` into an RGB buffer (for zero-overhead PDF
 //! 1.4 `/FlateDecode` image embedding) or a standalone PNG file (`--png`).
 

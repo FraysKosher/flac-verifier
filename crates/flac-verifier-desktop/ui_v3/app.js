@@ -48,7 +48,7 @@ const VIEW_TITLES = {
 
 const state = {
   appVersion: "4.1.3",
-  engineVersion: "17.5",
+  engineVersion: "17.6",
   portable: false,
   theme: "dark",
   cpuCount: 8,

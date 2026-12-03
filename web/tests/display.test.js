@@ -53,7 +53,7 @@ test('CORRUPT MD5, digital silence, and indeterminate verdicts are cleanly separ
   assert.equal(inspectorEmptyState(indet)[1], 'unknown');
 });
 
-test('cutoffText, lsbText, ceilingText, channelsText, and coherenceText reflect Engine 17.5 telemetry', () => {
+test('cutoffText, lsbText, ceilingText, channelsText, and coherenceText reflect Engine 17.6 telemetry', () => {
   assert.equal(
     cutoffText({
       esp: { corte_detectado: true, clase_corte: 'far_cutoff', es_transferencia_dsd: true, frecuencia_corte: 22100 },

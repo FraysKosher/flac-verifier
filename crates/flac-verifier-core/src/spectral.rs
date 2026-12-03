@@ -4,7 +4,7 @@
 //!
 //! Direct port of the core STFT, ceiling/cutoff, Mid/Side asymmetry, stereo
 //! phase coupling, and `PsychoacousticSTFTAccumulator` from `_motor_espectral.py`
-//! (Engine 17.5). Preserves exact periodic Hann windowing, `f32` STFT scaling,
+//! (Engine 17.6). Preserves exact periodic Hann windowing, `f32` STFT scaling,
 //! energy-guided block selection tie-breaking, population variance (`ddof=0`),
 //! and linear percentile interpolation.
 
@@ -1189,6 +1189,41 @@ pub fn spectral_metrics_3a(
         }
     }
 
+    // Genuine continuous analog-tape / studio high-frequency floor up to Nyquist
+    // on 44.1-48 kHz streams: on warm / high-DR analog master transfers, the -60 dB
+    // relative ceiling contour can cross early (e.g. 9.6-19 kHz) while real analog
+    // tape hiss continues smoothly up to 0.975-0.995 of Nyquist (well above the
+    // -93..-96 dBFS 16-bit TPDF floor and lossy stopbands, with no cutoff, no
+    // rising noise-shaping ramp, and no sfb21/MDCT sparsification).
+    let mut native_24bit_analog_floor = false;
+    if (44100..=48000).contains(&samplerate)
+        && cutoff.cutoff_class == CutoffClass::NoCutoff
+        && ceiling_hz >= 7500.0
+        && gradient_edge < 20.0
+        && ratio_applies
+        && ratio >= 0.15
+        && var_high <= 12.0
+    {
+        let (b1a, b1b) = freq_slice(freqs, 0.72 * nyquist, Some(0.84 * nyquist), true);
+        let (b2a, b2b) = freq_slice(freqs, 0.84 * nyquist, Some(0.90 * nyquist), true);
+        let (b3a, b3b) = freq_slice(freqs, 0.90 * nyquist, Some(0.94 * nyquist), true);
+        let (b4a, b4b) = freq_slice(freqs, 0.975 * nyquist, Some(0.995 * nyquist), true);
+        if b1b > b1a && b2b > b2a && b3b > b3a && b4b > b4a {
+            let e_b1 = median_f64(&spectrum_mid_db[b1a..b1b]);
+            let e_b2 = median_f64(&spectrum_mid_db[b2a..b2b]);
+            let e_b3 = median_f64(&spectrum_mid_db[b3a..b3b]);
+            let e_b4 = median_f64(&spectrum_mid_db[b4a..b4b]);
+            native_24bit_analog_floor = e_b4 > -85.0
+                && e_b4 <= -45.0
+                && e_b1 >= e_b2 - 1.5
+                && e_b2 >= e_b3 - 1.5
+                && e_b3 >= e_b4 - 1.5
+                && (e_b1 - e_b4) <= 14.0
+                && (e_b2 - e_b4) <= 8.0
+                && (e_b3 - e_b4) <= 5.0;
+        }
+    }
+
     let mut out = Map::new();
     out.insert("error".into(), Value::Null);
     out.insert("techo_hz".into(), json!(ceiling_hz.round_ties_even() as i64));
@@ -1227,6 +1262,7 @@ pub fn spectral_metrics_3a(
     out.insert("decaimiento_acustico_suave".into(), json!(smooth_acoustic_decay));
     out.insert("rolloff_banda_limitada_genuina".into(), json!(smooth_band_limited_rolloff));
     out.insert("native_24bit_hf_tail".into(), json!(native_24bit_hf_tail));
+    out.insert("native_24bit_analog_floor".into(), json!(native_24bit_analog_floor));
     out.insert("noise_shaped_16_in_24".into(), json!(false));
     out.insert("quiet_hf_slope_db".into(), json!(0.0));
     out.insert("quiet_hf_flatness".into(), json!(0.0));

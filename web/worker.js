@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FLAC VERIFIER Contributors
-// Web Worker host for the Rust WebAssembly Engine 17.5 (SIMD128).
+// Web Worker host for the Rust WebAssembly Engine 17.6 (SIMD128).
 // All forensic analysis, album coherence, and spectrogram grid calculation run
 // strictly inside WASM. Zero scores, thresholds, or verdicts are computed in JS.
 

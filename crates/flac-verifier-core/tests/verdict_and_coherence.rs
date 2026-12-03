@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FLAC VERIFIER Contributors
-//! Systematic tests for the Engine 17.5 verdict tree, Rules 1-6, exemptions,
+//! Systematic tests for the Engine 17.6 verdict tree, Rules 1-6, exemptions,
 //! finding attribution, banker's rounding, and all 5 album-coherence scenarios.
 
 use serde_json::{json, Map, Value};
@@ -969,4 +969,126 @@ fn sub_ceiling_acoustic_folding_does_not_block_album_coherence_quorum_while_real
         !flac_verifier_core::verdict::deserves_album_coherence(&real_bwe_track),
         "real global spectral folding BWE must remain forbidden from coherence rescue"
     );
+}
+
+#[test]
+fn native_24bit_analog_floor_exempts_clean_analog_tape_and_blocks_adversarial_attacks() {
+    let meta_24_441: Map<String, Value> = serde_json::from_value(json!({
+        "sample_rate": 44100,
+        "bits_per_sample": 24,
+        "canales": 2,
+        "duracion": 147.0
+    }))
+    .unwrap();
+
+    // Helper: clean warm 24/44.1 analog-tape track with continuous broadband floor
+    let base_analog_esp = |ceiling_hz: f64, sep: f64| -> Map<String, Value> {
+        let mut esp = clean_spectrum(44100);
+        esp.insert("techo_hz".into(), json!(ceiling_hz));
+        esp.insert("techo_rel_nyquist".into(), json!(ceiling_hz / 22050.0));
+        esp.insert("decaimiento_acustico_suave".into(), json!(true));
+        esp.insert("native_24bit_analog_floor".into(), json!(true));
+        esp.insert("ratio".into(), json!(0.35));
+        esp.insert("var_alta_db".into(), json!(1.2));
+        esp.insert("separacion_stereo".into(), json!(sep));
+        esp.insert("mdct_lattice_snr".into(), json!(3.4));
+        esp
+    };
+
+    // 1. Clean warm 24/44.1 analog-tape track (14.8 kHz, low stereo sep) MUST clear with 0 issues
+    let mut clean_esp = base_analog_esp(14826.0, 0.039);
+    let ev_clean = calculate_score(&meta_24_441, &mut clean_esp, &bdi_active_24());
+    assert_eq!(ev_clean.verdict, Verdict::ProbablyLossless);
+    assert!(ev_clean.problems.is_empty(), "expected 0 issues: {:?}", ev_clean.problems);
+    assert!(ev_clean
+        .notes
+        .iter()
+        .any(|n| n.contains("Genuine 24-bit analogue/tape master")));
+
+    // 2. Clean 9.6 kHz dark ambient 24/44.1 analog-tape track MUST clear with 0 issues
+    let mut dark_esp = base_analog_esp(9604.0, 0.7133);
+    let ev_dark = calculate_score(&meta_24_441, &mut dark_esp, &bdi_active_24());
+    assert_eq!(ev_dark.verdict, Verdict::ProbablyLossless);
+    assert!(ev_dark.problems.is_empty(), "expected 0 issues: {:?}", ev_dark.problems);
+
+    // 3. Adversarial: sub-threshold codec lattice (mdct_lattice_snr >= 5.5) MUST reject exemption
+    let mut adv_lat = base_analog_esp(14800.0, 0.4);
+    adv_lat.insert("mdct_lattice_snr".into(), json!(5.6));
+    let ev_lat = calculate_score(&meta_24_441, &mut adv_lat, &bdi_active_24());
+    assert_eq!(ev_lat.verdict, Verdict::Suspicious);
+    assert!(ev_lat
+        .finding_codes
+        .contains(&FindingCode::ContainerNotBacked.as_str().to_string()));
+
+    // 4. Adversarial: stereo_phase_coupling MUST reject exemption and condemn
+    let mut adv_spc = base_analog_esp(14800.0, 0.4);
+    adv_spc.insert("stereo_phase_coupling".into(), json!(true));
+    adv_spc.insert("msc_lo".into(), json!(0.20));
+    adv_spc.insert("msc_hi".into(), json!(0.92));
+    adv_spc.insert("msc_step_hf".into(), json!(0.72));
+    adv_spc.insert("ipd_phase_lock_hf".into(), json!(0.96));
+    let ev_spc = calculate_score(&meta_24_441, &mut adv_spc, &bdi_active_24());
+    assert_eq!(ev_spc.verdict, Verdict::ProbableUpscale);
+    assert!(ev_spc
+        .finding_codes
+        .contains(&FindingCode::ContainerNotBacked.as_str().to_string()));
+
+    // 5. Adversarial: noise_shaped_16_in_24 MUST reject exemption and condemn
+    let mut adv_ns = base_analog_esp(14800.0, 0.4);
+    adv_ns.insert("noise_shaped_16_in_24".into(), json!(true));
+    adv_ns.insert("quiet_hf_floor_dbfs".into(), json!(-86.0));
+    adv_ns.insert("quiet_hf_slope_db".into(), json!(8.5));
+    adv_ns.insert("quiet_hf_flatness".into(), json!(0.95));
+    let ev_ns = calculate_score(&meta_24_441, &mut adv_ns, &bdi_active_24());
+    assert!(matches!(
+        ev_ns.verdict,
+        Verdict::Suspicious | Verdict::ProbableUpscale
+    ));
+    assert!(ev_ns
+        .finding_codes
+        .contains(&FindingCode::NoiseShaped16In24.as_str().to_string()));
+    assert!(ev_ns
+        .finding_codes
+        .contains(&FindingCode::ContainerNotBacked.as_str().to_string()));
+
+    // 6. Adversarial: far_cutoff MUST reject exemption and keep HardProof -> PROBABLE UPSCALE
+    let mut adv_cut = base_analog_esp(16500.0, 0.4);
+    adv_cut.insert("clase_corte".into(), json!("far_cutoff"));
+    adv_cut.insert("corte_detectado".into(), json!(true));
+    adv_cut.insert("corte_artificial".into(), json!(true));
+    adv_cut.insert("frecuencia_corte".into(), json!(16500.0));
+    adv_cut.insert("distancia_nyquist".into(), json!(16500.0 / 22050.0));
+    let ev_cut = calculate_score(&meta_24_441, &mut adv_cut, &bdi_active_24());
+    assert_eq!(ev_cut.verdict, Verdict::ProbableUpscale);
+    assert!(ev_cut.corroborated);
+
+    // 7. Adversarial: 16-in-24 zero-padded, gain-comb, micro-dither MUST remain condemned
+    for (flag, code) in [
+        ("es_padded_16_en_24", FindingCode::Padded16In24),
+        ("es_24bit_escalado_en_peine", FindingCode::GainComb24),
+        ("es_16bit_dither_en_24", FindingCode::Dither16In24),
+    ] {
+        let mut esp_case = base_analog_esp(14800.0, 0.4);
+        let mut bdi_case = bdi_active_24();
+        bdi_case["forense_bits"]
+            .as_object_mut()
+            .unwrap()
+            .insert(flag.into(), json!(true));
+        let ev_case = calculate_score(&meta_24_441, &mut esp_case, &bdi_case);
+        assert_eq!(
+            ev_case.verdict,
+            Verdict::ProbableUpscale,
+            "16-in-24 attack `{flag}` must stay PROBABLE UPSCALE"
+        );
+        assert!(ev_case.finding_codes.contains(&code.as_str().to_string()));
+    }
+
+    // 8. ContainerNotBacked without far_cutoff is SoftBlocking (caps at SUSPICIOUS 0.50
+    //    instead of jumping uncorroborated to PROBABLE UPSCALE when sep <= 0.1).
+    let mut no_analog_esp = base_analog_esp(14826.0, 0.039);
+    no_analog_esp.insert("native_24bit_analog_floor".into(), json!(false));
+    let ev_soft = calculate_score(&meta_24_441, &mut no_analog_esp, &bdi_active_24());
+    assert_eq!(ev_soft.verdict, Verdict::Suspicious);
+    assert!(!ev_soft.corroborated);
+    assert!((ev_soft.score - 0.50).abs() < 1e-9);
 }
