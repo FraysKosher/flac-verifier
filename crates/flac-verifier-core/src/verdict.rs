@@ -1456,9 +1456,9 @@ pub fn calculate_score(
             let native_24b_analog_ok = category == "no_cutoff"
                 && (acoustic_exemption || band_limited_exemption)
                 && get_bool(spectrum, "native_24bit_analog_floor")
+                && !get_bool(spectrum, "mdct_lattice_detected")
                 && !get_bool(spectrum, "stereo_phase_coupling")
-                && !get_bool(spectrum, "noise_shaped_16_in_24")
-                && get_f64_or(spectrum, "mdct_lattice_snr", 0.0) < 5.5;
+                && !get_bool(spectrum, "noise_shaped_16_in_24");
 
             if native_24b_tail_ok {
                 ledger.note(format!(

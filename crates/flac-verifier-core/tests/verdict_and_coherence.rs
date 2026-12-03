@@ -1005,17 +1005,37 @@ fn native_24bit_analog_floor_exempts_clean_analog_tape_and_blocks_adversarial_at
         .iter()
         .any(|n| n.contains("Genuine 24-bit analogue/tape master")));
 
-    // 2. Clean 9.6 kHz dark ambient 24/44.1 analog-tape track MUST clear with 0 issues
+    // 2. Real-world anonymous regression (24/44.1 analog synth/tape master):
+    //    techo_hz=9604, gradiente_borde_db_khz=20.35, mdct_lattice_snr=6.34
+    //    (mdct_lattice_detected=false), ratio=0.8996, var_alta_db=0.295,
+    //    quiet_hf_floor_dbfs=-127.02, lsb8_entropia_bits=8.0 -> PROBABLY LOSSLESS (0 issues).
     let mut dark_esp = base_analog_esp(9604.0, 0.7133);
-    let ev_dark = calculate_score(&meta_24_441, &mut dark_esp, &bdi_active_24());
+    dark_esp.insert("gradiente_borde_db_khz".into(), json!(20.35));
+    dark_esp.insert("mdct_lattice_detected".into(), json!(false));
+    dark_esp.insert("mdct_lattice_family".into(), Value::Null);
+    dark_esp.insert("mdct_lattice_snr".into(), json!(6.34));
+    dark_esp.insert("ratio".into(), json!(0.8996));
+    dark_esp.insert("var_alta_db".into(), json!(0.295));
+    dark_esp.insert("quiet_hf_floor_dbfs".into(), json!(-127.02));
+    let mut dark_bdi = bdi_active_24();
+    dark_bdi["forense_bits"]
+        .as_object_mut()
+        .unwrap()
+        .insert("lsb8_entropia_bits".into(), json!(8.0));
+    let ev_dark = calculate_score(&meta_24_441, &mut dark_esp, &dark_bdi);
     assert_eq!(ev_dark.verdict, Verdict::ProbablyLossless);
     assert!(ev_dark.problems.is_empty(), "expected 0 issues: {:?}", ev_dark.problems);
 
-    // 3. Adversarial: sub-threshold codec lattice (mdct_lattice_snr >= 5.5) MUST reject exemption
+    // 3. Adversarial: confirmed codec lattice (mdct_lattice_detected = true) MUST reject exemption
     let mut adv_lat = base_analog_esp(14800.0, 0.4);
-    adv_lat.insert("mdct_lattice_snr".into(), json!(5.6));
+    adv_lat.insert("mdct_lattice_detected".into(), json!(true));
+    adv_lat.insert("mdct_lattice_family".into(), json!("PQMF-576 (MP3)"));
+    adv_lat.insert("mdct_lattice_snr".into(), json!(12.5));
     let ev_lat = calculate_score(&meta_24_441, &mut adv_lat, &bdi_active_24());
-    assert_eq!(ev_lat.verdict, Verdict::Suspicious);
+    assert_eq!(ev_lat.verdict, Verdict::ProbableUpscale);
+    assert!(ev_lat
+        .finding_codes
+        .contains(&FindingCode::LappedCodecLattice.as_str().to_string()));
     assert!(ev_lat
         .finding_codes
         .contains(&FindingCode::ContainerNotBacked.as_str().to_string()));

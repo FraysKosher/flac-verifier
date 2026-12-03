@@ -1199,7 +1199,7 @@ pub fn spectral_metrics_3a(
     if (44100..=48000).contains(&samplerate)
         && cutoff.cutoff_class == CutoffClass::NoCutoff
         && ceiling_hz >= 7500.0
-        && gradient_edge < 20.0
+        && gradient_edge < 35.0
         && ratio_applies
         && ratio >= 0.15
         && var_high <= 12.0
