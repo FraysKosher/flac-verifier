@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.3] - 2026-12-03
+
+### Added
+
+- **Multi-architecture static Linux CLI release archives (`.github/workflows/release.yml`):**
+  - Added standalone static Linux CLI archives (`flac-verifier-cli-<ver>-x86_64-unknown-linux-musl.tar.gz` and `flac-verifier-cli-<ver>-aarch64-unknown-linux-musl.tar.gz`, bundled with `LICENSE`) built natively on `ubuntu-24.04` and `ubuntu-24.04-arm`, verified with `file`/`ldd` and native `--version` smoke tests, and included in `SHA256SUMS.txt` for Docker (Debian/Alpine), NAS, and Raspberry Pi setups.
+  - Preserved the existing `flac-verifier-cli-<ver>-x86_64-unknown-linux-gnu.tar.gz` archive for backwards compatibility.
+
+### Changed
+
+- **macOS release workflow stability (`.github/workflows/release.yml`):**
+  - Pinned `build-macos` CI runner to `macos-15` and added a 3-attempt retry loop (with 5 s delay and preserved exit code) for transient `hdiutil` DMG creation failures.
+- **CLI & Docker download documentation (`README.md`, `docs/REFERENCE.md`, `CONTRIBUTING.md`):**
+  - Documented the static Linux `x86_64-musl` and `aarch64-musl` CLI archives and local musl build commands for Docker (Debian/Alpine), NAS, and Raspberry Pi deployments.
+
 ## [4.1.2] - 2026-12-02
 
 ### Added

@@ -5,12 +5,12 @@
 # FLAC VERIFIER
 
 [![CI](https://github.com/FraysKosher/flac-verifier/actions/workflows/ci.yml/badge.svg)](https://github.com/FraysKosher/flac-verifier/actions/workflows/ci.yml)
-[![Version: 4.1.2](https://img.shields.io/badge/version-4.1.2-blue)](CHANGELOG.md)
+[![Version: 4.1.3](https://img.shields.io/badge/version-4.1.3-blue)](CHANGELOG.md)
 [![Engine: 17.5 Rust](https://img.shields.io/badge/engine-17.5_pure_Rust-orange)](docs/REFERENCE.md)
 [![License: AGPL v3+](https://img.shields.io/badge/license-AGPL_v3%2B-blue)](LICENSE)
 [![Tests: 111 Rust + 25 Web](https://img.shields.io/badge/tests-111_Rust_%2B_25_Web-brightgreen)](#tests--building)
 
-**FLAC VERIFIER v4.1.2** is a free, open-source **fake FLAC detector** and lossless
+**FLAC VERIFIER v4.1.3** is a free, open-source **fake FLAC detector** and lossless
 audio verifier rewritten in **pure Rust** (**Engine 17.5**, zero external DSP/C
 dependencies, native **RFC 9639 32-bit FLAC** decoding without `ffmpeg`, runtime
 **AVX2 + FMA** acceleration). It ships as a **Tri-OS Tauri v2 Desktop Studio**
@@ -99,7 +99,7 @@ bit-depth/sample-rate container (16-in-24/32 zero-padding, dithered/gain-scaled
 |---|---|---|
 | **Windows x64** | `FLAC_Verifier_Setup_4.0.0-win64.exe` (~14 MB, per-user Inno Setup 6), `FLAC_Verifier_4.0.0-win64-portable.zip`, `flac-verifier-cli-4.0.0-x86_64-pc-windows-msvc.zip` | **Primary tested platform.** Built-in 1-click **automatic WinHTTP + SHA-256 updates** against `latest.json` (with *Offline mode* toggle). |
 | **macOS Universal** (Apple Silicon + Intel) | `FLAC_Verifier_4.0.0-macos-universal.dmg`, `flac-verifier-cli-4.0.0-{aarch64,x86_64}-apple-darwin.tar.gz` | **CI-built, unsigned, community-tested.** Manual updates via GitHub Releases (no automatic Windows updater). |
-| **Linux x86_64** | `FLAC_Verifier_4.0.0-x86_64-linux.AppImage`, `FLAC_Verifier_4.0.0-x86_64-linux.deb`, `flac-verifier-cli-4.0.0-x86_64-unknown-linux-gnu.tar.gz` | **CI-built, unsigned, community-tested.** Manual updates via GitHub Releases. |
+| **Linux (`x86_64` & `aarch64`)** | `FLAC_Verifier_4.0.0-x86_64-linux.AppImage`, `FLAC_Verifier_4.0.0-x86_64-linux.deb`, `flac-verifier-cli-4.0.0-x86_64-unknown-linux-gnu.tar.gz`, static `flac-verifier-cli-<ver>-{x86_64,aarch64}-unknown-linux-musl.tar.gz` | **CI-built, unsigned, community-tested.** Desktop is `x86_64`; static `musl` CLIs run on `x86_64` and `aarch64` (Docker Debian/Alpine, NAS, Raspberry Pi). Manual updates via GitHub Releases. |
 | **Web (Browser)** | [frayskosher.github.io/flac-verifier/](https://frayskosher.github.io/flac-verifier/) (`FLAC_Verifier_4.0.0-web-wasm.tar.gz`) | **100% local Rust/WASM SIMD128** (~301 KB gzip, zero uploads). Modern Chrome, Edge, Firefox, or Safari with SIMD128. |
 
 ### Windows (Installer or Portable ZIP)
@@ -136,10 +136,23 @@ bit-depth/sample-rate container (16-in-24/32 zero-padding, dithered/gain-scaled
 3. Updates on macOS are checked manually via [GitHub Releases](https://github.com/FraysKosher/flac-verifier/releases);
    automatic in-place updating is Windows-only.
 
-### Linux x86_64 (CI-built, unsigned, community-tested)
+### Linux (CI-built, unsigned, community-tested)
 
-- **AppImage:** `chmod +x FLAC_Verifier_4.0.0-x86_64-linux.AppImage && ./FLAC_Verifier_4.0.0-x86_64-linux.AppImage`
-- **Debian / Ubuntu (`.deb`):** `sudo apt install ./FLAC_Verifier_4.0.0-x86_64-linux.deb`
+- **Desktop AppImage (`x86_64`):** `chmod +x FLAC_Verifier_<ver>-x86_64-linux.AppImage && ./FLAC_Verifier_<ver>-x86_64-linux.AppImage`
+- **Desktop Debian / Ubuntu (`.deb`, `x86_64`):** `sudo apt install ./FLAC_Verifier_<ver>-x86_64-linux.deb`
+- **Standalone CLI (`x86_64` glibc):** `flac-verifier-cli-<ver>-x86_64-unknown-linux-gnu.tar.gz`
+- **Static portable CLI (`x86_64` & `aarch64` `musl` — ideal for Docker Debian/Alpine, NAS, and Raspberry Pi):**
+  download `flac-verifier-cli-<ver>-x86_64-unknown-linux-musl.tar.gz` (Intel/AMD 64-bit) or
+  `flac-verifier-cli-<ver>-aarch64-unknown-linux-musl.tar.gz` (ARM64 / Raspberry Pi / ARM NAS)
+  from [GitHub Releases](https://github.com/FraysKosher/flac-verifier/releases/latest).
+  Both archives contain a fully statically linked, zero-dependency `flac-verifier-rs` binary and `LICENSE`:
+
+  ```bash
+  # Example (Docker Debian/Alpine, NAS, or Raspberry Pi)
+  tar -xzf flac-verifier-cli-<ver>-x86_64-unknown-linux-musl.tar.gz
+  ./flac-verifier-rs --version
+  ```
+
 - Updates on Linux are manual via [GitHub Releases](https://github.com/FraysKosher/flac-verifier/releases).
 
 ### Verifying Downloads (`SHA256SUMS.txt`)
@@ -239,6 +252,8 @@ can be generated directly from Quick Drop, Album Detail, or the Inspector:
 
 ### Standalone CLI (`flac-verifier-rs`)
 
+Prebuilt CLI archives are published on [GitHub Releases](https://github.com/FraysKosher/flac-verifier/releases/latest) for Windows (`x86_64`), macOS (`aarch64` & `x86_64`), and Linux (`x86_64-unknown-linux-gnu` plus fully static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` binaries suited for Docker Debian/Alpine containers, NAS boxes, and Raspberry Pi).
+
 ```bash
 # Non-interactive NDJSON streaming engine (compatible with motor_flac.py protocol)
 flac-verifier-rs --path "/Music/Album" --pdf
@@ -259,7 +274,7 @@ flac-verifier-rs --version
 | `--hide-folder-names` | — | Omit folder names from the PDF cover and footer (shows album tag or filename only) |
 | `--output-dir` | path | Destination folder for generated PDF reports |
 | `--no-cache` | — | Bypass reading and writing the `cache_rs` per-track cache |
-| `--version` | — | Print `flac-verifier-rs 4.1.2 (engine 17.5)` |
+| `--version` | — | Print `flac-verifier-rs 4.1.3 (engine 17.5)` |
 
 ---
 
@@ -327,7 +342,7 @@ for the complete per-variant tables.
 
 ```text
 FLAC VERIFIER/
-├── Cargo.toml                           Cargo workspace (v4.1.2, AGPL-3.0-or-later)
+├── Cargo.toml                           Cargo workspace (v4.1.3, AGPL-3.0-or-later)
 ├── Cargo.lock                           Locked dependency graph
 ├── crates/
 │   ├── flac-verifier-core/              Pure-Rust Engine 17.5 (DSP, RFC 9639 FLAC, MD5, lattice, SBR, AI, PDF, PNG, batch, cache_rs)
@@ -386,7 +401,7 @@ cargo build --release -p flac-verifier-cli
 ## Documentation
 
 - **[`docs/REFERENCE.md`](docs/REFERENCE.md)** — Full NDJSON protocol contract, scoring weights, known physical limits, `cache_rs` architecture, and Tri-OS packaging internals.
-- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history (`current: 4.1.2`).
+- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history (`current: 4.1.3`).
 - **[`docs/VALIDATION.md`](docs/VALIDATION.md)** — 340-track real-encoder & adversarial benchmark report (41 families) with Wilson 95 % confidence intervals and SHA-256 manifest digest.
 - **[`docs/COMPARISON.md`](docs/COMPARISON.md)** — Side-by-side architectural and 11,508-file 3-way Mega-Arena comparison with [FLAC Detective](https://github.com/Guillain-RDCDE/FLAC_Detective).
 - **[`docs/DESIGN.md`](docs/DESIGN.md)** — UI/PDF design system and accessibility tokens.

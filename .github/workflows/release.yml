@@ -151,7 +151,7 @@ jobs:
   build-macos:
     name: macOS Universal · DMG + Apple Silicon & Intel CLI
     needs: resolve-version
-    runs-on: macos-latest
+    runs-on: macos-15
     env:
       APP_VER: ${{ needs.resolve-version.outputs.version }}
     steps:
@@ -172,7 +172,24 @@ jobs:
 
       - name: Build macOS Universal Desktop (.dmg)
         working-directory: crates/flac-verifier-desktop
-        run: cargo tauri build --bundles dmg --target universal-apple-darwin
+        shell: bash
+        run: |
+          set +e
+          rc=0
+          for attempt in 1 2 3; do
+            cargo tauri build --bundles dmg --target universal-apple-darwin
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "macOS DMG build failed after 3 attempts (exit code ${rc})" >&2
+              exit "$rc"
+            fi
+            echo "Attempt ${attempt} failed with exit code ${rc} (possible transient hdiutil resource busy); retrying in 5s..."
+            sleep 5
+          done
+          exit "$rc"
 
       - name: Build macOS CLI (aarch64 and x86_64) and stage assets
         run: |
@@ -267,6 +284,79 @@ jobs:
             dist/flac-verifier-cli-*-x86_64-unknown-linux-gnu.tar.gz
           if-no-files-found: error
 
+  build-linux-musl:
+    name: Linux Static CLI (${{ matrix.target }})
+    needs: resolve-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    env:
+      APP_VER: ${{ needs.resolve-version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install musl and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc musl-tools binutils file
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build, verify static linkage, smoke-test, and package CLI
+        shell: bash
+        env:
+          # Pure-Rust CLI (zero C/FFI deps): link statically with Rust's bundled musl 1.2.5 CRT
+          # via native host gcc, avoiding Ubuntu musl-gcc.specs conflicts with static-pie.
+          RUSTFLAGS: "-C target-feature=+crt-static -C link-self-contained=yes"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p flac-verifier-cli --target "${TARGET}"
+
+          BIN="target/${TARGET}/release/flac-verifier-rs"
+          strip "$BIN"
+
+          # Verify the binary is truly statically linked (supports both static and static-pie ELF)
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          echo "$FILE_OUT" | grep -Eq 'statically linked|static-pie linked'
+
+          LDD_OUT="$(ldd "$BIN" 2>&1 || true)"
+          echo "$LDD_OUT"
+          echo "$LDD_OUT" | grep -Eq 'not a dynamic executable|statically linked'
+          if echo "$LDD_OUT" | grep -q '=>'; then
+            echo "ERROR: ${BIN} has unexpected dynamic shared library dependencies" >&2
+            exit 1
+          fi
+
+          # Native smoke test on matching host architecture
+          "$BIN" --version
+
+          STAGE="dist/cli-${TARGET}"
+          mkdir -p "$STAGE"
+          cp "$BIN" "$STAGE/flac-verifier-rs"
+          cp LICENSE "$STAGE/LICENSE"
+          tar -C "$STAGE" -czf "dist/flac-verifier-cli-${APP_VER}-${TARGET}.tar.gz" flac-verifier-rs LICENSE
+
+      - name: Upload Linux static musl CLI deliverable
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-musl-${{ matrix.target }}
+          path: dist/flac-verifier-cli-*-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
   build-wasm:
     name: Web WASM SIMD128 Static Bundle
     needs: resolve-version
@@ -303,7 +393,7 @@ jobs:
 
   checksums:
     name: Consolidate SHA256SUMS.txt & Draft Release
-    needs: [resolve-version, build-windows, build-macos, build-linux, build-wasm]
+    needs: [resolve-version, build-windows, build-macos, build-linux, build-linux-musl, build-wasm]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

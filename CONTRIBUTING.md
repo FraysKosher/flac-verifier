@@ -113,6 +113,12 @@ cargo build --release -p flac-verifier-desktop
 # Standalone CLI (target/release/flac-verifier-rs[.exe])
 cargo build --release -p flac-verifier-cli
 
+# Static Linux musl CLI (for Docker Debian/Alpine, NAS, Raspberry Pi)
+RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo build --release --locked -p flac-verifier-cli --target x86_64-unknown-linux-musl
+RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo build --release --locked -p flac-verifier-cli --target aarch64-unknown-linux-musl
+
 # WebAssembly SIMD128 release binary (~301 KB gzip)
 RUSTFLAGS="-C target-feature=+simd128" \
   cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release

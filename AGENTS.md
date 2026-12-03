@@ -9,7 +9,7 @@ code, comments, docstrings, docs, workflows, commit messages — is **English**.
 
 ## Project
 
-FLAC VERIFIER (`v4.1.2`, `ENGINE_VERSION = "17.5"`): a pure-Rust forensic audio tool
+FLAC VERIFIER (`v4.1.3`, `ENGINE_VERSION = "17.5"`): a pure-Rust forensic audio tool
 (core engine + Tri-OS Tauri v2 desktop studio + multi-OS CLI + WebAssembly SIMD128 web
 app) that decides whether a FLAC file is genuine lossless or a lossy transcode / fake
 Hi-Res / fake 24-bit container.
@@ -80,6 +80,6 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 
 ## Known state
 
-- App version is **`4.1.2`**, `ENGINE_VERSION = "17.5"`, native Rust test suite is
+- App version is **`4.1.3`**, `ENGINE_VERSION = "17.5"`, native Rust test suite is
   **111 tests** on Windows / **110 tests** on Unix (`cargo test --workspace --release`),
   and the Web test suite is **25 Node/WASM tests** (`npm --prefix web test`).

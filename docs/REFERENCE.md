@@ -340,6 +340,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p flac-verifier-desktop
 cargo build --release -p flac-verifier-cli
 
+# Build static Linux musl CLI binaries (x86_64 or aarch64, e.g. for Docker/Alpine, NAS, Raspberry Pi)
+RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo build --release --locked -p flac-verifier-cli --target x86_64-unknown-linux-musl
+RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo build --release --locked -p flac-verifier-cli --target aarch64-unknown-linux-musl
+
 # Build SIMD128 WebAssembly module
 RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm \
   --target wasm32-unknown-unknown --profile wasm-release
@@ -369,5 +375,8 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm \
   updates use native Windows WinHTTP + strict GitHub Releases allowlist +
   constant-time SHA-256 verification against `latest.json`. macOS Universal
   (`.dmg`) and Linux (`.AppImage`, `.deb`) desktop builds are CI-built,
-  unsigned, and community-tested; updates on macOS/Linux link to GitHub Releases.
+  unsigned, and community-tested; Linux also ships standalone `x86_64-unknown-linux-gnu`
+  and fully static `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` CLI
+  tarballs (for Docker Debian/Alpine, NAS, and Raspberry Pi). Updates on
+  macOS/Linux link to GitHub Releases.
 
