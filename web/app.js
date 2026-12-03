@@ -3,7 +3,9 @@
 import { buildAlbums, entriesFromInput, entriesFromDrop } from './intake.js';
 import { createScheduler } from './scheduler.js';
 import { openCache } from './cache.js';
-import { supportsWasmSimd128, SIMD_UNSUPPORTED_MESSAGE } from './flac_verifier_wasm.js';
+import {
+  supportsWasmSimd128, SIMD_UNSUPPORTED_MESSAGE, loadFlacVerifierWasm,
+} from './flac_verifier_wasm.js';
 import {
   FILTERS, MD5_LABELS, isSilenceError, verdictDisplay, rowTone,
   scoreText, issueCountText, matchesFilter, fmtDepth, fmtRate,
@@ -261,6 +263,159 @@ function renderTable() {
     body.append(tr);
   }
   $('empty').hidden = shown > 0;
+  const hasRows = state.rows.size > 0;
+  if ($('save-album-diag')) $('save-album-diag').disabled = !hasRows;
+  if ($('report-album-issue')) $('report-album-issue').disabled = !hasRows;
+}
+
+let diagEnginePromise = null;
+function getDiagnosticEngine() {
+  if (!diagEnginePromise) {
+    diagEnginePromise = loadFlacVerifierWasm(new URL('./flac_verifier_wasm.wasm', import.meta.url));
+  }
+  return diagEnginePromise;
+}
+
+let toastTimer = null;
+function showWebToast(msg) {
+  const el = $('web-toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
+}
+
+async function copyWebText(text) {
+  const value = String(text || '');
+  if (!value) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch { /* fallback */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function downloadJsonFile(filename, text) {
+  const blob = new Blob([`${text}\n`], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function getOrderedAlbumTracks(albumKey) {
+  const all = [...state.rows.values()].filter((row) => !albumKey || row.album === albumKey);
+  all.sort((a, b) => naturalCmp(a.album, b.album) || naturalCmp(rowFile(a), rowFile(b)));
+  return all;
+}
+
+async function buildWebDiagnostic(scope, row = null) {
+  const engine = await getDiagnosticEngine();
+  const selectedRow = row || state.rows.get(state.selected) || [...state.rows.values()][0] || null;
+  const targetAlbum = selectedRow ? selectedRow.album : '';
+  const albumRows = getOrderedAlbumTracks(multiAlbum() ? targetAlbum : '');
+  const tracks = albumRows.map((x) => x.result);
+  const albumTitle = (targetAlbum ? targetAlbum.split('/').pop() : '') || state.rootName || '';
+  return engine.buildDiagnosticJson({
+    scope,
+    app_version: '4.1.3',
+    platform: 'Web (WASM SIMD128)',
+    album_title: albumTitle,
+    include_folder_names: true,
+    track: scope === 'track' && selectedRow ? selectedRow.result : null,
+    tracks,
+  });
+}
+
+function closeWebReportModal() {
+  if ($('report-modal')) $('report-modal').hidden = true;
+}
+
+async function openWebReportModal(scope, row = null) {
+  try {
+    const res = await buildWebDiagnostic(scope, row);
+    if (!res || res.error) {
+      showWebToast((res && res.error) || 'Could not build diagnostic JSON');
+      return;
+    }
+    const isAlbum = scope === 'album';
+    $('rep-title').textContent = isAlbum ? 'Report Album Issue' : 'Report Verdict Issue';
+    $('rep-sub').textContent = isAlbum
+      ? res.suggested_filename
+      : (row ? rowFile(row) : res.suggested_filename);
+
+    const statusEl = $('rep-step1-status');
+    statusEl.hidden = true;
+    statusEl.textContent = '';
+
+    if (isAlbum) {
+      $('rep-step1-title').textContent = 'Save Album Diagnostic JSON';
+      $('rep-step1-desc').textContent = `Download "${res.suggested_filename}" and drag and drop it directly into the GitHub issue.`;
+      $('rep-step1-btn').textContent = 'Save Album Diagnostic JSON';
+      $('rep-step1-btn').onclick = () => {
+        downloadJsonFile(res.suggested_filename, res.json_pretty);
+        statusEl.textContent = `Downloaded ${res.suggested_filename}`;
+        statusEl.hidden = false;
+        showWebToast(`Downloaded ${res.suggested_filename}`);
+      };
+    } else {
+      $('rep-step1-title').textContent = 'Copy Track Diagnostic JSON';
+      $('rep-step1-desc').textContent = res.json_prefilled
+        ? 'The GitHub form will auto-fill this track JSON. You can also copy it now as a backup.'
+        : 'This track JSON exceeds the URL prefill cap. Copy it now so you can paste it into the GitHub form.';
+      $('rep-step1-btn').textContent = 'Copy Diagnostic JSON';
+      $('rep-step1-btn').onclick = async () => {
+        const ok = await copyWebText(res.json_pretty);
+        if (ok) {
+          statusEl.textContent = 'Copied to clipboard';
+          statusEl.hidden = false;
+          showWebToast('Copied sanitized Track Diagnostic JSON');
+        }
+      };
+    }
+
+    $('rep-step3-desc').textContent = isAlbum
+      ? `Opens the pre-filled GitHub Issue Form. Drag and drop "${res.suggested_filename}" into the form.`
+      : (res.json_prefilled
+        ? 'Copies Track Diagnostic JSON to your clipboard as backup and opens the pre-filled GitHub Issue Form.'
+        : 'Copies Track Diagnostic JSON to your clipboard and opens the GitHub Issue Form so you can paste it.');
+
+    $('rep-open-github').onclick = async () => {
+      if (!isAlbum && res.json_pretty) {
+        await copyWebText(res.json_pretty);
+      }
+      window.open(res.issue_url, '_blank', 'noopener,noreferrer');
+      showWebToast(
+        isAlbum
+          ? 'Opened GitHub Issue Form in a new tab'
+          : 'Diagnostic JSON copied and GitHub Issue Form opened',
+      );
+    };
+
+    $('report-modal').hidden = false;
+  } catch (err) {
+    showWebToast(`Diagnostic export failed: ${err.message}`);
+  }
 }
 
 function renderInspector() {
@@ -319,6 +474,26 @@ function renderInspector() {
   } else {
     const n = document.createElement('div'); n.className = 'none'; n.textContent = 'No spectrogram'; panel.append(n);
   }
+  const actions = document.createElement('div');
+  actions.className = 'diag-actions';
+  const btnCopy = document.createElement('button');
+  btnCopy.type = 'button';
+  btnCopy.textContent = 'Copy Diagnostic JSON';
+  btnCopy.onclick = async () => {
+    try {
+      const res = await buildWebDiagnostic('track', r);
+      const ok = await copyWebText(res.json_pretty);
+      showWebToast(ok ? 'Copied sanitized Track Diagnostic JSON' : 'Could not copy Diagnostic JSON');
+    } catch (err) {
+      showWebToast(`Diagnostic JSON failed: ${err.message}`);
+    }
+  };
+  const btnReport = document.createElement('button');
+  btnReport.type = 'button';
+  btnReport.textContent = 'Report Verdict Issue...';
+  btnReport.onclick = () => openWebReportModal('track', r);
+  actions.append(btnCopy, btnReport);
+  panel.append(actions);
 }
 
 function setTheme(theme) {
@@ -342,6 +517,38 @@ function wire() {
   $('stop').onclick = () => { scheduler?.stop(); setStatus('Stopped'); };
   $('browse-folder').onclick = () => $('folder-input').click();
   $('browse-files').onclick = () => $('files-input').click();
+  if ($('save-album-diag')) {
+    $('save-album-diag').onclick = async () => {
+      try {
+        const res = await buildWebDiagnostic('album');
+        downloadJsonFile(res.suggested_filename, res.json_pretty);
+        showWebToast(`Downloaded ${res.suggested_filename}`);
+      } catch (err) {
+        showWebToast(`Album Diagnostic export failed: ${err.message}`);
+      }
+    };
+  }
+  if ($('report-album-issue')) {
+    $('report-album-issue').onclick = () => openWebReportModal('album');
+  }
+  if ($('rep-close')) $('rep-close').onclick = closeWebReportModal;
+  if ($('rep-done')) $('rep-done').onclick = closeWebReportModal;
+  if ($('report-modal')) {
+    $('report-modal').onclick = (ev) => {
+      if (ev.target.id === 'report-modal') closeWebReportModal();
+    };
+  }
+  if ($('rep-copy-email')) {
+    $('rep-copy-email').onclick = async () => {
+      const ok = await copyWebText('flac-verifier@pm.me');
+      showWebToast(ok ? 'Copied flac-verifier@pm.me' : 'Could not copy email');
+    };
+  }
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && $('report-modal') && !$('report-modal').hidden) {
+      closeWebReportModal();
+    }
+  });
   $('dropzone').addEventListener('click', (ev) => {
     const pick = ev.target.closest('[data-pick]')?.dataset.pick;
     if (pick === 'files') { $('files-input').click(); return; }

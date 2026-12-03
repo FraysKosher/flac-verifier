@@ -12,6 +12,7 @@ pub mod batch;
 pub mod bits;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cache;
+pub mod diagnostic;
 pub mod fft;
 pub mod flac_io;
 pub mod hires;

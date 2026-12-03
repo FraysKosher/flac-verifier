@@ -219,6 +219,26 @@
     reveal_in_explorer: (path) => invoke("fv_reveal_in_explorer", { path: String(path || "") }),
     open_external_path: (path) => invoke("fv_open_external_path", { path: String(path || "") }),
     open_external_url: (url) => invoke("fv_open_external_url", { url: String(url || "") }),
+    build_diagnostic_report: (opts = {}) =>
+      invoke("fv_build_diagnostic_report", {
+        scope: opts.scope ? String(opts.scope) : "track",
+        trackId: opts.trackId == null ? null : Number(opts.trackId),
+        albumId: opts.albumId == null ? null : Number(opts.albumId),
+        rawTrack: opts.rawTrack || null,
+        rawAlbumTracks: Array.isArray(opts.rawAlbumTracks) ? opts.rawAlbumTracks : null,
+        albumTitle: opts.albumTitle ? String(opts.albumTitle) : null,
+      }),
+    save_diagnostic_json: (opts = {}) =>
+      invoke("fv_save_diagnostic_json", {
+        scope: opts.scope ? String(opts.scope) : "track",
+        trackId: opts.trackId == null ? null : Number(opts.trackId),
+        albumId: opts.albumId == null ? null : Number(opts.albumId),
+        rawTrack: opts.rawTrack || null,
+        rawAlbumTracks: Array.isArray(opts.rawAlbumTracks) ? opts.rawAlbumTracks : null,
+        albumTitle: opts.albumTitle ? String(opts.albumTitle) : null,
+      }),
+    open_verdict_issue_url: (url) =>
+      invoke("fv_open_verdict_issue_url", { url: String(url || "") }),
     set_offline_mode: (enabled) => invoke("fv_set_offline_mode", { enabled: Boolean(enabled) }),
     check_updates: (force = false) => invoke("fv_check_updates", { force: Boolean(force) }),
     install_update: () => invoke("fv_install_update"),

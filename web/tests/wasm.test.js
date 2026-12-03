@@ -166,3 +166,43 @@ test('WASM analyzes 16-bit, 24-bit/96kHz, and 32-bit RFC 9639 FLACs plus coheren
   assert.equal(grid.sampleRate, 44100);
   assert.equal(grid.gridBytes.byteLength, 720 * 320);
 });
+
+test('WASM buildDiagnosticJson sanitizes local paths and enforces 6500-char GitHub Issue URL cap', async () => {
+  const engine = await loadFlacVerifierWasm(fs.readFileSync(wasmPath));
+  const f16 = makeSyntheticFlac({ sampleRate: 44100, bitsPerSample: 16, channels: 2, numFrames: 44100 });
+  const r16 = engine.analyzeFlacBytes(f16, 'C:\\Users\\Alice\\Music\\01 - Track.flac', { mode: 'full' });
+  r16.ruta = 'C:\\Users\\Alice\\Music\\PrivateAlbum\\01 - Track.flac';
+
+  const single = engine.buildDiagnosticJson({
+    scope: 'track',
+    app_version: '4.1.3',
+    platform: 'Web (WASM SIMD128)',
+    album_title: 'C:\\Users\\Alice\\Music\\PrivateAlbum',
+    include_folder_names: true,
+    track: r16,
+    tracks: [r16],
+  });
+  assert.equal(single.payload.schema, 'flac-verifier-diagnostic-v1');
+  assert.equal(single.payload.scope, 'track');
+  assert.equal(single.payload.track.archivo, '01 - Track.flac');
+  assert.equal(single.json_prefilled, true);
+  assert.ok(single.issue_url.length <= 6500, `URL exceeded 6500 chars: ${single.issue_url.length}`);
+  assert.ok(single.issue_url.includes('template=verdict-report.yml'));
+  assert.ok(!single.json_compact.includes('Alice'));
+  assert.ok(!single.json_compact.includes('C:\\\\'));
+  assert.ok(!single.json_compact.includes('"ruta"'));
+
+  const album = engine.buildDiagnosticJson({
+    scope: 'album',
+    app_version: '4.1.3',
+    platform: 'Web (WASM SIMD128)',
+    album_title: '/Users/bob/Desktop/TestAlbum',
+    include_folder_names: true,
+    tracks: [r16, r16],
+  });
+  assert.equal(album.payload.scope, 'album');
+  assert.equal(album.json_prefilled, false);
+  assert.equal(album.suggested_filename, 'TestAlbum - Diagnostic.json');
+  assert.ok(album.issue_url.length <= 6500);
+  assert.ok(!album.json_compact.includes('bob'));
+});

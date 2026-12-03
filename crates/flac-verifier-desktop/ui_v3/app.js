@@ -1135,6 +1135,190 @@ function closeRemoveAlbumModal() {
   $("#remove-album-modal").classList.remove("open");
 }
 
+/* ==========================================================================
+   DIAGNOSTIC JSON & GUIDED VERDICT ISSUE REPORTING
+   ========================================================================== */
+async function copyTextToClipboard(text) {
+  const value = String(text || "");
+  if (!value) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch (_) {
+    // Fall back to execCommand below.
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function copyTrackDiagnosticJson(t) {
+  if (!t || !api()) return false;
+  const isLib = typeof t.id === "number";
+  const rawAlbumTracks = !isLib
+    ? state.dropResults.map((x) => x.raw_result).filter(Boolean)
+    : null;
+  const res = await api().build_diagnostic_report({
+    scope: "track",
+    trackId: isLib ? t.id : null,
+    albumId: typeof t.album_id === "number" ? t.album_id : null,
+    rawTrack: !isLib ? (t.raw_result || null) : null,
+    rawAlbumTracks,
+    albumTitle: t.album_title || (state.dropTarget ? state.dropTarget.split(/[\\/]/).pop() : ""),
+  });
+  if (!res || !res.ok || !res.json_pretty) {
+    showToast((res && res.error) || "Could not build track Diagnostic JSON");
+    return false;
+  }
+  const copied = await copyTextToClipboard(res.json_pretty);
+  showToast(
+    copied
+      ? "Copied sanitized Track Diagnostic JSON (no local paths or audio)"
+      : "Could not copy Diagnostic JSON to clipboard"
+  );
+  return copied;
+}
+
+async function saveAlbumDiagnosticJson(opts = {}) {
+  if (!api()) return null;
+  const res = await api().save_diagnostic_json({
+    scope: "album",
+    albumId: opts.albumId == null ? null : Number(opts.albumId),
+    rawAlbumTracks: Array.isArray(opts.rawAlbumTracks) ? opts.rawAlbumTracks : null,
+    albumTitle: opts.albumTitle || "",
+  });
+  if (!res || res.cancelled) return res;
+  if (res.ok) {
+    showToast(`Saved ${res.filename || "Diagnostic.json"} (sanitized, no local paths)`);
+  } else {
+    showToast(res.error || "Could not save Album Diagnostic JSON");
+  }
+  return res;
+}
+
+function closeReportVerdictModal() {
+  state.pendingDiagnosticReport = null;
+  $("#report-verdict-modal").classList.remove("open");
+}
+
+async function openReportVerdictModal(opts = {}) {
+  if (!api()) return;
+  const res = await api().build_diagnostic_report({
+    scope: opts.scope || "track",
+    trackId: opts.trackId == null ? null : Number(opts.trackId),
+    albumId: opts.albumId == null ? null : Number(opts.albumId),
+    rawTrack: opts.rawTrack || null,
+    rawAlbumTracks: Array.isArray(opts.rawAlbumTracks) ? opts.rawAlbumTracks : null,
+    albumTitle: opts.albumTitle || "",
+  });
+  if (!res || !res.ok) {
+    showToast((res && res.error) || "Could not prepare diagnostic report");
+    return;
+  }
+
+  state.pendingDiagnosticReport = { ...opts, report: res };
+  const isAlbum = res.scope === "album";
+  const offline = Boolean(res.offline_mode || (state.settings && state.settings.offline_mode));
+
+  $("#rep-modal-title").textContent = isAlbum ? "Report Album Issue" : "Report Verdict Issue";
+  $("#rep-modal-sub").textContent = opts.label || res.suggested_filename || "";
+  $("#rep-private-email").textContent = res.private_email || "flac-verifier@pm.me";
+
+  const step1Title = $("#rep-step1-title");
+  const step1Desc = $("#rep-step1-desc");
+  const step1Btn = $("#btn-rep-step1-action");
+  const step1Status = $("#rep-step1-status");
+  step1Status.hidden = true;
+  step1Status.textContent = "";
+
+  if (isAlbum) {
+    step1Title.textContent = "Save Album Diagnostic JSON";
+    step1Desc.textContent = `Save "${res.suggested_filename}" so you can drag and drop it directly into the GitHub issue.`;
+    step1Btn.textContent = "Save Album Diagnostic JSON";
+    step1Btn.onclick = async () => {
+      const saved = await saveAlbumDiagnosticJson(opts);
+      if (saved && saved.ok) {
+        step1Status.textContent = `Saved ${saved.filename}`;
+        step1Status.hidden = false;
+      }
+    };
+  } else {
+    step1Title.textContent = "Copy Track Diagnostic JSON";
+    step1Desc.textContent = res.json_prefilled
+      ? "The GitHub form will auto-fill this track JSON. You can also copy it now as a backup."
+      : "This track JSON is larger than the URL limit. Copy it now so you can paste it into the GitHub form.";
+    step1Btn.textContent = "Copy Diagnostic JSON";
+    step1Btn.onclick = async () => {
+      const copied = await copyTextToClipboard(res.json_pretty);
+      if (copied) {
+        step1Status.textContent = "Copied to clipboard";
+        step1Status.hidden = false;
+        showToast("Copied sanitized Track Diagnostic JSON");
+      } else {
+        showToast("Could not copy Diagnostic JSON");
+      }
+    };
+  }
+
+  const step3Desc = $("#rep-step3-desc");
+  const onlineActions = $("#rep-online-actions");
+  const offlineBox = $("#rep-offline-box");
+  const offlineInput = $("#rep-offline-url");
+  const openBtn = $("#btn-rep-open-github");
+
+  if (offline) {
+    step3Desc.textContent = "Offline mode prevents opening external links. Copy the pre-filled GitHub Issue Form URL below.";
+    onlineActions.hidden = true;
+    offlineBox.hidden = false;
+    offlineInput.value = res.issue_url || "";
+  } else {
+    step3Desc.textContent = isAlbum
+      ? `Opens the pre-filled GitHub Issue Form. Drag and drop "${res.suggested_filename}" into the form.`
+      : (res.json_prefilled
+        ? "Copies Track Diagnostic JSON to your clipboard as backup and opens the pre-filled GitHub Issue Form."
+        : "Copies Track Diagnostic JSON to your clipboard and opens the GitHub Issue Form so you can paste it.");
+    onlineActions.hidden = false;
+    offlineBox.hidden = true;
+    offlineInput.value = res.issue_url || "";
+    openBtn.onclick = async () => {
+      if (!isAlbum && res.json_pretty) {
+        await copyTextToClipboard(res.json_pretty);
+      }
+      const opened = await api().open_verdict_issue_url(res.issue_url);
+      if (opened && opened.offline_mode) {
+        onlineActions.hidden = true;
+        offlineBox.hidden = false;
+        offlineInput.value = opened.url || res.issue_url || "";
+        showToast("Offline mode is enabled. Copy the URL shown in Step 3.");
+      } else if (opened && opened.ok) {
+        showToast(
+          isAlbum
+            ? "Opened GitHub Issue Form in your browser"
+            : "Diagnostic JSON copied and GitHub Issue Form opened"
+        );
+      } else {
+        showToast((opened && opened.error) || "Could not open GitHub Issue Form");
+      }
+    };
+  }
+
+  $("#report-verdict-modal").classList.add("open");
+}
+
 async function confirmRemoveAlbum() {
   const albums = state.pendingRemoveAlbums.length
     ? state.pendingRemoveAlbums
@@ -1491,6 +1675,8 @@ function renderAlbumDetail() {
       </div>
       <div class="album-hero-actions">
         ${pdfActionsHTML}
+        <button class="btn-secondary" id="btn-alb-save-diag" title="Save sanitized forensic diagnostic JSON for this album">Save Album Diagnostic JSON</button>
+        <button class="btn-ghost" id="btn-alb-report-issue" title="Open guided GitHub Verdict Issue reporting modal">Report Album Issue...</button>
         <button class="btn-ghost" id="btn-alb-rescan">Re-verify album</button>
         <button class="btn-ghost btn-ghost-danger" id="btn-alb-remove">Remove from library</button>
       </div>
@@ -1549,6 +1735,19 @@ function renderAlbumDetail() {
     $("#btn-alb-pdf-custom").onclick = runSaveCustomPdf;
   }
 
+  $("#btn-alb-save-diag").onclick = () => {
+    closeAlbumPdfPopover();
+    saveAlbumDiagnosticJson({ albumId: alb.id, albumTitle: alb.title || "" });
+  };
+  $("#btn-alb-report-issue").onclick = () => {
+    closeAlbumPdfPopover();
+    openReportVerdictModal({
+      scope: "album",
+      albumId: alb.id,
+      albumTitle: alb.title || "",
+      label: alb.title || "Album",
+    });
+  };
   $("#btn-alb-rescan").onclick = async () => {
     if (!api()) return;
     closeAlbumPdfPopover();
@@ -1761,6 +1960,8 @@ function renderQuickDrop() {
           <span class="mono" style="color:var(--text-tertiary)">${state.dropResults.length} track${state.dropResults.length === 1 ? "" : "s"}</span>
           ${state.dropRunning ? `<button class="btn-ghost" id="btn-drop-cancel">Cancel</button>` : ""}
           ${pdfBtnHTML}
+          ${!state.dropRunning && hasResults ? `<button class="btn-secondary" id="btn-drop-save-diag" title="Save sanitized forensic diagnostic JSON for this batch">Save Album Diagnostic JSON</button>` : ""}
+          ${!state.dropRunning && hasResults ? `<button class="btn-ghost" id="btn-drop-report-issue" title="Open guided GitHub Verdict Issue reporting modal">Report Album Issue...</button>` : ""}
           ${!state.dropRunning && hasResults ? `<button class="btn-primary" id="btn-drop-promote">Add to Library</button>` : ""}
         </div>
       </div>
@@ -1944,6 +2145,27 @@ function renderQuickDrop() {
         renderQuickDrop();
         showToast(`Added ${res.added_albums} album${res.added_albums === 1 ? "" : "s"} to Library`);
       }
+    };
+  }
+  const dropSaveDiagBtn = $("#btn-drop-save-diag");
+  if (dropSaveDiagBtn) {
+    dropSaveDiagBtn.onclick = () => {
+      const rawAlbumTracks = state.dropResults.map((x) => x.raw_result).filter(Boolean);
+      const albumTitle = state.dropTarget ? state.dropTarget.split(/[\\/]/).pop() : "";
+      saveAlbumDiagnosticJson({ rawAlbumTracks, albumTitle });
+    };
+  }
+  const dropReportBtn = $("#btn-drop-report-issue");
+  if (dropReportBtn) {
+    dropReportBtn.onclick = () => {
+      const rawAlbumTracks = state.dropResults.map((x) => x.raw_result).filter(Boolean);
+      const albumTitle = state.dropTarget ? state.dropTarget.split(/[\\/]/).pop() : "Quick Drop";
+      openReportVerdictModal({
+        scope: "album",
+        rawAlbumTracks,
+        albumTitle,
+        label: albumTitle,
+      });
     };
   }
   const addLibBtn = $("#btn-drop-add-lib");
@@ -3419,6 +3641,46 @@ function bindStaticEvents() {
     if (!res.ok) showToast(res.error || "Could not open Explorer");
   };
 
+  $("#btn-copy-diag").onclick = async () => {
+    await copyTrackDiagnosticJson(state.selectedTrack);
+  };
+
+  $("#btn-report-verdict").onclick = async () => {
+    const t = state.selectedTrack;
+    if (!t) return;
+    const isLib = typeof t.id === "number";
+    const rawAlbumTracks = !isLib
+      ? state.dropResults.map((x) => x.raw_result).filter(Boolean)
+      : null;
+    await openReportVerdictModal({
+      scope: "track",
+      trackId: isLib ? t.id : null,
+      albumId: typeof t.album_id === "number" ? t.album_id : null,
+      rawTrack: !isLib ? (t.raw_result || null) : null,
+      rawAlbumTracks,
+      albumTitle: t.album_title || (state.dropTarget ? state.dropTarget.split(/[\\/]/).pop() : ""),
+      label: t.filename || t.title || "Track",
+    });
+  };
+
+  // Report Verdict Issue modal controls
+  $("#btn-close-report-verdict").onclick = closeReportVerdictModal;
+  $("#btn-rep-done").onclick = closeReportVerdictModal;
+  $("#report-verdict-modal").onclick = (e) => {
+    if (e.target.id === "report-verdict-modal") closeReportVerdictModal();
+  };
+  $("#btn-rep-copy-email").onclick = async () => {
+    const email = ($("#rep-private-email").textContent || "flac-verifier@pm.me").trim();
+    const ok = await copyTextToClipboard(email);
+    showToast(ok ? `Copied ${email}` : "Could not copy email address");
+  };
+  $("#btn-rep-copy-url").onclick = async () => {
+    const url = ($("#rep-offline-url").value || "").trim();
+    if (!url) return;
+    const ok = await copyTextToClipboard(url);
+    showToast(ok ? "Copied pre-filled GitHub Issue Form URL" : "Could not copy URL");
+  };
+
   $("#btn-export").onclick = (e) => {
     e.stopPropagation();
     toggleExportPopover();
@@ -3527,6 +3789,7 @@ function bindStaticEvents() {
       else if ($("#alb-pdf-popover") && !$("#alb-pdf-popover").hidden) closeAlbumPdfPopover();
       else if (!$("#export-popover").hidden) closeExportPopover();
       else if ($("#remove-album-modal").classList.contains("open")) closeRemoveAlbumModal();
+      else if ($("#report-verdict-modal").classList.contains("open")) closeReportVerdictModal();
       else if ($("#spec-modal").classList.contains("open")) closeSpectrogramLightbox();
       else if ($("#activity-modal").classList.contains("open")) closeScanActivityModal();
       else if ($("#add-root-modal").classList.contains("open")) closeAddRootModal();

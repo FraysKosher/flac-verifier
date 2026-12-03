@@ -10,11 +10,15 @@
 //! - `fv_analyze_flac`           -> full Engine 17.6 forensic JSON (16/24/32-bit RFC 9639)
 //! - `fv_apply_album_coherence`  -> album-level coherence over a JSON array of tracks
 //! - `fv_spectrogram_grid`       -> compact binary header (32 B) + `[height, width]` u8 dBFS grid
+//! - `fv_build_diagnostic_json`  -> privacy-sanitized diagnostic JSON + GitHub Issue Form URL
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 use std::slice;
 
+use flac_verifier_core::diagnostic::{
+    build_album_diagnostic, build_track_diagnostic, build_verdict_issue_url, DiagnosticContext,
+};
 use flac_verifier_core::spectral::SpectralMode;
 use flac_verifier_core::spectrogram::compute_spectrogram_grid_bytes;
 use flac_verifier_core::verdict::apply_album_coherence;
@@ -223,4 +227,81 @@ pub unsafe extern "C" fn fv_spectrogram_grid(
             store_result(out)
         }
     }
+}
+
+/// Builds a privacy-sanitized diagnostic JSON payload and GitHub Issue Form URL
+/// from a UTF-8 JSON request (`{ scope, app_version, platform, album_title,
+/// include_folder_names, track, tracks }`).
+///
+/// # Safety
+/// When non-null, `req_ptr` must point to `req_len` valid initialized bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fv_build_diagnostic_json(req_ptr: *const u8, req_len: usize) -> usize {
+    let raw: &[u8] = if req_ptr.is_null() || req_len == 0 || req_len > (isize::MAX as usize) {
+        b"{}"
+    } else {
+        // SAFETY: host allocated and populated `[req_ptr .. req_ptr + req_len]`.
+        unsafe { slice::from_raw_parts(req_ptr, req_len) }
+    };
+    let req: Value = match serde_json::from_slice(raw) {
+        Ok(v) => v,
+        Err(e) => return store_json(&json!({ "error": format!("invalid JSON: {e}") })),
+    };
+
+    let scope = req.get("scope").and_then(|v| v.as_str()).unwrap_or("track");
+    let app_version = req
+        .get("app_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    let platform = req
+        .get("platform")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Web (WASM SIMD128)");
+    let album_title = req
+        .get("album_title")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let include_folder_names = req
+        .get("include_folder_names")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let mut ctx = DiagnosticContext::new(app_version, platform);
+    ctx.album_title = album_title;
+    ctx.include_folder_names = include_folder_names;
+
+    let tracks_arr: Vec<Value> = req
+        .get("tracks")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let payload = if scope == "album" {
+        build_album_diagnostic(&tracks_arr, &ctx)
+    } else {
+        let track_val = req
+            .get("track")
+            .cloned()
+            .or_else(|| tracks_arr.first().cloned())
+            .unwrap_or_else(|| json!({}));
+        let ctx_tracks = if tracks_arr.is_empty() {
+            None
+        } else {
+            Some(tracks_arr.as_slice())
+        };
+        build_track_diagnostic(&track_val, ctx_tracks, &ctx)
+    };
+
+    let issue = build_verdict_issue_url(&payload);
+    let json_pretty = serde_json::to_string_pretty(&payload).unwrap_or_default();
+    let json_compact = serde_json::to_string(&payload).unwrap_or_default();
+
+    store_json(&json!({
+        "payload": payload,
+        "json_pretty": json_pretty,
+        "json_compact": json_compact,
+        "issue_url": issue.url,
+        "json_prefilled": issue.json_prefilled,
+        "suggested_filename": issue.suggested_filename,
+    }))
 }

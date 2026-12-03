@@ -410,6 +410,11 @@ cargo build --release -p flac-verifier-cli
 - **[`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)** — Community standards and reporting guidelines.
 - **[`ACCESSIBILITY.md`](ACCESSIBILITY.md)** — Accessibility support, verified contrast, and known GUI limitations.
 
+### Reporting Verdicts & Support
+
+- **Public verdict reports:** Use **Copy Diagnostic JSON**, **Save Album Diagnostic JSON**, or **Report Verdict Issue...** inside the Desktop or Web app to open the pre-filled [GitHub Verdict Report form](https://github.com/FraysKosher/flac-verifier/issues/new?template=verdict-report.yml). Exported diagnostic JSON strips all local drive paths and never includes audio data.
+- **Private reports (no GitHub account or security issues):** Email your sanitized diagnostic JSON or security details directly to `flac-verifier@pm.me` (see [`SECURITY.md`](SECURITY.md)).
+
 ---
 
 ## Community & Acknowledgments

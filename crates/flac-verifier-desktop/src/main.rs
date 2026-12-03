@@ -20,6 +20,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use flac_verifier_core::diagnostic::{
+    build_album_diagnostic, build_track_diagnostic, build_verdict_issue_url,
+    validate_verdict_issue_url, DiagnosticContext, PRIVATE_REPORT_EMAIL,
+};
 use flac_verifier_core::ENGINE_VERSION;
 use serde_json::{json, Value};
 use tauri::ipc::Response as IpcResponse;
@@ -1480,6 +1484,264 @@ fn fv_open_external_url(url: String) -> Value {
     }
 }
 
+fn desktop_platform_label() -> &'static str {
+    if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    }
+}
+
+struct DiagnosticBundle {
+    scope: String,
+    json_pretty: String,
+    json_compact: String,
+    issue_url: String,
+    json_prefilled: bool,
+    suggested_filename: String,
+    offline_mode: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_desktop_diagnostic_bundle(
+    state: &AppState,
+    scope: Option<String>,
+    track_id: Option<i64>,
+    album_id: Option<i64>,
+    raw_track: Option<Value>,
+    raw_album_tracks: Option<Vec<Value>>,
+    album_title: Option<String>,
+) -> Result<DiagnosticBundle, String> {
+    let settings = state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let privacy = settings.path_privacy_options();
+    let offline_mode = settings.offline_mode;
+
+    let resolved_scope = if scope.as_deref() == Some("album") {
+        "album".to_string()
+    } else {
+        "track".to_string()
+    };
+
+    let mut ctx = DiagnosticContext::new(APP_VERSION, desktop_platform_label());
+    ctx.include_folder_names = privacy.include_folder_names;
+
+    let mut resolved_album_title = album_title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Resolve library album tracks when `album_id` is available.
+    let mut resolved_album_id = album_id;
+    let mut resolved_track: Option<Value> = None;
+
+    if resolved_scope == "track" {
+        if let Some(tid) = track_id {
+            if let Some(db_track) = state.db.get_track(tid, true) {
+                if resolved_album_id.is_none() {
+                    resolved_album_id = db_track.get("album_id").and_then(|v| v.as_i64());
+                }
+                if resolved_album_title.is_none() {
+                    resolved_album_title = db_track
+                        .get("album_title")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                }
+                resolved_track = db_track.get("raw_result").cloned().or(Some(db_track));
+            }
+        }
+        if resolved_track.is_none() {
+            resolved_track = raw_track;
+        }
+    }
+
+    let mut resolved_album_tracks: Vec<Value> = Vec::new();
+    if let Some(aid) = resolved_album_id {
+        if resolved_album_title.is_none() {
+            if let Some(alb) = state.db.get_album(aid) {
+                resolved_album_title = alb
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+        }
+        let rows = state.db.get_album_raw_results(aid);
+        resolved_album_tracks = rows.into_iter().map(|(_, _, _, _, _, raw)| raw).collect();
+    } else if let Some(raw_list) = raw_album_tracks {
+        resolved_album_tracks = raw_list;
+    }
+
+    ctx.album_title = resolved_album_title;
+
+    let payload = if resolved_scope == "album" {
+        if resolved_album_tracks.is_empty() {
+            return Err("No album tracks available for diagnostic export".to_string());
+        }
+        build_album_diagnostic(&resolved_album_tracks, &ctx)
+    } else {
+        let track_val = resolved_track
+            .or_else(|| resolved_album_tracks.first().cloned())
+            .ok_or_else(|| "Track diagnostic data not found".to_string())?;
+        let ctx_slice = if resolved_album_tracks.is_empty() {
+            None
+        } else {
+            Some(resolved_album_tracks.as_slice())
+        };
+        build_track_diagnostic(&track_val, ctx_slice, &ctx)
+    };
+
+    let issue = build_verdict_issue_url(&payload);
+    let json_pretty =
+        serde_json::to_string_pretty(&payload).map_err(|e| format!("JSON format error: {e}"))?;
+    let json_compact =
+        serde_json::to_string(&payload).map_err(|e| format!("JSON format error: {e}"))?;
+
+    Ok(DiagnosticBundle {
+        scope: resolved_scope,
+        json_pretty,
+        json_compact,
+        issue_url: issue.url,
+        json_prefilled: issue.json_prefilled,
+        suggested_filename: issue.suggested_filename,
+        offline_mode,
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn fv_build_diagnostic_report(
+    state: State<'_, AppState>,
+    scope: Option<String>,
+    track_id: Option<i64>,
+    album_id: Option<i64>,
+    raw_track: Option<Value>,
+    raw_album_tracks: Option<Vec<Value>>,
+    album_title: Option<String>,
+) -> Value {
+    match build_desktop_diagnostic_bundle(
+        &state,
+        scope,
+        track_id,
+        album_id,
+        raw_track,
+        raw_album_tracks,
+        album_title,
+    ) {
+        Ok(b) => json!({
+            "ok": true,
+            "scope": b.scope,
+            "json_pretty": b.json_pretty,
+            "json_compact": b.json_compact,
+            "issue_url": b.issue_url,
+            "json_prefilled": b.json_prefilled,
+            "suggested_filename": b.suggested_filename,
+            "offline_mode": b.offline_mode,
+            "private_email": PRIVATE_REPORT_EMAIL,
+        }),
+        Err(err) => json!({ "ok": false, "error": err }),
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn fv_save_diagnostic_json(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: Option<String>,
+    track_id: Option<i64>,
+    album_id: Option<i64>,
+    raw_track: Option<Value>,
+    raw_album_tracks: Option<Vec<Value>>,
+    album_title: Option<String>,
+) -> Result<Value, String> {
+    let bundle = match build_desktop_diagnostic_bundle(
+        &state,
+        scope,
+        track_id,
+        album_id,
+        raw_track,
+        raw_album_tracks,
+        album_title,
+    ) {
+        Ok(b) => b,
+        Err(err) => return Ok(json!({ "ok": false, "error": err })),
+    };
+
+    let suggested = bundle.suggested_filename.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_file_name(suggested)
+            .add_filter("JSON files", &["json"])
+            .blocking_save_file()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let target = match picked.and_then(|fp| fp.into_path().ok()) {
+        Some(p) => normalize_path(&p.to_string_lossy()),
+        None => return Ok(json!({ "ok": false, "cancelled": true })),
+    };
+
+    match fs::write(&target, format!("{}\n", bundle.json_pretty)) {
+        Ok(()) => Ok(json!({
+            "ok": true,
+            "path": target,
+            "filename": bundle.suggested_filename,
+        })),
+        Err(e) => Ok(json!({ "ok": false, "error": format!("Could not save file: {e}") })),
+    }
+}
+
+fn open_verdict_issue_url_impl(url: &str, offline_mode: bool) -> Value {
+    let clean = match validate_verdict_issue_url(url) {
+        Ok(valid) => valid,
+        Err(err) => return json!({ "ok": false, "error": err }),
+    };
+    // Invariant #5: offline_mode short-circuits strictly before any platform/network code.
+    if offline_mode {
+        return json!({
+            "ok": false,
+            "offline_mode": true,
+            "url": clean,
+            "error": "Offline mode is enabled. Copy the URL below to open it manually.",
+        });
+    }
+    #[cfg(windows)]
+    let res = shell_open_windows(&clean);
+    #[cfg(target_os = "macos")]
+    let res = Command::new("open")
+        .arg(&clean)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let res = Command::new("xdg-open")
+        .arg(&clean)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    match res {
+        Ok(()) => json!({ "ok": true, "url": clean }),
+        Err(e) => json!({ "ok": false, "error": e, "url": clean }),
+    }
+}
+
+#[tauri::command]
+fn fv_open_verdict_issue_url(state: State<'_, AppState>, url: String) -> Value {
+    let offline_mode = state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .offline_mode;
+    open_verdict_issue_url_impl(&url, offline_mode)
+}
+
 #[tauri::command]
 fn fv_set_offline_mode(state: State<'_, AppState>, enabled: bool) -> Value {
     let copy = {
@@ -2044,6 +2306,9 @@ fn main() {
             fv_reveal_in_explorer,
             fv_open_external_path,
             fv_open_external_url,
+            fv_build_diagnostic_report,
+            fv_save_diagnostic_json,
+            fv_open_verdict_issue_url,
             fv_set_offline_mode,
             fv_check_updates,
             fv_install_update,
@@ -2241,5 +2506,18 @@ mod tests {
         );
 
         scanner.shutdown();
+    }
+
+    #[test]
+    fn open_verdict_issue_url_respects_offline_mode_and_allowlist() {
+        let valid = "https://github.com/FraysKosher/flac-verifier/issues/new?template=verdict-report.yml&app_version=4.1.3";
+        let res_off = open_verdict_issue_url_impl(valid, true);
+        assert_eq!(res_off["ok"], false);
+        assert_eq!(res_off["offline_mode"], true);
+        assert_eq!(res_off["url"], valid);
+
+        let res_evil = open_verdict_issue_url_impl("https://evil.example/issues/new?x=1", true);
+        assert_eq!(res_evil["ok"], false);
+        assert!(res_evil.get("offline_mode").is_none());
     }
 }

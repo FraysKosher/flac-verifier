@@ -173,5 +173,18 @@ export async function loadFlacVerifierWasm(source) {
         };
       });
     },
+
+    /**
+     * Builds a privacy-sanitized `flac-verifier-diagnostic-v1` JSON payload and
+     * pre-filled GitHub Issue Form URL strictly inside Rust/WASM.
+     */
+    buildDiagnosticJson(request) {
+      const payload = textEncoder.encode(JSON.stringify(request || {}));
+      return withBuffer(payload, (ptr, len) => {
+        ex.fv_build_diagnostic_json(ptr, len);
+        const out = readResultBytes();
+        return JSON.parse(textDecoder.decode(out));
+      });
+    },
   };
 }

@@ -1,0 +1,52 @@
+name: Bug Report or Feature Request
+description: Report an app/CLI/Web bug or propose a new feature.
+title: ""
+labels: ["triage"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Type
+      options:
+        - Bug report
+        - Feature request
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: App / CLI version
+      placeholder: "4.1.3"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Platform / OS
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Web (WASM SIMD128)
+        - CLI
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Describe the bug (with reproduction steps and expected vs actual behavior) or the feature you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots (optional)
+      description: Paste any relevant console output, crash details, or attach screenshots. Please remove personal local paths if desired.
+    validations:
+      required: false

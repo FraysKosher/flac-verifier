@@ -178,7 +178,13 @@
       </div>
     </section>
     <section id="results" hidden>
-      <div id="filters"></div>
+      <div class="results-bar">
+        <div id="filters"></div>
+        <div class="results-actions">
+          <button type="button" id="save-album-diag" disabled>Save Album Diagnostic JSON</button>
+          <button type="button" id="report-album-issue" disabled>Report Album Issue...</button>
+        </div>
+      </div>
       <div id="warnings"></div>
       <div id="table-wrap">
         <table id="table"><thead><tr id="head"></tr></thead><tbody id="rows"></tbody></table>
@@ -188,6 +194,56 @@
   </main>
   <aside id="inspector" hidden></aside>
 </div>
+<div id="report-modal" class="modal-backdrop" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="rep-title">
+    <div class="modal-head">
+      <div>
+        <h2 id="rep-title">Report Verdict Issue</h2>
+        <div id="rep-sub" class="modal-sub"></div>
+      </div>
+      <button type="button" id="rep-close" class="icon-close" aria-label="Close">x</button>
+    </div>
+    <div class="modal-body">
+      <div class="privacy-notice">Sanitized forensic telemetry only: no audio files or local drive paths included.</div>
+      <div class="step-card">
+        <span class="step-num">1</span>
+        <div class="step-content">
+          <div id="rep-step1-title" class="step-title">Copy Track Diagnostic JSON</div>
+          <div id="rep-step1-desc" class="step-desc">Copy sanitized forensic telemetry for this track.</div>
+          <div class="step-actions">
+            <button type="button" id="rep-step1-btn">Copy Diagnostic JSON</button>
+            <span id="rep-step1-status" class="step-status" hidden></span>
+          </div>
+        </div>
+      </div>
+      <div class="step-card">
+        <span class="step-num">2</span>
+        <div class="step-content">
+          <div class="step-title">Optional: attach visual context</div>
+          <div class="step-desc">Attaching a PDF report or a screenshot of the spectrogram helps verify visual roll-offs and spectral shelves alongside the JSON metrics. Never upload copyrighted .flac files.</div>
+        </div>
+      </div>
+      <div class="step-card">
+        <span class="step-num">3</span>
+        <div class="step-content">
+          <div class="step-title">Submit on GitHub Issue Form</div>
+          <div id="rep-step3-desc" class="step-desc">Opens the pre-filled GitHub verdict report form in a new tab.</div>
+          <div class="step-actions">
+            <button type="button" id="rep-open-github" class="primary">Open GitHub Issue Form</button>
+          </div>
+        </div>
+      </div>
+      <div class="private-report-foot">
+        <span>No GitHub account or prefer private reporting? Email your diagnostic JSON to <strong>flac-verifier@pm.me</strong>.</span>
+        <button type="button" id="rep-copy-email">Copy email</button>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="rep-done">Done</button>
+    </div>
+  </div>
+</div>
+<div id="web-toast" class="web-toast" hidden></div>
 <script type="module" src="app.js"></script>
 </body>
 </html>

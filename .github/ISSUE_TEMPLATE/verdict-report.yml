@@ -1,0 +1,81 @@
+name: Verdict Report (False Positive / False Negative)
+description: Report an unexpected verdict using sanitized Diagnostic JSON (no audio files needed).
+title: "Verdict report: "
+labels: ["verdict-report", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to report a suspected false positive or false negative verdict.
+        In the Desktop or Web app, use **Copy Diagnostic JSON** / **Save Album Diagnostic JSON** or **Report Verdict Issue...** to generate sanitized telemetry automatically.
+
+        **Important:** Never upload copyrighted `.flac` audio files. Sanitized Diagnostic JSON (plus an optional PDF report or spectrogram screenshot) is all that is needed.
+
+        Prefer private reporting? Email your diagnostic JSON to `flac-verifier@pm.me`.
+
+  - type: input
+    id: app_version
+    attributes:
+      label: App version
+      description: Shown in Settings or `flac-verifier-rs --version`.
+      placeholder: "4.1.3"
+    validations:
+      required: true
+
+  - type: input
+    id: engine_version
+    attributes:
+      label: Engine version
+      description: Shown in Settings, PDF footer, or Diagnostic JSON.
+      placeholder: "17.6"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Platform / OS
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Web (WASM SIMD128)
+        - CLI
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: release_info
+    attributes:
+      label: Release details & expected verdict
+      description: Artist, album, edition/mastering year, source (e.g. CD rip, Qobuz, Bandcamp, vinyl transfer), and why you expect a different verdict.
+      placeholder: "Artist - Album (Year, Edition / Store). Expected genuine lossless or expected lossy transcode because..."
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnostic_json
+    attributes:
+      label: Sanitized Diagnostic JSON
+      description: Paste single-track Diagnostic JSON here, or drag and drop your saved `<Album> - Diagnostic.json` file. Local drive paths and audio bytes are never included.
+      placeholder: '{"schema":"flac-verifier-diagnostic-v1", ...}'
+    validations:
+      required: true
+
+  - type: textarea
+    id: attachments
+    attributes:
+      label: PDF report or spectrogram screenshots (optional)
+      description: Drag and drop the generated album PDF report or spectrogram screenshots here for visual context. Never upload copyrighted `.flac` files.
+      placeholder: "Drag and drop PDF report or spectrogram PNGs here (optional)."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Pre-submission check
+      options:
+        - label: I have NOT uploaded any copyrighted `.flac` audio files.
+          required: true

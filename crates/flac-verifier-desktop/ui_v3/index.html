@@ -255,6 +255,17 @@
 
     <div class="insp-body" id="insp-body"></div>
 
+    <div class="insp-diag-row">
+      <button class="btn-ghost" id="btn-copy-diag" title="Copy sanitized forensic diagnostic JSON to clipboard">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        <span>Copy Diagnostic JSON</span>
+      </button>
+      <button class="btn-ghost" id="btn-report-verdict" title="Open guided GitHub Verdict Issue reporting modal">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg>
+        <span>Report Verdict Issue...</span>
+      </button>
+    </div>
+
     <div class="insp-footer">
       <button class="btn-secondary" id="btn-mark-reviewed">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M20 6 9 17l-5-5"/></svg>
@@ -545,6 +556,75 @@
     <div class="modal-footer">
       <button class="btn-secondary" id="btn-cancel-remove-album">Cancel</button>
       <button class="btn-danger" id="btn-confirm-remove-album">Remove from library</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================= REPORT VERDICT ISSUE MODAL ======================= -->
+<div class="modal-backdrop modal-center" id="report-verdict-modal">
+  <div class="cmd-box report-box">
+    <div class="settings-head">
+      <div style="min-width:0">
+        <span id="rep-modal-title">Report Verdict Issue</span>
+        <div class="rep-modal-sub" id="rep-modal-sub"></div>
+      </div>
+      <button class="icon-btn" id="btn-close-report-verdict" title="Close (Esc)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="settings-body">
+      <div class="report-privacy-pill">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>Sanitized forensic telemetry only: no audio files or local drive paths included.</span>
+      </div>
+
+      <div class="report-steps">
+        <div class="report-step">
+          <span class="report-step-num">1</span>
+          <div class="report-step-body">
+            <div class="report-step-title" id="rep-step1-title">Copy Track Diagnostic JSON</div>
+            <div class="report-step-desc" id="rep-step1-desc">Copy sanitized forensic metrics for this track.</div>
+            <div class="report-step-actions">
+              <button type="button" class="btn-secondary" id="btn-rep-step1-action">Copy Diagnostic JSON</button>
+              <span class="report-step-status" id="rep-step1-status" hidden></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="report-step">
+          <span class="report-step-num">2</span>
+          <div class="report-step-body">
+            <div class="report-step-title">Optional: attach visual context</div>
+            <div class="report-step-desc">Attaching the generated PDF report or a screenshot of the spectrogram helps verify visual roll-offs and spectral shelves alongside the JSON metrics. Never upload copyrighted .flac files.</div>
+          </div>
+        </div>
+
+        <div class="report-step">
+          <span class="report-step-num">3</span>
+          <div class="report-step-body">
+            <div class="report-step-title">Submit on GitHub Issue Form</div>
+            <div class="report-step-desc" id="rep-step3-desc">Opens the pre-filled GitHub verdict report form in your browser.</div>
+            <div class="report-step-actions" id="rep-online-actions">
+              <button type="button" class="btn-primary" id="btn-rep-open-github">Open GitHub Issue Form</button>
+            </div>
+            <div class="report-offline-box" id="rep-offline-box" hidden>
+              <div class="report-offline-label">Offline mode is enabled. Copy this pre-filled URL to open it manually when online:</div>
+              <div class="report-url-row">
+                <input type="text" class="text-input report-url-input" id="rep-offline-url" readonly>
+                <button type="button" class="btn-secondary" id="btn-rep-copy-url">Copy URL</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="report-private-foot">
+        <span>No GitHub account or prefer private reporting? Email your diagnostic JSON to <strong id="rep-private-email">flac-verifier@pm.me</strong>.</span>
+        <button type="button" class="btn-ghost" id="btn-rep-copy-email">Copy email</button>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn-secondary" id="btn-rep-done">Done</button>
     </div>
   </div>
 </div>

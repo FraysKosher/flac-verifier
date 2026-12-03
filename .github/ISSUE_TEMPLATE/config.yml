@@ -1,11 +1,14 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
+  - name: Private Verdict or Security Report (Email)
+    url: mailto:flac-verifier@pm.me
+    about: Prefer private reporting or have no GitHub account? Email sanitized Diagnostic JSON or security details to flac-verifier@pm.me.
   - name: How the verdict is decided
-    url: https://github.com/FraysKosher/flac-verifier/blob/main/README.md#how-the-verdict-is-decided
-    about: The scoring model, the thresholds, and why some cases are deliberately inconclusive.
-  - name: Known limits
-    url: https://github.com/FraysKosher/flac-verifier/blob/main/README.md#known-limits
-    about: Read this before reporting a verdict as a bug — several documented limits are deliberate.
-  - name: Two designs for the same problem
+    url: https://github.com/FraysKosher/flac-verifier/blob/main/README.md#verdicts-at-a-glance
+    about: The scoring model, thresholds, and why some cases are deliberately inconclusive.
+  - name: Reference & Known limits
+    url: https://github.com/FraysKosher/flac-verifier/blob/main/docs/REFERENCE.md
+    about: Full protocol contract and documented forensic limits before reporting a verdict.
+  - name: Comparison with other checkers
     url: https://github.com/FraysKosher/flac-verifier/blob/main/docs/COMPARISON.md
-    about: How this project differs from other FLAC authenticity checkers, and when a library or CLI fits better.
+    about: How FLAC VERIFIER differs from other FLAC authenticity checkers.
