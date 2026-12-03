@@ -138,7 +138,7 @@ jobs:
           $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "dist\latest.json" -Encoding UTF8
 
       - name: Upload Windows release deliverables
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: |
@@ -210,7 +210,7 @@ jobs:
           done
 
       - name: Upload macOS release deliverables
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-macos
           path: |
@@ -275,7 +275,7 @@ jobs:
           tar -C "$STAGE" -czf "dist/flac-verifier-cli-${APP_VER}-x86_64-unknown-linux-gnu.tar.gz" flac-verifier-rs LICENSE
 
       - name: Upload Linux release deliverables
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: |
@@ -351,7 +351,7 @@ jobs:
           tar -C "$STAGE" -czf "dist/flac-verifier-cli-${APP_VER}-${TARGET}.tar.gz" flac-verifier-rs LICENSE
 
       - name: Upload Linux static musl CLI deliverable
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux-musl-${{ matrix.target }}
           path: dist/flac-verifier-cli-*-${{ matrix.target }}.tar.gz
@@ -385,7 +385,7 @@ jobs:
           tar -C web/_site -czf "dist/FLAC_Verifier_${APP_VER}-web-wasm.tar.gz" .
 
       - name: Upload Web WASM deliverable
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-wasm
           path: dist/FLAC_Verifier_*-web-wasm.tar.gz
@@ -415,7 +415,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload consolidated release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flac-verifier-${{ needs.resolve-version.outputs.version }}-all-release-assets
           path: release-assets/*
