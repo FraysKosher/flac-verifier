@@ -47,7 +47,7 @@ const VIEW_TITLES = {
 };
 
 const state = {
-  appVersion: "4.1.3",
+  appVersion: "4.1.4",
   engineVersion: "17.6",
   portable: false,
   theme: "dark",
@@ -365,7 +365,7 @@ function renderSidebarChrome() {
   $("#engine-ver-footer").textContent = `Engine ${state.engineVersion}`;
   $("#db-mode-label").textContent = state.portable ? "Portable · SQLite" : "library.db · SQLite";
 
-  $("#brand-ver").textContent = String(state.appVersion || "4.1.3");
+  $("#brand-ver").textContent = String(state.appVersion || "4.1.4");
 
   // Active nav highlighting
   $$(".nav-item").forEach((btn) => {

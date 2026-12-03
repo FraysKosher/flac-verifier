@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.4] - 2026-12-03
+
+### Added
+
+- **Sanitized Diagnostic JSON & Guided Verdict Issue Reporting (`crates/flac-verifier-core/src/diagnostic.rs`, WASM, Desktop & Web):**
+  - Added a shared privacy-first diagnostic builder (`schema: "flac-verifier-diagnostic-v1"`) for single tracks and full albums that strictly strips all local drive letters, usernames, parent folders, UNC paths, spectrogram paths, and audio data, while respecting the `#24` folder-name privacy toggle.
+  - Added **Copy Diagnostic JSON** and **Report Verdict Issue...** in the Track Inspector, plus **Save Album Diagnostic JSON** (`<Album> - Diagnostic.json`) and **Report Album Issue...** in Album Detail and Quick Drop across both Desktop and Web (running strictly inside Rust/WASM).
+  - Added a 3-step guided **Report Verdict Issue** modal with a pre-filled GitHub Issue Form URL builder (`verdict-report.yml`) that embeds single-track diagnostic JSON directly in the URL when `<= 6,500` characters, falls back cleanly to clipboard/attachment guidance for albums or oversized tracks, short-circuits strictly in `offline_mode = true` by displaying the copyable URL in plain text, and lists `flac-verifier@pm.me` for private reporting.
+  - Added structured GitHub Issue Forms (`.github/ISSUE_TEMPLATE/verdict-report.yml`, `bug-or-feature.yml`, `config.yml`) and documented `flac-verifier@pm.me` in `SECURITY.md` and `README.md`.
+
+### Changed
+
+- **Forensic Engine bumped from `17.5` to `17.6` (`crates/flac-verifier-core`, fixes remaining 24-bit analog tape false positives in #17, credit to `@9acca9` / `@SonoIO9`):**
+  - Added `native_24bit_analog_floor` in `spectral.rs` and a multi-layer gate in `verdict.rs` to recognize genuine warm / high-DR 24-bit/44.1-48 kHz analog tape transfers whose continuous broadband tape hiss runs smoothly up to Nyquist (`0.975-0.995 Nyq` in `(-85, -45] dBFS`, `NoCutoff`, smooth edge `< 35 dB/kHz`, non-rising across upper bands, `ratio >= 0.15`, `var_high <= 12 dB^2`, active 24-bit LSBs, and zero confirmed codec/noise-shaped signatures).
+  - Aligned `ContainerNotBacked` evidence tier symmetry: keeps `HardProof` when `far_cutoff` is detected and uses `SoftBlocking` when `category != "far_cutoff"` so uncorroborated dark tracks with active 24-bit LSBs cannot jump directly to `PROBABLE UPSCALE`.
+  - Validated with real `ffmpeg` adversarial tests (MP3 128/192/V0/320, AAC, Vorbis, Opus, WMA, vintage-through-MP3, 44.1->48 upsamples, and 16-in-24 zero-pad/gain-comb/micro-dither/SBM/TPDF) and rebuilt `web/flac_verifier_wasm.wasm` for Engine `17.6` (115 native Rust tests + 26 Node/WASM tests).
+
 ## [4.1.3] - 2026-12-03
 
 ### Added

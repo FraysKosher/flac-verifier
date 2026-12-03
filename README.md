@@ -5,13 +5,13 @@
 # FLAC VERIFIER
 
 [![CI](https://github.com/FraysKosher/flac-verifier/actions/workflows/ci.yml/badge.svg)](https://github.com/FraysKosher/flac-verifier/actions/workflows/ci.yml)
-[![Version: 4.1.3](https://img.shields.io/badge/version-4.1.3-blue)](CHANGELOG.md)
-[![Engine: 17.5 Rust](https://img.shields.io/badge/engine-17.5_pure_Rust-orange)](docs/REFERENCE.md)
+[![Version: 4.1.4](https://img.shields.io/badge/version-4.1.4-blue)](CHANGELOG.md)
+[![Engine: 17.6 Rust](https://img.shields.io/badge/engine-17.6_pure_Rust-orange)](docs/REFERENCE.md)
 [![License: AGPL v3+](https://img.shields.io/badge/license-AGPL_v3%2B-blue)](LICENSE)
 [![Tests: 111 Rust + 25 Web](https://img.shields.io/badge/tests-111_Rust_%2B_25_Web-brightgreen)](#tests--building)
 
-**FLAC VERIFIER v4.1.3** is a free, open-source **fake FLAC detector** and lossless
-audio verifier rewritten in **pure Rust** (**Engine 17.5**, zero external DSP/C
+**FLAC VERIFIER v4.1.4** is a free, open-source **fake FLAC detector** and lossless
+audio verifier rewritten in **pure Rust** (**Engine 17.6**, zero external DSP/C
 dependencies, native **RFC 9639 32-bit FLAC** decoding without `ffmpeg`, runtime
 **AVX2 + FMA** acceleration). It ships as a **Tri-OS Tauri v2 Desktop Studio**
 (Windows, macOS Universal, Linux — ~14 MB single executable vs ~32.5 MB in v3),
@@ -274,7 +274,7 @@ flac-verifier-rs --version
 | `--hide-folder-names` | — | Omit folder names from the PDF cover and footer (shows album tag or filename only) |
 | `--output-dir` | path | Destination folder for generated PDF reports |
 | `--no-cache` | — | Bypass reading and writing the `cache_rs` per-track cache |
-| `--version` | — | Print `flac-verifier-rs 4.1.3 (engine 17.5)` |
+| `--version` | — | Print `flac-verifier-rs 4.1.4 (engine 17.6)` |
 
 ---
 
@@ -342,10 +342,10 @@ for the complete per-variant tables.
 
 ```text
 FLAC VERIFIER/
-├── Cargo.toml                           Cargo workspace (v4.1.3, AGPL-3.0-or-later)
+├── Cargo.toml                           Cargo workspace (v4.1.4, AGPL-3.0-or-later)
 ├── Cargo.lock                           Locked dependency graph
 ├── crates/
-│   ├── flac-verifier-core/              Pure-Rust Engine 17.5 (DSP, RFC 9639 FLAC, MD5, lattice, SBR, AI, PDF, PNG, batch, cache_rs)
+│   ├── flac-verifier-core/              Pure-Rust Engine 17.6 (DSP, RFC 9639 FLAC, MD5, lattice, SBR, AI, PDF, PNG, batch, cache_rs)
 │   ├── flac-verifier-cli/               Multi-OS standalone CLI (`flac-verifier-rs`, NDJSON protocol)
 │   ├── flac-verifier-wasm/              WebAssembly SIMD128 binding for browser workers
 │   └── flac-verifier-desktop/           Tri-OS Tauri v2 desktop studio (`library_db`, `covers`, `scan_manager`, `spectrogram_bridge`, `updater`, `ui_v3/`, `icons/`)
@@ -401,7 +401,7 @@ cargo build --release -p flac-verifier-cli
 ## Documentation
 
 - **[`docs/REFERENCE.md`](docs/REFERENCE.md)** — Full NDJSON protocol contract, scoring weights, known physical limits, `cache_rs` architecture, and Tri-OS packaging internals.
-- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history (`current: 4.1.3`).
+- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history (`current: 4.1.4`).
 - **[`docs/VALIDATION.md`](docs/VALIDATION.md)** — 340-track real-encoder & adversarial benchmark report (41 families) with Wilson 95 % confidence intervals and SHA-256 manifest digest.
 - **[`docs/COMPARISON.md`](docs/COMPARISON.md)** — Side-by-side architectural and 11,508-file 3-way Mega-Arena comparison with [FLAC Detective](https://github.com/Guillain-RDCDE/FLAC_Detective).
 - **[`docs/DESIGN.md`](docs/DESIGN.md)** — UI/PDF design system and accessibility tokens.

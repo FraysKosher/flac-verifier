@@ -2510,7 +2510,7 @@ mod tests {
 
     #[test]
     fn open_verdict_issue_url_respects_offline_mode_and_allowlist() {
-        let valid = "https://github.com/FraysKosher/flac-verifier/issues/new?template=verdict-report.yml&app_version=4.1.3";
+        let valid = "https://github.com/FraysKosher/flac-verifier/issues/new?template=verdict-report.yml&app_version=4.1.4";
         let res_off = open_verdict_issue_url_impl(valid, true);
         assert_eq!(res_off["ok"], false);
         assert_eq!(res_off["offline_mode"], true);

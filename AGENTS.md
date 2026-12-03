@@ -9,7 +9,7 @@ code, comments, docstrings, docs, workflows, commit messages — is **English**.
 
 ## Project
 
-FLAC VERIFIER (`v4.1.3`, `ENGINE_VERSION = "17.5"`): a pure-Rust forensic audio tool
+FLAC VERIFIER (`v4.1.4`, `ENGINE_VERSION = "17.6"`): a pure-Rust forensic audio tool
 (core engine + Tri-OS Tauri v2 desktop studio + multi-OS CLI + WebAssembly SIMD128 web
 app) that decides whether a FLAC file is genuine lossless or a lossy transcode / fake
 Hi-Res / fake 24-bit container.
@@ -18,7 +18,7 @@ The legacy Python `v3.0.2` codebase is archived untouched on the `v3-python-lega
 
 | Crate / Directory | Responsibility |
 |---|---|
-| `crates/flac-verifier-core` | Pure-Rust Engine `17.5` library (zero C/DSP deps, native 8/16/24/32-bit RFC 9639 FLAC streaming, runtime AVX2+FMA FFT/STFT, filterbank/SBR/neural/Hi-Res/DSD detectors, scoring, album coherence, LPT parallel pool, `cache_rs` per-track cache, pure-Rust PDF 1.4 & Magma PNG generators) |
+| `crates/flac-verifier-core` | Pure-Rust Engine `17.6` library (zero C/DSP deps, native 8/16/24/32-bit RFC 9639 FLAC streaming, runtime AVX2+FMA FFT/STFT, filterbank/SBR/neural/Hi-Res/DSD detectors, scoring, album coherence, LPT parallel pool, `cache_rs` per-track cache, pure-Rust PDF 1.4 & Magma PNG generators) |
 | `crates/flac-verifier-cli` | Multi-OS standalone CLI (`flac-verifier-rs`, ~2 MB) implementing the `motor_flac.py`-compatible NDJSON protocol (`--path`, `--analyze`, `--batch`, `--pdf`, `--png`, `--version`) |
 | `crates/flac-verifier-wasm` | `wasm32-unknown-unknown` SIMD128 engine binding (~301 KB gzip) over in-memory byte slices for `web/` |
 | `crates/flac-verifier-desktop` | Tri-OS Tauri v2 desktop studio (`ui_v3/` presentation, SQLite WAL `library_db.rs`, `.jpg`/`.webp` `covers.rs`, `scan_manager.rs`, `spectrogram_bridge.rs`, strict WinHTTP + SHA-256 `updater.rs`) |
@@ -28,11 +28,11 @@ The legacy Python `v3.0.2` codebase is archived untouched on the `v3-python-lega
 ## Commands
 
 ```bash
-cargo test --workspace --release                          # 111 native Rust tests on Windows / 110 on Unix (run first)
+cargo test --workspace --release                          # 115 native Rust tests on Windows / 114 on Unix (run first)
 cargo clippy --workspace --all-targets -- -D warnings     # strict zero-warning lint gate
 RUSTFLAGS="-C target-feature=+simd128" cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
 RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
-npm --prefix web test                                     # 25 Node & WASM integration tests
+npm --prefix web test                                     # 26 Node & WASM integration tests
 ```
 
 Native Rust tests need no external audio files or `ffmpeg`; synthetic FLAC fixtures are
@@ -44,7 +44,7 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 1. **Analysis logic lives only in `crates/flac-verifier-core`.** Never reimplement a
    measurement, score, or threshold in `ui_v3/`, `web/`, or the desktop shell.
    `crates/flac-verifier-core/tests/architecture_and_hygiene.rs` catches it.
-2. **Raise `ENGINE_VERSION`** (currently `"17.5"` in `crates/flac-verifier-core/src/lib.rs`)
+2. **Raise `ENGINE_VERSION`** (currently `"17.6"` in `crates/flac-verifier-core/src/lib.rs`)
    whenever any forensic calculation changes: it is what invalidates existing caches and
    triggers library re-verification prompts.
 3. **Zero heavy external C/DSP dependencies.** `flac-verifier-core` must compile cleanly
@@ -80,6 +80,6 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 
 ## Known state
 
-- App version is **`4.1.3`**, `ENGINE_VERSION = "17.5"`, native Rust test suite is
-  **111 tests** on Windows / **110 tests** on Unix (`cargo test --workspace --release`),
-  and the Web test suite is **25 Node/WASM tests** (`npm --prefix web test`).
+- App version is **`4.1.4`**, `ENGINE_VERSION = "17.6"`, native Rust test suite is
+  **115 tests** on Windows / **114 tests** on Unix (`cargo test --workspace --release`),
+  and the Web test suite is **26 Node/WASM tests** (`npm --prefix web test`).

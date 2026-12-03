@@ -736,7 +736,7 @@ mod tests {
             ));
         }
 
-        let mut ctx = DiagnosticContext::new("4.1.3", "Windows");
+        let mut ctx = DiagnosticContext::new("4.1.4", "Windows");
         ctx.album_title = Some("C:\\Users\\Alice\\Music\\Disco 2 (Pubis Angelical)".to_string());
         ctx.include_folder_names = true;
 
@@ -809,7 +809,7 @@ mod tests {
             "C:\\Users\\Alice\\Music\\15 - Sereno Fantastico.flac",
             "PROBABLY LOSSLESS",
         );
-        let mut ctx = DiagnosticContext::new("4.1.3", "Windows");
+        let mut ctx = DiagnosticContext::new("4.1.4", "Windows");
         ctx.album_title = Some("Disco 2 (Pubis Angelical)".to_string());
 
         // Single track: compact JSON fits well below 6,500 chars and MUST be pre-filled
@@ -822,7 +822,7 @@ mod tests {
             single_url.url.len()
         );
         assert!(single_url.url.starts_with("https://github.com/FraysKosher/flac-verifier/issues/new?template=verdict-report.yml"));
-        assert!(single_url.url.contains("app_version=4.1.3"));
+        assert!(single_url.url.contains("app_version=4.1.4"));
         assert!(single_url.url.contains(&format!("engine_version={ENGINE_VERSION}")));
         assert!(single_url.url.contains("os=Windows"));
         assert!(single_url.url.contains("diagnostic_json="));

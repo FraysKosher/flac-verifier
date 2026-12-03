@@ -175,7 +175,7 @@ test('WASM buildDiagnosticJson sanitizes local paths and enforces 6500-char GitH
 
   const single = engine.buildDiagnosticJson({
     scope: 'track',
-    app_version: '4.1.3',
+    app_version: '4.1.4',
     platform: 'Web (WASM SIMD128)',
     album_title: 'C:\\Users\\Alice\\Music\\PrivateAlbum',
     include_folder_names: true,
@@ -194,7 +194,7 @@ test('WASM buildDiagnosticJson sanitizes local paths and enforces 6500-char GitH
 
   const album = engine.buildDiagnosticJson({
     scope: 'album',
-    app_version: '4.1.3',
+    app_version: '4.1.4',
     platform: 'Web (WASM SIMD128)',
     album_title: '/Users/bob/Desktop/TestAlbum',
     include_folder_names: true,
