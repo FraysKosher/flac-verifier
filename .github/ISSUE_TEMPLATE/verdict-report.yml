@@ -31,17 +31,11 @@ body:
     validations:
       required: true
 
-  - type: dropdown
+  - type: input
     id: os
     attributes:
       label: Platform / OS
-      options:
-        - Windows
-        - macOS
-        - Linux
-        - Web (WASM SIMD128)
-        - CLI
-        - Other
+      placeholder: "Windows / macOS / Linux / Web (WASM SIMD128) / CLI"
     validations:
       required: true
 
