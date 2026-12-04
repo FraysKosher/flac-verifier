@@ -23,7 +23,10 @@ It reports:
    engines** (zero missing Round 3 gap for FLAC Detective).
 
 All copyrighted commercial recordings remain private off-repository; every metric
-below is computed directly from the archived evaluation parquets and manifests.
+below is computed directly from the archived evaluation parquets and manifests. For
+the longitudinal evolution of FLAC VERIFIER itself across 12 releases from `Engine
+9.0` (Python) to `Engine 17.6` (Pure Rust) over `5,299` evaluation files, see
+[`docs/EVOLUTION.md`](EVOLUTION.md).
 
 ---
 
@@ -132,6 +135,8 @@ while cutting Peak RSS by 40.7% and improving speed by 7.4%:
 | **Global Balanced Accuracy / Macro F1 (`n = 10,885`)** | 98.83% / 98.45% | **98.83% / 98.42%** | `0.00 pp` / `-0.03 pp` |
 | **Timed archive wall time (`11,508` files, 32 vCPUs)** | 19.73 min (`9.72 trk/s`) | **18.38 min (`10.44 trk/s`)** | **+7.4% faster** (`-1.35 min`) |
 | **Peak RSS RAM (30 workers)** | 3.09 GB (`3,089 MB`) | **1.83 GB (`1,833 MB`)** | **-40.7% Peak RSS** (`0` OOM) |
+
+*Peak RSS provenance note:* The `3.09 GB` figure for Engine `17.3` came from the earlier pre-release `phase5c` binary on Debian 12 (`/usr/bin/time -v`, `11,508` files); on the same Ubuntu 22.04 VM, tagged releases `v4.0.0` to `v4.1.4` consistently record `1.83` to `1.86 GB` (see full reconciliation in [`docs/EVOLUTION.md`](EVOLUTION.md)).
 
 ### Executive summary: Full deduplicated corpus (`n = 10,885`: `9,722` fakes + `1,163` clean)
 

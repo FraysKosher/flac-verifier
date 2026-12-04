@@ -344,7 +344,9 @@ MP3 320 is tested in Round 3 across all 4 engines.)*
 
 See [`docs/COMPARISON.md`](docs/COMPARISON.md) for full Wilson 95% confidence
 intervals, binary verdict mappings, DEV vs blind holdout disclosures, and all
-per-scenario Round 2, Round 3, and 5-engine tables.
+per-scenario Round 2, Round 3, and 5-engine tables, and
+[`docs/EVOLUTION.md`](docs/EVOLUTION.md) for the 12-chapter longitudinal Evolution
+Arena (`Engine 9.0` to `17.6`, Python vs Pure Rust across `5,299` evaluation files).
 
 ---
 
@@ -414,6 +416,7 @@ cargo build --release -p flac-verifier-cli
 - **[`CHANGELOG.md`](CHANGELOG.md)** - Release history (`current: 4.1.4`).
 - **[`docs/VALIDATION.md`](docs/VALIDATION.md)** - 340-track real-encoder & adversarial benchmark report (41 families) with Wilson 95% confidence intervals and SHA-256 manifest digest.
 - **[`docs/COMPARISON.md`](docs/COMPARISON.md)** - Mega-Arena 2.0 4-engine CLI evaluation (`n = 10,885` unique + `n = 1,074` Round 3) plus the `n = 174` stratified 5-engine Fakin' The Funk benchmark.
+- **[`docs/EVOLUTION.md`](docs/EVOLUTION.md)** - 12-chapter Evolution Arena (`Engine 9.0` to `17.6`) tracking forensic accuracy, throughput, and memory from `v1.0.0` Python to `v4.1.4` Pure Rust (`5,299` evaluation files).
 - **[`docs/DESIGN.md`](docs/DESIGN.md)** — UI/PDF design system and accessibility tokens.
 - **[`CONTRIBUTING.md`](CONTRIBUTING.md)** — Rust workspace workflow, invariants, and PR checklist.
 - **[`SECURITY.md`](SECURITY.md)** — Threat model, WinHTTP/IPC hardening, and `SHA256SUMS.txt` verification.
