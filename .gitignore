@@ -63,6 +63,7 @@ desktop.ini
 .localappdata/
 .tmp/
 .local_corpus.json
+ROADMAP.local.md
 
 # ─── Audio Files (never commit private audio) ────────────────────────────────
 *.flac

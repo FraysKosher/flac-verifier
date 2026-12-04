@@ -78,6 +78,16 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 - One topic per commit. Never commit `target/`, `dist/`, `build/`, `*.exe`, `*.db`,
   `portable.flag`, `_spectrograms/`, PDFs, or private audio.
 
+## Local Backlog & Planning
+
+- Future ideas, UX improvements, and follow-ups are tracked in `ROADMAP.local.md` at the
+  repository root (gitignored, local-only), ordered from easiest to hardest.
+- **Never implement items from `ROADMAP.local.md` unprompted.** Only read or edit it when
+  the user asks to review, add, reprioritize, plan, or ship a roadmap item.
+- When the user selects an item to work on, always present a concise surgical plan first
+  and wait for explicit approval before changing code. Once implemented and shipped, mark
+  the item `[x]` or remove it so the checklist stays up to date.
+
 ## Known state
 
 - App version is **`4.1.4`**, `ENGINE_VERSION = "17.6"`, native Rust test suite is
