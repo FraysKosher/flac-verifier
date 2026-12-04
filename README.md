@@ -293,48 +293,51 @@ For full scoring weights, detector definitions, and the NDJSON event schema, see
 
 ---
 
-## Benchmarks & Mega-Arena Evaluation (11,508 real FLACs)
+## Benchmarks & Mega-Arena 2.0 Evaluation (11,508 frozen FLACs + 895 Round 3)
 
-All three engines — **FLAC VERIFIER v4.0.0 Rust (`Engine 17.3`)**, **FLAC
-VERIFIER v3.0.2 Python (`Engine 17.3`)**, and **FLAC Detective 2.6.1 (`--deep` +
-PyTorch CNN)** — were benchmarked on identical frozen splits on Google Cloud
-`n2-highcpu-32` (32 vCPUs, 32 GB RAM, Linux x86_64):
+Four CLI engines were evaluated head-to-head on identical frozen splits on
+Google Cloud `n2-highcpu-32` (32 vCPUs, 32 GB RAM, Linux `x86_64`):
+**FLAC VERIFIER `v4.1.2` (`Engine 17.5`)**, **FLAC Detective `2.6.1 (+ML)`**
+(frozen baseline), **Lossless Audio Checker (`LAC 2.0.5`)**, and
+**auCDtect `0.8.2 (-m0)`** (maximum accuracy mode, restricted to its supported
+`16-bit / 44.1 kHz` subset).
 
-### Speed & Peak Memory (`n = 11,508` FLACs on `n2-highcpu-32`)
+### 4-Engine Summary (`n = 11,508` frozen FLACs & `n = 895` Round 3 modern split)
 
-| Round | Files | FV Rust `17.3` | FV Python `17.3` | FLAC Detective `2.6.1 (+ML)` | Speedup vs Py | Speedup vs FD | Rust Peak RSS |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Round 1A (Neural AI, 24w)** | 1,250 | **75.0 s** | 142.6 s | 240.7 s | **1.90×** | **3.21×** | 1,013 MB |
-| **Round 1B (Academic Clean, 24w)** | 290 | **45.9 s** | 68.9 s | 195.2 s | **1.50×** | **4.26×** | 1,783 MB |
-| **Round 2 (46 CDs × 16, 30w)** | 9,968 | **17.72 min** | 43.29 min | 106.81 min | **2.44×** | **6.03×** | 3,089 MB |
-| **TOTAL (R1A + R1B + R2)** | **11,508** | **19.73 min** | **46.81 min** | **114.07 min** | **2.37×** | **5.78×** | **3.09 GB (0 OOM)** |
+| Benchmark slice | `n` | FV `v4.1.2` (`17.5`) | FD `2.6.1 (+ML)` | LAC `2.0.5` | auCDtect `0.8.2 (-m0)` |
+|---|---:|---:|---:|---:|---:|
+| **Round 1A: Blind AI / neural attacks** *(DAC, EnCodec, FlashSR, BigVGAN2, NovaSR, Vocos)* | 1,000 | **976 (97.60%)** | 607 (60.70%) | 327 (32.70%) | 37 / 500 (7.40%) *(16/44.1)* |
+| **Round 1A: Clean 20 s controls** *(`clean_20s`, `clean_soxr_48k`)* | 250 | 237 (94.80%) | **244 (97.60%)** | 151 (60.40%) | 115 / 122 (94.26%) *(16/44.1)* |
+| **Round 1B: Full-length academic clean** *(`MAESTRO v3` + `MUSDB18-HQ`)* | 290 | 285 (98.28%) | **288 (99.31%)** | 147 (50.69%) | 209 / 261 (80.08%) *(16/44.1)* |
+| **Round 2: `01_ORIGINAL` (46 physical CDs)** | 623 | **619 (99.36%)** | 617 (99.04%) | 567 (91.01%) | 588 / 623 (94.38%) |
+| **Round 2: All fakes (`02-18`, 15 attack scenarios)** | 9,345 | **9,324 (99.78%)** | 7,270 (77.80%) | 2,927 (31.32%) | 5,752 / 6,230 (92.33%) *(16/44.1)* |
+| **Round 2: Fake 24-bit (`0-pad`/`comb`/`dither`) & `96k` upscale** | 2,492 | **2,492 (100.00%)** | 1,067 (42.82%) | 950 (38.12%) | N/A *(16/44.1 only)* |
+| **Global Balanced Acc / Macro F1 (`n = 11,508`)** | 11,508 | **98.84% / 98.41%** | 87.47% / 67.23% | 52.92% / 32.90% | N/A *(3,772 files N/A)* |
+| **Fair `16/44.1` Balanced Acc / Macro F1 (`n = 7,736`)** | 7,736 | **99.21% / 99.09%** | 93.98% / 83.33% | 52.92% / 30.76% | 88.34% / 77.80% *(90.78% decided)* |
+| **Round 3: Separate modern split** *(Opus 256/320, AAC 320 FB, HE-AAC SBR, AC-3 384)* | 895 | **894 (99.89%)** | N/A *(not re-run)* | 457 (51.06%) | 109 / 358 (30.45%) *(16/44.1)* |
+| **Total wall time (`11,508` FLACs, 32 vCPUs)** | 11,508 | **18.38 min** | 114.07 min (`6.21x`) | 71.69 min (`3.90x`) | 134.15 min *(`7,736` only)* |
+| **Peak RSS RAM (30 workers)** | 11,508 | **1.83 GB (0 OOM)** | OOM @ 24w (16w/12w) | 0.20 GB + `3.77 GB` shm | 1.49 GB + `3.92 GB` shm |
 
-*(FLAC Detective experienced OOM at 24 workers on 32 GB RAM and had to be throttled
-to 16w / 12w; FV Rust peaked at **3.09 GB** across 30 threads with **0 OOMs**.
-Locally on the 340-track validation suite, FV Rust finishes in **24.26 s** vs
-**113.01 s** Python — a **4.66×** speedup with **340/340** exact verdict parity.)*
+*Highlights & transparency:*
+- **Engine `17.3` -> `17.5` efficiency:** `v4.1.2` preserved identical `98.84%`
+  Balanced Accuracy across `11,508` tracks while reducing Peak RSS by **-40.7%**
+  (`3.09 GB` -> `1.83 GB`) and running **+7.4% faster** (`19.73` -> `18.38 min`).
+- **Specificity trade-off:** FLAC Detective's more conservative thresholds
+  achieve slightly higher specificity on short 20-second `Round 1A` clips
+  (`97.60%` vs `94.80%`) and `MUSDB18-HQ` (`98.67%` vs `96.67%`), while FLAC
+  VERIFIER leads on real CD originals (`99.36%`), hard acoustic/orchestral/vintage
+  CDs (`99.55%`), blind AI attacks (`+36.90 pp`), fullband transcodes, 24-bit
+  fake containers, and 96 kHz upscales.
+- **Stratified 5-engine sample with Fakin' The Funk (`n = 180` unique tracks
+  across all 33 scenarios, default FTF settings):** FV `v4.1.2` scored **98.93%**
+  Balanced Accuracy (`97.86%` TPR / `100.00%` TNR) vs FLAC Detective `84.35%`
+  (`n = 155` R1+R2), auCDtect `-m0` `80.71%` (`n = 116` 16/44.1), Fakin' The
+  Funk `67.32%` strict (`57.14%` TPR / `77.50%` TNR; `71.96%` BalAcc under a
+  generous clipping-warning interpretation), and LAC `53.93%`.
 
-### Forensic Accuracy (`n = 11,508` FLACs — full transparent breakdown)
-
-| Benchmark slice | `n` | FV Rust `17.3` | FV Python `17.3` | FLAC Detective `2.6.1 (+ML)` |
-|---|---:|---:|---:|---:|
-| **Round 1A: Blind AI / neural attacks** *(DAC, EnCodec, FlashSR, BigVGAN2, NovaSR, Vocos)* | 1,000 | **978 (97.80%)** | 977 (97.70%) | 607 (60.70%) |
-| **Round 1A: Clean 20 s controls** *(`clean_20s`, `clean_soxr_48k` — specificity)* | 250 | 237 (94.80%) | 237 (94.80%) | **244 (97.60%)** |
-| **Round 1B: Full-length academic clean** *(`MAESTRO v3` + `MUSDB18-HQ` — specificity)* | 290 | 285 (98.28%) | 285 (98.28%) | **288 (99.31%)** |
-| **Round 2: `01_ORIGINAL` (46 physical CDs — specificity)** | 623 | **619 (99.36%)** | 618 (99.20%) | 617 (99.04%) |
-| **Round 2: All fakes (`02–18`, 15 attack scenarios)** | 9,345 | **9,323 (99.76%)** | 9,324 (99.78%) | 7,270 (77.80%) |
-| ↳ `15_FALSO_24B_CEROS` *(zero-padded 16-in-24)* | 623 | **623 (100.00%)** | **623 (100.00%)** | **623 (100.00%)** |
-| ↳ `16_FALSO_24B_PEINE` *(gain-scaled 16-in-24 comb)* | 623 | **623 (100.00%)** | **623 (100.00%)** | 3 (0.48%) |
-| ↳ `17_FALSO_24B_DITHER` *(micro-dithered 16-in-24)* | 623 | **623 (100.00%)** | **623 (100.00%)** | 2 (0.32%) |
-| ↳ `18_UPSCALE_96K_24B` *(44.1 → 96 kHz upscale)* | 623 | **623 (100.00%)** | **623 (100.00%)** | 439 (70.47%) |
-
-*Transparency note:* on short 20-second `clean_soxr_48k` clips (`Round 1A` clean)
-and full-length `MUSDB18-HQ` mixes (`Round 1B`), FLAC Detective's more
-conservative thresholds achieve higher specificity (`97.60%` vs `94.80%` and
-`99.31%` vs `98.28%`), while FLAC VERIFIER leads on real CD originals
-(`99.36%` vs `99.04%`), blind AI attacks (`+37.10 pp`), fullband transcodes,
-24-bit fake containers, and 96 kHz upscales. See [`docs/COMPARISON.md`](docs/COMPARISON.md)
-for the complete per-variant tables.
+See [`docs/COMPARISON.md`](docs/COMPARISON.md) for full Wilson 95% confidence
+intervals, per-scenario Round 2 and Round 3 tables, and the complete 5-engine
+Fakin' The Funk breakdown.
 
 ---
 
@@ -389,21 +392,21 @@ cargo build --release -p flac-verifier-cli
 
 | Tool | License & cost | Fullband 320k MP3 / AAC / Opus / WMA | AI / neural upscales | Fake 24-bit (dither / gain-comb) | Hi-Res / DSD & album coherence | Desktop, CLI & Browser |
 |---|---|---|---|---|---|---|
-| **FLAC VERIFIER (`v4.0.0`)** | Open-source (`AGPLv3+`), free | **Yes** (`PQMF-576`, `MDCT-1024/2048/512`, `CELT-960`, `PQMF-32`, `SBR`) | **Yes** (`97.80%` blind holdout) | **Yes** (`100%` zero-pad, comb, micro-dither, noise-shaped) | **Yes** (analogue/DSD + album coherence + MD5/AccurateRip) | **Yes** (Tri-OS Tauri v2 ~14 MB, ~2 MB CLI, ~301 KB gzip WASM) |
+| **FLAC VERIFIER (`v4.1.4`)** | Open-source (`AGPLv3+`), free | **Yes** (`PQMF-576`, `MDCT-1024/2048/512`, `CELT-960`, `PQMF-32`, `SBR`; `99.89%` R3) | **Yes** (`97.60%` blind `n=1,000`) | **Yes** (`100%` zero-pad, comb, micro-dither, noise-shaped) | **Yes** (analogue/DSD + album coherence + MD5/AccurateRip) | **Yes** (Tri-OS Tauri v2 ~14 MB, ~2 MB CLI, ~301 KB gzip WASM) |
 | **Spek** | Open-source (`GPLv3`), free | Manual visual reading only | Manual only | No | Manual only | Single-track viewer |
-| **Fakin' The Funk** | Closed-source, paid | Cutoff + heuristic checks | No | Basic | Limited | Desktop batch |
-| **Lossless Audio Checker (LAC)** | Closed-source, free | Cutoff / legacy heuristics | No | Basic | No | Desktop / CLI |
-| **auCDtect / Task Manager** | Closed-source, free | CD `16/44.1` only (legacy) | No | No (`16/44.1` only) | No | Desktop batch |
-| **FLAC Detective** | Open-source (`MIT`), free | Cutoff + ML CNN (see [`docs/COMPARISON.md`](docs/COMPARISON.md)) | Partial (`60.70%`) | Zero-pad only | Partial | Python CLI / optional GUI |
+| **Fakin' The Funk** | Closed-source, paid | Partial (`67.4%` strict in `n=180` sample; `0/5` AAC 320 FB) | Partial (`62.5%` in `n=180`) | No (`0/16` in `n=180`) | Limited (`33.3%` 96k) | Desktop batch (GUI only) |
+| **Lossless Audio Checker (LAC)** | Closed-source, free | Cutoff / legacy heuristics (`31.3%` R2 fakes) | Partial (`32.7%`, high acoustic FPR) | Zero-pad only (`100%` 0-pad, `0%` comb/dither) | Limited (`52.5%` 96k) | Desktop / CLI |
+| **auCDtect (`-m0`)** | Closed-source, free | CD `16/44.1` only (`92.3%` R2 `16/44.1`; `0%` AAC 320 FB) | No (`7.4%` in `16/44.1`) | No (`16/44.1` only) | No (`16/44.1` only) | Legacy CLI / Task Manager |
+| **FLAC Detective (`2.6.1 +ML`)** | Open-source (`MIT`), free | Cutoff + MDCT + ML CNN (`98.80%` global TNR; see [`docs/COMPARISON.md`](docs/COMPARISON.md)) | Partial (`60.70%`) | Zero-pad only (`100%` 0-pad, `<0.5%` comb/dither) | Partial (`70.5%` 96k) | Python CLI / optional GUI |
 
 ---
 
 ## Documentation
 
-- **[`docs/REFERENCE.md`](docs/REFERENCE.md)** — Full NDJSON protocol contract, scoring weights, known physical limits, `cache_rs` architecture, and Tri-OS packaging internals.
-- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history (`current: 4.1.4`).
-- **[`docs/VALIDATION.md`](docs/VALIDATION.md)** — 340-track real-encoder & adversarial benchmark report (41 families) with Wilson 95 % confidence intervals and SHA-256 manifest digest.
-- **[`docs/COMPARISON.md`](docs/COMPARISON.md)** — Side-by-side architectural and 11,508-file 3-way Mega-Arena comparison with [FLAC Detective](https://github.com/Guillain-RDCDE/FLAC_Detective).
+- **[`docs/REFERENCE.md`](docs/REFERENCE.md)** - Full NDJSON protocol contract, scoring weights, known physical limits, `cache_rs` architecture, and Tri-OS packaging internals.
+- **[`CHANGELOG.md`](CHANGELOG.md)** - Release history (`current: 4.1.4`).
+- **[`docs/VALIDATION.md`](docs/VALIDATION.md)** - 340-track real-encoder & adversarial benchmark report (41 families) with Wilson 95% confidence intervals and SHA-256 manifest digest.
+- **[`docs/COMPARISON.md`](docs/COMPARISON.md)** - Mega-Arena 2.0 4-engine CLI evaluation (`n = 11,508` + `n = 895` Round 3) plus the `n = 180` stratified 5-engine Fakin' The Funk benchmark.
 - **[`docs/DESIGN.md`](docs/DESIGN.md)** — UI/PDF design system and accessibility tokens.
 - **[`CONTRIBUTING.md`](CONTRIBUTING.md)** — Rust workspace workflow, invariants, and PR checklist.
 - **[`SECURITY.md`](SECURITY.md)** — Threat model, WinHTTP/IPC hardening, and `SHA256SUMS.txt` verification.
