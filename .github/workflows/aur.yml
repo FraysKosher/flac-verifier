@@ -3,8 +3,9 @@
 # the x86_64 glibc CLI tarball.
 #
 # The release job makes a draft, and draft assets are not public. So this
-# workflow starts when a person publishes the release, not from release.yml.
-# A release that GITHUB_TOKEN publishes does not start other workflows.
+# workflow starts when someone publishes the release, not from release.yml.
+# A publish with a personal login (web UI, or gh from a script or an agent)
+# starts it. A publish with GITHUB_TOKEN from inside a workflow does not.
 #
 # The PKGBUILD lives in the AUR repository. This workflow changes only
 # pkgver, pkgrel and the two checksums, and keeps the rest as it is.
