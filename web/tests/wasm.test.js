@@ -165,6 +165,35 @@ test('WASM analyzes 16-bit, 24-bit/96kHz, and 32-bit RFC 9639 FLACs plus coheren
   assert.equal(grid.height, 320);
   assert.equal(grid.sampleRate, 44100);
   assert.equal(grid.gridBytes.byteLength, 720 * 320);
+  assert.equal(grid.gridBytes.byteOffset, 0);
+
+  // Single-pass combined analysis + spectrogram must match two-pass bit-for-bit
+  const combined = engine.analyzeFlacAndSpectrogram(f16, 'track_16bit.flac', {
+    mode: 'full',
+    width: 720,
+    height: 320,
+  });
+  assert.deepEqual(combined.result, r16);
+  assert.ok(combined.spec !== null);
+  assert.equal(combined.spec.width, grid.width);
+  assert.equal(combined.spec.height, grid.height);
+  assert.equal(combined.spec.sampleRate, grid.sampleRate);
+  assert.equal(combined.spec.durationS, grid.durationS);
+  assert.equal(combined.spec.minDb, grid.minDb);
+  assert.equal(combined.spec.maxDb, grid.maxDb);
+  assert.equal(combined.spec.gridBytes.byteOffset, 0);
+  assert.equal(combined.spec.gridBytes.byteLength, grid.gridBytes.byteLength);
+  let maxPixelDiff = 0;
+  for (let i = 0; i < grid.gridBytes.length; i++) {
+    const d = Math.abs(combined.spec.gridBytes[i] - grid.gridBytes[i]);
+    if (d > maxPixelDiff) maxPixelDiff = d;
+  }
+  assert.equal(maxPixelDiff, 0);
+
+  // Invalid FLAC bytes return error JSON and null spectrogram cleanly
+  const bad = engine.analyzeFlacAndSpectrogram(new Uint8Array([0, 1, 2, 3]), 'bad.flac');
+  assert.ok(typeof bad.result.error === 'string' && bad.result.error.length > 0);
+  assert.equal(bad.spec, null);
 });
 
 test('WASM buildDiagnosticJson sanitizes local paths and enforces 6500-char GitHub Issue URL cap', async () => {

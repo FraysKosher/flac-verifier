@@ -8,6 +8,7 @@
 //! - `fv_alloc` / `fv_dealloc`
 //! - `fv_result_ptr` / `fv_result_len` / `fv_result_clear`
 //! - `fv_analyze_flac`           -> full Engine 17.6 forensic JSON (16/24/32-bit RFC 9639)
+//! - `fv_analyze_and_spectrogram`-> single-pass forensic JSON + `[height, width]` u8 dBFS grid
 //! - `fv_apply_album_coherence`  -> album-level coherence over a JSON array of tracks
 //! - `fv_spectrogram_grid`       -> compact binary header (32 B) + `[height, width]` u8 dBFS grid
 //! - `fv_build_diagnostic_json`  -> privacy-sanitized diagnostic JSON + GitHub Issue Form URL
@@ -22,7 +23,9 @@ use flac_verifier_core::diagnostic::{
 use flac_verifier_core::spectral::SpectralMode;
 use flac_verifier_core::spectrogram::compute_spectrogram_grid_bytes;
 use flac_verifier_core::verdict::apply_album_coherence;
-use flac_verifier_core::{analyze_flac_bytes, ENGINE_VERSION};
+use flac_verifier_core::{
+    analyze_flac_bytes, analyze_flac_bytes_with_spectrogram, ENGINE_VERSION,
+};
 use serde_json::{json, Value};
 
 thread_local! {
@@ -146,6 +149,87 @@ pub unsafe extern "C" fn fv_analyze_flac(
 
     let result = analyze_flac_bytes(bytes, &filename, mode, sec_opt);
     store_json(&result)
+}
+
+/// Runs full Engine 17.6 forensic analysis AND computes a `[height, width]` uint8
+/// dBFS spectrogram grid over in-memory FLAC bytes in a single decode pass.
+///
+/// Binary layout stored at `fv_result_ptr()`:
+/// - `0..4`           `json_len: u32` (LE)
+/// - `4..8`           `spec_status: u32` (LE; `1` = grid present, `0` = absent)
+/// - `8..8+json_len`  UTF-8 JSON analysis result
+/// - If `spec_status == 1`, immediately following the JSON bytes:
+///   - `0..4`   `width: u32` (LE)
+///   - `4..8`   `height: u32` (LE)
+///   - `8..12`  `sample_rate: u32` (LE)
+///   - `12..20` `duration_s: f64` (LE)
+///   - `20..24` `min_db: f32` (LE)
+///   - `24..28` `max_db: f32` (LE)
+///   - `28..`   `grid_bytes: [u8; width * height]`
+/// # Safety
+/// When non-null, `data_ptr` and `name_ptr` must point to valid initialized memory
+/// of lengths `data_len` and `name_len` respectively.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn fv_analyze_and_spectrogram(
+    data_ptr: *const u8,
+    data_len: usize,
+    name_ptr: *const u8,
+    name_len: usize,
+    mode_code: u32,
+    seconds: f64,
+    width: u32,
+    height: u32,
+) -> usize {
+    let bytes: &[u8] = if data_ptr.is_null() || data_len == 0 || data_len > (isize::MAX as usize) {
+        &[]
+    } else {
+        // SAFETY: host allocated and populated `[data_ptr .. data_ptr + data_len]`.
+        unsafe { slice::from_raw_parts(data_ptr, data_len) }
+    };
+    let filename = if name_ptr.is_null() || name_len == 0 || name_len > (isize::MAX as usize) {
+        "track.flac".to_string()
+    } else {
+        // SAFETY: host allocated and populated `[name_ptr .. name_ptr + name_len]`.
+        let raw = unsafe { slice::from_raw_parts(name_ptr, name_len) };
+        String::from_utf8_lossy(raw).into_owned()
+    };
+
+    let mode = match mode_code {
+        1 => SpectralMode::Center,
+        2 => SpectralMode::Seconds,
+        _ => SpectralMode::Full,
+    };
+    let sec_opt = if mode == SpectralMode::Seconds && seconds.is_finite() && seconds > 0.0 {
+        Some(seconds)
+    } else {
+        None
+    };
+    let safe_w = (width as usize).clamp(16, 4096);
+    let safe_h = (height as usize).clamp(16, 4096);
+
+    let (result, spec_opt) =
+        analyze_flac_bytes_with_spectrogram(bytes, &filename, mode, sec_opt, safe_w, safe_h);
+    let json_bytes = serde_json::to_vec(&result).unwrap_or_else(|e| {
+        format!(r#"{{"error":"serialization failed: {e}"}}"#).into_bytes()
+    });
+    let extra = spec_opt
+        .as_ref()
+        .map_or(0, |g| 28 + g.grid_bytes.len());
+    let mut out = Vec::with_capacity(8 + json_bytes.len() + extra);
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(if spec_opt.is_some() { 1u32 } else { 0u32 }).to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    if let Some(grid) = spec_opt {
+        out.extend_from_slice(&(grid.width as u32).to_le_bytes());
+        out.extend_from_slice(&(grid.height as u32).to_le_bytes());
+        out.extend_from_slice(&grid.sample_rate.to_le_bytes());
+        out.extend_from_slice(&grid.duration_s.to_le_bytes());
+        out.extend_from_slice(&grid.min_db.to_le_bytes());
+        out.extend_from_slice(&grid.max_db.to_le_bytes());
+        out.extend_from_slice(&grid.grid_bytes);
+    }
+    store_result(out)
 }
 
 /// Applies album-level coherence to a UTF-8 JSON array of track result objects.

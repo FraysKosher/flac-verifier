@@ -62,11 +62,20 @@ export function renderCoverHTML(coverHash, seedText) {
 }
 
 export function attachCoverFallbacks(container) {
-  if (!container) return;
-  container.querySelectorAll("img.cover-img[data-fallback-seed]").forEach((img) => {
-    if (img.dataset.boundErr) return;
-    img.dataset.boundErr = "1";
-    img.addEventListener("error", () => {
+  if (!container || container.dataset.coverErrDelegated === "1") return;
+  container.dataset.coverErrDelegated = "1";
+  container.addEventListener(
+    "error",
+    (e) => {
+      const img = e.target;
+      if (
+        !img
+        || img.tagName !== "IMG"
+        || !img.classList.contains("cover-img")
+        || img.dataset.fallbackSeed === undefined
+      ) {
+        return;
+      }
       const seed = decodeURIComponent(img.dataset.fallbackSeed || "");
       const parent = img.parentElement;
       if (parent) {
@@ -76,6 +85,7 @@ export function attachCoverFallbacks(container) {
         wrapper.innerHTML = fallbackSleeveSVG(seed);
         img.replaceWith(wrapper.firstElementChild);
       }
-    });
-  });
+    },
+    true,
+  );
 }

@@ -12,7 +12,7 @@
 
 use std::cmp::Ordering as CmpOrdering;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -21,8 +21,10 @@ use std::thread;
 use serde_json::{json, Value};
 
 use crate::{analyze_file_full, analyze_file_full_cancellable};
-use crate::cache::{read_cache, write_cache};
-use crate::flac_io::{normalize_path_fs, parse_flac_header, retry_io, verify_signature};
+use crate::cache::{cache_path, read_cache, write_cache};
+use crate::flac_io::{
+    normalize_path_fs, parse_flac_header_reader, retry_io, verify_signature_reader,
+};
 use crate::spectral::SpectralMode;
 use crate::verdict::{apply_album_coherence, classify_batch_disposition, BatchDisposition};
 
@@ -246,16 +248,29 @@ where
             };
         }
         let mut hit: Option<Value> = None;
-        if use_cache && verify_signature(path) {
-            if let Ok(hdr) = parse_flac_header(path) {
-                let meta = hdr.to_metadata();
-                if let Some(mut cached) =
-                    read_cache(path, meta.md5_hex.as_deref(), mode, seconds)
-                {
-                    if let Some(obj) = cached.as_object_mut() {
-                        obj.insert("indice_original".into(), json!(orig_idx));
+        let mut known_size: Option<u64> = None;
+        if use_cache {
+            let cpath = normalize_path_fs(&cache_path(path, mode, seconds));
+            if cpath.is_file() {
+                let norm = normalize_path_fs(path);
+                if let Ok(file) = retry_io(|| File::open(&norm)) {
+                    known_size = file.metadata().ok().map(|m| m.len());
+                    let mut reader = BufReader::with_capacity(8 * 1024, file);
+                    if verify_signature_reader(&mut reader)
+                        && reader.seek(SeekFrom::Start(0)).is_ok()
+                    {
+                        if let Ok(hdr) = parse_flac_header_reader(&mut reader) {
+                            let meta = hdr.to_metadata();
+                            if let Some(mut cached) =
+                                read_cache(path, meta.md5_hex.as_deref(), mode, seconds)
+                            {
+                                if let Some(obj) = cached.as_object_mut() {
+                                    obj.insert("indice_original".into(), json!(orig_idx));
+                                }
+                                hit = Some(cached);
+                            }
+                        }
                     }
-                    hit = Some(cached);
                 }
             }
         }
@@ -263,9 +278,11 @@ where
             from_cache += 1;
             results_slot[orig_idx] = Some(cached_val);
         } else {
-            let sz = fs::metadata(normalize_path_fs(path))
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let sz = known_size.unwrap_or_else(|| {
+                fs::metadata(normalize_path_fs(path))
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            });
             pending.push((orig_idx, sz));
         }
     }

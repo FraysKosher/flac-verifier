@@ -65,7 +65,6 @@ pub struct Md5Accumulator {
     stored_bytes: [u8; 16],
     has_stored: bool,
     hasher: Option<Md5>,
-    scratch: Vec<u8>,
 }
 
 impl Md5Accumulator {
@@ -83,7 +82,6 @@ impl Md5Accumulator {
             stored_bytes,
             has_stored,
             hasher,
-            scratch: Vec::new(),
         }
     }
 
@@ -91,33 +89,57 @@ impl Md5Accumulator {
         let (Some(hasher), Some(width)) = (self.hasher.as_mut(), self.width) else {
             return;
         };
-        self.scratch.clear();
-        self.scratch.reserve(samples.len() * width);
+        // L1-cache-resident packing buffer (4,096 samples = 4..16 KiB) avoids
+        // multi-MB heap scratch allocation and keeps MD5 input hot in L1 cache.
+        const CHUNK_SAMPLES: usize = 4096;
+        let mut buf = [0u8; CHUNK_SAMPLES * 4];
         match width {
             1 => {
-                for &s in samples {
-                    self.scratch.push((s as i8) as u8);
+                for chunk in samples.chunks(CHUNK_SAMPLES) {
+                    for (dst, &s) in buf[..chunk.len()].iter_mut().zip(chunk.iter()) {
+                        *dst = (s as i8) as u8;
+                    }
+                    hasher.update(&buf[..chunk.len()]);
                 }
             }
             2 => {
-                for &s in samples {
-                    self.scratch.extend_from_slice(&(s as i16).to_le_bytes());
+                for chunk in samples.chunks(CHUNK_SAMPLES) {
+                    let out = &mut buf[..chunk.len() * 2];
+                    for (dst, &s) in out.chunks_exact_mut(2).zip(chunk.iter()) {
+                        let b = (s as i16).to_le_bytes();
+                        dst[0] = b[0];
+                        dst[1] = b[1];
+                    }
+                    hasher.update(out);
                 }
             }
             3 => {
-                for &s in samples {
-                    let b = s.to_le_bytes();
-                    self.scratch.extend_from_slice(&b[0..3]);
+                for chunk in samples.chunks(CHUNK_SAMPLES) {
+                    let out = &mut buf[..chunk.len() * 3];
+                    for (dst, &s) in out.chunks_exact_mut(3).zip(chunk.iter()) {
+                        let b = s.to_le_bytes();
+                        dst[0] = b[0];
+                        dst[1] = b[1];
+                        dst[2] = b[2];
+                    }
+                    hasher.update(out);
                 }
             }
             4 => {
-                for &s in samples {
-                    self.scratch.extend_from_slice(&s.to_le_bytes());
+                for chunk in samples.chunks(CHUNK_SAMPLES) {
+                    let out = &mut buf[..chunk.len() * 4];
+                    for (dst, &s) in out.chunks_exact_mut(4).zip(chunk.iter()) {
+                        let b = s.to_le_bytes();
+                        dst[0] = b[0];
+                        dst[1] = b[1];
+                        dst[2] = b[2];
+                        dst[3] = b[3];
+                    }
+                    hasher.update(out);
                 }
             }
             _ => unreachable!(),
         }
-        hasher.update(&self.scratch);
     }
 
     pub fn finalize(self) -> Md5Report {
@@ -196,35 +218,73 @@ impl AccurateRipAccumulator {
             return;
         }
         debug_assert_eq!(samples.len() % 2, 0);
-        for pair in samples.as_chunks::<2>().0 {
+        let pairs = samples.as_chunks::<2>().0;
+        let n_frames = pairs.len();
+        let mut idx = self.frames + 1;
+        let mut v1 = self.v1;
+        let mut v2 = self.v2;
+
+        let head_rem = ACCURATERIP_FIRST_SKIP.saturating_sub(self.frames) as usize;
+        let head_n = head_rem.min(n_frames);
+        if head_n > 0 {
+            let mut v1_h = self.v1_head;
+            let mut v2_h = self.v2_head;
+            for pair in &pairs[..head_n] {
+                let l = (pair[0] as i16) as u16;
+                let r = (pair[1] as i16) as u16;
+                let u: u32 = (l as u32) | ((r as u32) << 16);
+                let prod = (u as u64).wrapping_mul(idx);
+                let lo = prod as u32;
+                let hi = (prod >> 32) as u32;
+                v1 = v1.wrapping_add(lo);
+                v2 = v2.wrapping_add(lo).wrapping_add(hi);
+                v1_h = v1_h.wrapping_add(lo);
+                v2_h = v2_h.wrapping_add(lo).wrapping_add(hi);
+                idx += 1;
+            }
+            self.v1_head = v1_h;
+            self.v2_head = v2_h;
+        }
+
+        for pair in &pairs[head_n..] {
             let l = (pair[0] as i16) as u16;
             let r = (pair[1] as i16) as u16;
             let u: u32 = (l as u32) | ((r as u32) << 16);
-
-            let idx = self.frames + 1;
             let prod = (u as u64).wrapping_mul(idx);
             let lo = prod as u32;
             let hi = (prod >> 32) as u32;
+            v1 = v1.wrapping_add(lo);
+            v2 = v2.wrapping_add(lo).wrapping_add(hi);
+            idx += 1;
+        }
 
-            self.v1 = self.v1.wrapping_add(lo);
-            self.v2 = self.v2.wrapping_add(lo).wrapping_add(hi);
+        self.v1 = v1;
+        self.v2 = v2;
+        self.frames += n_frames as u64;
 
-            if self.frames < ACCURATERIP_FIRST_SKIP {
-                self.v1_head = self.v1_head.wrapping_add(lo);
-                self.v2_head = self.v2_head.wrapping_add(lo).wrapping_add(hi);
+        // Only the final `ACCURATERIP_LAST_SKIP` frames of this slab can survive in the tail ring.
+        if n_frames >= ACCURATERIP_LAST_SKIP {
+            let tail_src = &pairs[n_frames - ACCURATERIP_LAST_SKIP..];
+            for (dst, pair) in self.tail.iter_mut().zip(tail_src.iter()) {
+                let l = (pair[0] as i16) as u16;
+                let r = (pair[1] as i16) as u16;
+                *dst = (l as u32) | ((r as u32) << 16);
             }
-
-            // Ring buffer of the final 2,940 frames.
-            self.tail[self.tail_pos] = u;
-            self.tail_pos += 1;
-            if self.tail_pos == ACCURATERIP_LAST_SKIP {
-                self.tail_pos = 0;
+            self.tail_pos = 0;
+            self.tail_len = ACCURATERIP_LAST_SKIP;
+        } else {
+            for pair in pairs {
+                let l = (pair[0] as i16) as u16;
+                let r = (pair[1] as i16) as u16;
+                self.tail[self.tail_pos] = (l as u32) | ((r as u32) << 16);
+                self.tail_pos += 1;
+                if self.tail_pos == ACCURATERIP_LAST_SKIP {
+                    self.tail_pos = 0;
+                }
+                if self.tail_len < ACCURATERIP_LAST_SKIP {
+                    self.tail_len += 1;
+                }
             }
-            if self.tail_len < ACCURATERIP_LAST_SKIP {
-                self.tail_len += 1;
-            }
-
-            self.frames += 1;
         }
     }
 
@@ -486,53 +546,97 @@ impl DrAccumulator {
             return;
         }
         let n_ch = self.channels;
-        let inv_ch_scale = self.scale / (n_ch as f64);
-        let half_scale = 0.5 * self.scale;
+        let dr_block = self.dr_block;
 
         match n_ch {
             2 => {
-                for frame in samples.as_chunks::<2>().0 {
-                    let m = ((frame[0] as i64 + frame[1] as i64) as f64) * half_scale;
-                    let am = m.abs();
-                    if am > self.dr_peak {
-                        self.dr_peak = am;
+                // `half_scale` is an exact power of two (`2^-bits`), so factoring it out
+                // per DR block preserves IEEE 754 mantissa bits identically while enabling
+                // branchless inner-loop vectorization.
+                let half_scale = 0.5 * self.scale;
+                let half_scale_sq = half_scale * half_scale;
+                let pairs = samples.as_chunks::<2>().0;
+                let mut pos = 0usize;
+                let mut max_abs_sum: i64 = 0;
+                while pos < pairs.len() {
+                    let take = (dr_block - self.current_count).min(pairs.len() - pos);
+                    let mut sum_sq_raw = 0.0_f64;
+                    for pair in &pairs[pos..pos + take] {
+                        let s = (pair[0] as i64) + (pair[1] as i64);
+                        let a = s.abs();
+                        if a > max_abs_sum {
+                            max_abs_sum = a;
+                        }
+                        let sf = s as f64;
+                        sum_sq_raw += sf * sf;
                     }
-                    self.current_sum_sq += m * m;
-                    self.current_count += 1;
-                    if self.current_count == self.dr_block {
+                    self.current_sum_sq += sum_sq_raw * half_scale_sq;
+                    self.current_count += take;
+                    pos += take;
+                    if self.current_count == dr_block {
                         self.block_sum_sqs.push(self.current_sum_sq);
                         self.current_sum_sq = 0.0;
                         self.current_count = 0;
                     }
+                }
+                let blk_peak = (max_abs_sum as f64) * half_scale;
+                if blk_peak > self.dr_peak {
+                    self.dr_peak = blk_peak;
                 }
             }
             1 => {
-                for &s in samples {
-                    let m = (s as f64) * self.scale;
-                    let am = m.abs();
-                    if am > self.dr_peak {
-                        self.dr_peak = am;
+                let scale = self.scale;
+                let scale_sq = scale * scale;
+                let mut pos = 0usize;
+                let mut max_abs_s: u32 = 0;
+                while pos < samples.len() {
+                    let take = (dr_block - self.current_count).min(samples.len() - pos);
+                    let mut sum_sq_raw = 0.0_f64;
+                    for &s in &samples[pos..pos + take] {
+                        let a = s.unsigned_abs();
+                        if a > max_abs_s {
+                            max_abs_s = a;
+                        }
+                        let sf = s as f64;
+                        sum_sq_raw += sf * sf;
                     }
-                    self.current_sum_sq += m * m;
-                    self.current_count += 1;
-                    if self.current_count == self.dr_block {
+                    self.current_sum_sq += sum_sq_raw * scale_sq;
+                    self.current_count += take;
+                    pos += take;
+                    if self.current_count == dr_block {
                         self.block_sum_sqs.push(self.current_sum_sq);
                         self.current_sum_sq = 0.0;
                         self.current_count = 0;
                     }
                 }
+                let blk_peak = (max_abs_s as f64) * scale;
+                if blk_peak > self.dr_peak {
+                    self.dr_peak = blk_peak;
+                }
             }
             _ => {
-                for frame in samples.chunks_exact(n_ch) {
-                    let sum: i64 = frame.iter().map(|&v| v as i64).sum();
-                    let m = (sum as f64) * inv_ch_scale;
-                    let am = m.abs();
-                    if am > self.dr_peak {
-                        self.dr_peak = am;
+                let inv_ch_scale = self.scale / (n_ch as f64);
+                let mut pos = 0usize;
+                let n_frames = samples.len() / n_ch;
+                while pos < n_frames {
+                    let take = (dr_block - self.current_count).min(n_frames - pos);
+                    let slice = &samples[pos * n_ch..(pos + take) * n_ch];
+                    let mut peak = self.dr_peak;
+                    let mut sum_sq = self.current_sum_sq;
+                    for frame in slice.chunks_exact(n_ch) {
+                        let sum: i64 = frame.iter().map(|&v| v as i64).sum();
+                        let m = (sum as f64) * inv_ch_scale;
+                        let am = m.abs();
+                        if am > peak {
+                            peak = am;
+                        }
+                        sum_sq += m * m;
                     }
-                    self.current_sum_sq += m * m;
-                    self.current_count += 1;
-                    if self.current_count == self.dr_block {
+                    self.dr_peak = peak;
+                    self.current_sum_sq = sum_sq;
+                    self.current_count += take;
+                    pos += take;
+                    if self.current_count == dr_block {
                         self.block_sum_sqs.push(self.current_sum_sq);
                         self.current_sum_sq = 0.0;
                         self.current_count = 0;
@@ -730,7 +834,11 @@ impl BitSet {
     #[inline]
     fn set(&mut self, idx: usize) {
         debug_assert!(idx < self.len);
-        self.words[idx >> 6] |= 1u64 << (idx & 63);
+        let word = &mut self.words[idx >> 6];
+        let bit = 1u64 << (idx & 63);
+        if (*word & bit) == 0 {
+            *word |= bit;
+        }
     }
 
     #[inline]
@@ -897,61 +1005,133 @@ impl ForensicBitsAccumulator {
         let low_base = self.low_int as u32;
 
         if self.bits == 24 {
-            let mut block_or: u32 = 0;
-            for &q in samples {
-                let a = (q as i64).unsigned_abs() as u32;
-                block_or |= a;
-            }
-            self.or_mask |= block_or;
-
-            if self.hi16_only && (block_or & 0xFF) == 0 {
-                let hi16 = self.bitmap_hi16.as_mut().unwrap();
+            const GRID_MAX_U32: u32 = GRID_MAX as u32;
+            if self.hi16_only {
+                let mut block_or: u32 = 0;
                 for &q in samples {
-                    let a = (q as i64).unsigned_abs().min(GRID_MAX as u64) as u32;
-                    hi16.set((a >> 8) as usize);
-                    if a.wrapping_sub(low_base) <= low_span {
-                        self.samples_low += 1;
-                    }
-                    if self.samples_reb1 < 2048
-                        && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
-                    {
-                        self.samples_reb1 += 1;
-                    }
-                    if self.samples_reb2 < 2048
-                        && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
-                    {
-                        self.samples_reb2 += 1;
-                    }
-                    if self.samples_active < 2048 && a != 0 {
-                        self.samples_active += 1;
-                    }
+                    block_or |= q.unsigned_abs();
                 }
-            } else {
-                if self.hi16_only {
+                self.or_mask |= block_or;
+                if (block_or & 0xFF) == 0 {
+                    let hi16 = self.bitmap_hi16.as_mut().unwrap();
+                    let mut samples_low = self.samples_low;
+                    let mut samples_reb1 = self.samples_reb1;
+                    let mut samples_reb2 = self.samples_reb2;
+                    let mut samples_active = self.samples_active;
+                    for &q in samples {
+                        let a = q.unsigned_abs().min(GRID_MAX_U32);
+                        hi16.set((a >> 8) as usize);
+                        if a.wrapping_sub(low_base) <= low_span {
+                            samples_low += 1;
+                        }
+                        if samples_reb1 < 2048
+                            && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
+                        {
+                            samples_reb1 += 1;
+                        }
+                        if samples_reb2 < 2048
+                            && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
+                        {
+                            samples_reb2 += 1;
+                        }
+                        if samples_active < 2048 && a != 0 {
+                            samples_active += 1;
+                        }
+                    }
+                    self.samples_low = samples_low;
+                    self.samples_reb1 = samples_reb1;
+                    self.samples_reb2 = samples_reb2;
+                    self.samples_active = samples_active;
+                } else {
                     self.flush_hi16();
+                    let mut samples_low = self.samples_low;
+                    let mut samples_reb1 = self.samples_reb1;
+                    let mut samples_reb2 = self.samples_reb2;
+                    let mut samples_active = self.samples_active;
+                    let bitmap = &mut self.bitmap_global;
+                    for &q in samples {
+                        let a = q.unsigned_abs().min(GRID_MAX_U32);
+                        if a != 0 {
+                            bitmap.set(a as usize);
+                            if samples_active < 2048 {
+                                samples_active += 1;
+                            }
+                        }
+                        if a.wrapping_sub(low_base) <= low_span {
+                            samples_low += 1;
+                        }
+                        if samples_reb1 < 2048
+                            && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
+                        {
+                            samples_reb1 += 1;
+                        }
+                        if samples_reb2 < 2048
+                            && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
+                        {
+                            samples_reb2 += 1;
+                        }
+                    }
+                    self.samples_low = samples_low;
+                    self.samples_reb1 = samples_reb1;
+                    self.samples_reb2 = samples_reb2;
+                    self.samples_active = samples_active;
                 }
+            } else if self.samples_active >= 2048
+                && self.samples_reb1 >= 2048
+                && self.samples_reb2 >= 2048
+            {
+                let mut block_or = self.or_mask;
+                let mut samples_low = self.samples_low;
+                let bitmap = &mut self.bitmap_global;
                 for &q in samples {
-                    let a = (q as i64).unsigned_abs().min(GRID_MAX as u64) as u32;
+                    let raw_a = q.unsigned_abs();
+                    block_or |= raw_a;
+                    let a = raw_a.min(GRID_MAX_U32);
                     if a != 0 {
-                        self.bitmap_global.set(a as usize);
-                        if self.samples_active < 2048 {
-                            self.samples_active += 1;
+                        bitmap.set(a as usize);
+                    }
+                    if a.wrapping_sub(low_base) <= low_span {
+                        samples_low += 1;
+                    }
+                }
+                self.or_mask = block_or;
+                self.samples_low = samples_low;
+            } else {
+                let mut block_or = self.or_mask;
+                let mut samples_low = self.samples_low;
+                let mut samples_reb1 = self.samples_reb1;
+                let mut samples_reb2 = self.samples_reb2;
+                let mut samples_active = self.samples_active;
+                let bitmap = &mut self.bitmap_global;
+                for &q in samples {
+                    let raw_a = q.unsigned_abs();
+                    block_or |= raw_a;
+                    let a = raw_a.min(GRID_MAX_U32);
+                    if a != 0 {
+                        bitmap.set(a as usize);
+                        if samples_active < 2048 {
+                            samples_active += 1;
                         }
                     }
                     if a.wrapping_sub(low_base) <= low_span {
-                        self.samples_low += 1;
+                        samples_low += 1;
                     }
-                    if self.samples_reb1 < 2048
+                    if samples_reb1 < 2048
                         && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
                     {
-                        self.samples_reb1 += 1;
+                        samples_reb1 += 1;
                     }
-                    if self.samples_reb2 < 2048
+                    if samples_reb2 < 2048
                         && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
                     {
-                        self.samples_reb2 += 1;
+                        samples_reb2 += 1;
                     }
                 }
+                self.or_mask = block_or;
+                self.samples_low = samples_low;
+                self.samples_reb1 = samples_reb1;
+                self.samples_reb2 = samples_reb2;
+                self.samples_active = samples_active;
             }
 
             if self.sr >= 176_400 {
@@ -959,63 +1139,118 @@ impl ForensicBitsAccumulator {
             }
         } else {
             // 32-bit integer container
-            let mut block_or_q: u32 = 0;
-            let mut block_or_abs: u32 = 0;
-            for &q in samples {
-                block_or_q |= q as u32;
-                let a = (((q as i64).unsigned_abs() >> 8).min(GRID_MAX as u64)) as u32;
-                block_or_abs |= a;
-            }
-            self.or_mask |= block_or_q;
-
-            if self.hi16_only && (block_or_abs & 0xFF) == 0 {
-                let hi16 = self.bitmap_hi16.as_mut().unwrap();
+            const GRID_MAX_U32: u32 = GRID_MAX as u32;
+            if self.hi16_only {
+                let mut block_or_q: u32 = 0;
+                let mut block_or_abs: u32 = 0;
                 for &q in samples {
-                    let a = (((q as i64).unsigned_abs() >> 8).min(GRID_MAX as u64)) as u32;
-                    hi16.set((a >> 8) as usize);
-                    if a.wrapping_sub(low_base) <= low_span {
-                        self.samples_low += 1;
-                    }
-                    if self.samples_reb1 < 2048
-                        && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
-                    {
-                        self.samples_reb1 += 1;
-                    }
-                    if self.samples_reb2 < 2048
-                        && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
-                    {
-                        self.samples_reb2 += 1;
-                    }
-                    if self.samples_active < 2048 && a != 0 {
-                        self.samples_active += 1;
-                    }
+                    block_or_q |= q as u32;
+                    let a = (q.unsigned_abs() >> 8).min(GRID_MAX_U32);
+                    block_or_abs |= a;
                 }
-            } else {
-                if self.hi16_only {
-                    self.flush_hi16();
-                }
-                for &q in samples {
-                    let a = (((q as i64).unsigned_abs() >> 8).min(GRID_MAX as u64)) as u32;
-                    if a != 0 {
-                        self.bitmap_global.set(a as usize);
-                        if self.samples_active < 2048 {
+                self.or_mask |= block_or_q;
+                if (block_or_abs & 0xFF) == 0 {
+                    let hi16 = self.bitmap_hi16.as_mut().unwrap();
+                    for &q in samples {
+                        let a = (q.unsigned_abs() >> 8).min(GRID_MAX_U32);
+                        hi16.set((a >> 8) as usize);
+                        if a.wrapping_sub(low_base) <= low_span {
+                            self.samples_low += 1;
+                        }
+                        if self.samples_reb1 < 2048
+                            && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
+                        {
+                            self.samples_reb1 += 1;
+                        }
+                        if self.samples_reb2 < 2048
+                            && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
+                        {
+                            self.samples_reb2 += 1;
+                        }
+                        if self.samples_active < 2048 && a != 0 {
                             self.samples_active += 1;
                         }
                     }
-                    if a.wrapping_sub(low_base) <= low_span {
-                        self.samples_low += 1;
-                    }
-                    if self.samples_reb1 < 2048
-                        && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
-                    {
-                        self.samples_reb1 += 1;
-                    }
-                    if self.samples_reb2 < 2048
-                        && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
-                    {
-                        self.samples_reb2 += 1;
+                } else {
+                    self.flush_hi16();
+                    let bitmap = &mut self.bitmap_global;
+                    for &q in samples {
+                        let a = (q.unsigned_abs() >> 8).min(GRID_MAX_U32);
+                        if a != 0 {
+                            bitmap.set(a as usize);
+                            if self.samples_active < 2048 {
+                                self.samples_active += 1;
+                            }
+                        }
+                        if a.wrapping_sub(low_base) <= low_span {
+                            self.samples_low += 1;
+                        }
+                        if self.samples_reb1 < 2048
+                            && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
+                        {
+                            self.samples_reb1 += 1;
+                        }
+                        if self.samples_reb2 < 2048
+                            && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
+                        {
+                            self.samples_reb2 += 1;
+                        }
                     }
                 }
+            } else if self.samples_active >= 2048
+                && self.samples_reb1 >= 2048
+                && self.samples_reb2 >= 2048
+            {
+                let mut block_or_q = self.or_mask;
+                let mut samples_low = self.samples_low;
+                let bitmap = &mut self.bitmap_global;
+                for &q in samples {
+                    block_or_q |= q as u32;
+                    let a = (q.unsigned_abs() >> 8).min(GRID_MAX_U32);
+                    if a != 0 {
+                        bitmap.set(a as usize);
+                    }
+                    if a.wrapping_sub(low_base) <= low_span {
+                        samples_low += 1;
+                    }
+                }
+                self.or_mask = block_or_q;
+                self.samples_low = samples_low;
+            } else {
+                let mut block_or_q = self.or_mask;
+                let mut samples_low = self.samples_low;
+                let mut samples_reb1 = self.samples_reb1;
+                let mut samples_reb2 = self.samples_reb2;
+                let mut samples_active = self.samples_active;
+                let bitmap = &mut self.bitmap_global;
+                for &q in samples {
+                    block_or_q |= q as u32;
+                    let a = (q.unsigned_abs() >> 8).min(GRID_MAX_U32);
+                    if a != 0 {
+                        bitmap.set(a as usize);
+                        if samples_active < 2048 {
+                            samples_active += 1;
+                        }
+                    }
+                    if a.wrapping_sub(low_base) <= low_span {
+                        samples_low += 1;
+                    }
+                    if samples_reb1 < 2048
+                        && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
+                    {
+                        samples_reb1 += 1;
+                    }
+                    if samples_reb2 < 2048
+                        && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
+                    {
+                        samples_reb2 += 1;
+                    }
+                }
+                self.or_mask = block_or_q;
+                self.samples_low = samples_low;
+                self.samples_reb1 = samples_reb1;
+                self.samples_reb2 = samples_reb2;
+                self.samples_active = samples_active;
             }
         }
     }

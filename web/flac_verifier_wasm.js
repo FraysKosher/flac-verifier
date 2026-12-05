@@ -74,15 +74,20 @@ export async function loadFlacVerifierWasm(source) {
   const ex = instance.exports;
   const mem = () => new Uint8Array(ex.memory.buffer);
 
-  const readResultBytes = () => {
+  const withResultView = (fn) => {
     const ptr = ex.fv_result_ptr() >>> 0;
     const len = ex.fv_result_len() >>> 0;
-    // Copy out before clearing WASM linear memory buffer.
-    const copy = new Uint8Array(len);
-    if (len > 0) copy.set(mem().subarray(ptr, ptr + len));
-    ex.fv_result_clear();
-    return copy;
+    try {
+      return fn(ptr, len);
+    } finally {
+      ex.fv_result_clear();
+    }
   };
+
+  const readResultJson = () => withResultView((ptr, len) => {
+    const text = len > 0 ? textDecoder.decode(mem().subarray(ptr, ptr + len)) : '{}';
+    return JSON.parse(text);
+  });
 
   const withBuffer = (bytes, fn) => {
     const len = bytes.byteLength >>> 0;
@@ -118,8 +123,79 @@ export async function loadFlacVerifierWasm(source) {
       return withBuffer(u8, (dataPtr, dataLen) =>
         withBuffer(nameBytes, (namePtr, nameLen) => {
           ex.fv_analyze_flac(dataPtr, dataLen, namePtr, nameLen, modeCode, secVal);
-          const out = readResultBytes();
-          return JSON.parse(textDecoder.decode(out));
+          return readResultJson();
+        }),
+      );
+    },
+
+    /**
+     * Runs full Engine 17.6 forensic analysis AND computes the `[height, width]`
+     * uint8 dBFS spectrogram grid in a single FLAC decode pass and single JS->WASM copy.
+     */
+    analyzeFlacAndSpectrogram(
+      flacBytes,
+      filename = 'track.flac',
+      { mode = 'full', seconds = 0, width = 720, height = 320 } = {},
+    ) {
+      const u8 = flacBytes instanceof Uint8Array ? flacBytes : new Uint8Array(flacBytes);
+      const nameBytes = textEncoder.encode(String(filename || 'track.flac'));
+      const modeCode = MODE_CODES[String(mode || 'full').toLowerCase()] ?? 0;
+      const secVal = Number.isFinite(seconds) && seconds > 0 ? Number(seconds) : 0;
+
+      return withBuffer(u8, (dataPtr, dataLen) =>
+        withBuffer(nameBytes, (namePtr, nameLen) => {
+          ex.fv_analyze_and_spectrogram(
+            dataPtr,
+            dataLen,
+            namePtr,
+            nameLen,
+            modeCode,
+            secVal,
+            width >>> 0,
+            height >>> 0,
+          );
+          return withResultView((ptr, len) => {
+            if (len < 8) {
+              throw new Error('Unexpected empty combined analysis response from WASM');
+            }
+            const u8mem = mem();
+            const dv = new DataView(ex.memory.buffer, ptr, len);
+            const jsonLen = dv.getUint32(0, true);
+            const specStatus = dv.getUint32(4, true);
+            if (8 + jsonLen > len) {
+              throw new Error('Truncated combined analysis JSON response from WASM');
+            }
+            const result = JSON.parse(
+              textDecoder.decode(u8mem.subarray(ptr + 8, ptr + 8 + jsonLen)),
+            );
+            let spec = null;
+            if (specStatus === 1) {
+              const specOff = 8 + jsonLen;
+              if (specOff + 28 <= len) {
+                const w = dv.getUint32(specOff, true);
+                const h = dv.getUint32(specOff + 4, true);
+                const sampleRate = dv.getUint32(specOff + 8, true);
+                const durationS = dv.getFloat64(specOff + 12, true);
+                const minDb = dv.getFloat32(specOff + 20, true);
+                const maxDb = dv.getFloat32(specOff + 24, true);
+                const pixStart = ptr + specOff + 28;
+                const pixLen = len - (specOff + 28);
+                const pixels = new Uint8Array(pixLen);
+                if (pixLen > 0) pixels.set(u8mem.subarray(pixStart, pixStart + pixLen));
+                spec = {
+                  width: w,
+                  height: h,
+                  sampleRate,
+                  nyquistHz: sampleRate / 2.0,
+                  durationS,
+                  minDb,
+                  maxDb,
+                  gridBytes: pixels,
+                };
+              }
+            }
+            return { result, spec };
+          });
         }),
       );
     },
@@ -132,8 +208,7 @@ export async function loadFlacVerifierWasm(source) {
       const payload = textEncoder.encode(JSON.stringify(tracks || []));
       return withBuffer(payload, (ptr, len) => {
         ex.fv_apply_album_coherence(ptr, len);
-        const out = readResultBytes();
-        return JSON.parse(textDecoder.decode(out));
+        return readResultJson();
       });
     },
 
@@ -144,33 +219,40 @@ export async function loadFlacVerifierWasm(source) {
       const u8 = flacBytes instanceof Uint8Array ? flacBytes : new Uint8Array(flacBytes);
       return withBuffer(u8, (dataPtr, dataLen) => {
         ex.fv_spectrogram_grid(dataPtr, dataLen, width >>> 0, height >>> 0);
-        const out = readResultBytes();
-        if (out.byteLength < 16) {
-          throw new Error('Unexpected empty spectrogram response from WASM');
-        }
-        const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
-        const status = dv.getUint32(12, true);
-        if (status !== 1) {
-          const errMsg = textDecoder.decode(out.subarray(16));
-          throw new Error(errMsg || 'Spectrogram decode failed');
-        }
-        const w = dv.getUint32(0, true);
-        const h = dv.getUint32(4, true);
-        const sampleRate = dv.getUint32(8, true);
-        const durationS = dv.getFloat64(16, true);
-        const minDb = dv.getFloat32(24, true);
-        const maxDb = dv.getFloat32(28, true);
-        const pixels = out.slice(32);
-        return {
-          width: w,
-          height: h,
-          sampleRate,
-          nyquistHz: sampleRate / 2.0,
-          durationS,
-          minDb,
-          maxDb,
-          gridBytes: pixels,
-        };
+        return withResultView((ptr, len) => {
+          if (len < 16) {
+            throw new Error('Unexpected empty spectrogram response from WASM');
+          }
+          const u8mem = mem();
+          const dv = new DataView(ex.memory.buffer, ptr, len);
+          const status = dv.getUint32(12, true);
+          if (status !== 1) {
+            const errMsg = textDecoder.decode(u8mem.subarray(ptr + 16, ptr + len));
+            throw new Error(errMsg || 'Spectrogram decode failed');
+          }
+          if (len < 32) {
+            throw new Error('Truncated spectrogram header from WASM');
+          }
+          const w = dv.getUint32(0, true);
+          const h = dv.getUint32(4, true);
+          const sampleRate = dv.getUint32(8, true);
+          const durationS = dv.getFloat64(16, true);
+          const minDb = dv.getFloat32(24, true);
+          const maxDb = dv.getFloat32(28, true);
+          const pixLen = len - 32;
+          const pixels = new Uint8Array(pixLen);
+          if (pixLen > 0) pixels.set(u8mem.subarray(ptr + 32, ptr + len));
+          return {
+            width: w,
+            height: h,
+            sampleRate,
+            nyquistHz: sampleRate / 2.0,
+            durationS,
+            minDb,
+            maxDb,
+            gridBytes: pixels,
+          };
+        });
       });
     },
 
@@ -182,8 +264,7 @@ export async function loadFlacVerifierWasm(source) {
       const payload = textEncoder.encode(JSON.stringify(request || {}));
       return withBuffer(payload, (ptr, len) => {
         ex.fv_build_diagnostic_json(ptr, len);
-        const out = readResultBytes();
-        return JSON.parse(textDecoder.decode(out));
+        return readResultJson();
       });
     },
   };

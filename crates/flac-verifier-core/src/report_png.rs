@@ -614,14 +614,27 @@ pub fn render_spectrogram_rgb(
 
 // ─── Minimal pure-Rust PNG encoder (RGB24 + Sub filter + zlib IDAT) ──────────
 
+const CRC32_IEEE_TABLE: [u32; 256] = {
+    let mut tbl = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut b = 0;
+        while b < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            b += 1;
+        }
+        tbl[i] = crc;
+        i += 1;
+    }
+    tbl
+};
+
 fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = CRC32_IEEE_TABLE[((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -753,6 +766,7 @@ mod tests {
 
     #[test]
     fn magma_lut_endpoints_and_png_encoding_are_valid() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
         let lut = build_magma_lut();
         assert_eq!(lut[0], [8, 8, 14]);
         assert_eq!(lut[255], [252, 238, 176]);

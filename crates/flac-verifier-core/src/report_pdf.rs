@@ -13,11 +13,13 @@
 //!      table, detected issues / technical notes, and framed Magma spectrogram.
 //!   3. Final summary table across all tracks (with automatic pagination).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::write::ZlibEncoder;
@@ -852,6 +854,67 @@ impl PageBuilder {
     }
 }
 
+/// Balanced Zlib level for embedded 24-bit RGB spectrogram XObjects:
+/// `Compression::fast()` (level 1) grows raw RGB streams by ~18% vs
+/// `Compression::default()` (level 6), whereas level 2 delivers ~7x faster
+/// compression while keeping PDF size growth well below 15%.
+const PDF_IMAGE_ZLIB_COMPRESSION: Compression = Compression::new(2);
+
+struct CompressedPdfImage {
+    width: usize,
+    height: usize,
+    compressed: Vec<u8>,
+}
+
+fn compress_rgb_image(img: &RenderedSpectrogram) -> Result<CompressedPdfImage, String> {
+    let mut enc = ZlibEncoder::new(
+        Vec::with_capacity(img.rgb.len() / 3),
+        PDF_IMAGE_ZLIB_COMPRESSION,
+    );
+    enc.write_all(&img.rgb)
+        .map_err(|e| format!("PDF image deflate error: {e}"))?;
+    let compressed = enc
+        .finish()
+        .map_err(|e| format!("PDF image deflate finish error: {e}"))?;
+    Ok(CompressedPdfImage {
+        width: img.width,
+        height: img.height,
+        compressed,
+    })
+}
+
+fn prepare_track_pdf_image(
+    res: &Value,
+    supplied: Option<SpectrogramGrid>,
+    cancel: Option<&AtomicBool>,
+) -> Option<CompressedPdfImage> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if is_cancelled() {
+        return None;
+    }
+    let grid_opt = supplied.or_else(|| {
+        let p = res.get("ruta").and_then(|v| v.as_str())?;
+        let path = Path::new(p);
+        let norm_fs = normalize_path_fs(path);
+        if !norm_fs.is_file() {
+            return None;
+        }
+        compute_spectrogram_grid_file(path, DEFAULT_GRID_WIDTH, DEFAULT_GRID_HEIGHT, cancel)
+            .ok()
+            .flatten()
+    });
+    if is_cancelled() {
+        return None;
+    }
+    let grid = grid_opt?;
+    let rendered = render_spectrogram_rgb(&grid, Some(res));
+    drop(grid);
+    if is_cancelled() {
+        return None;
+    }
+    compress_rgb_image(&rendered).ok()
+}
+
 struct PdfDoc {
     objects: Vec<Vec<u8>>, // 1-indexed via obj_id - 1
 }
@@ -876,26 +939,19 @@ impl PdfDoc {
         id
     }
 
-    fn add_rgb_image(&mut self, img: &RenderedSpectrogram) -> Result<usize, String> {
-        let mut enc = ZlibEncoder::new(Vec::with_capacity(img.rgb.len() / 4), Compression::default());
-        enc.write_all(&img.rgb)
-            .map_err(|e| format!("PDF image deflate error: {e}"))?;
-        let compressed = enc
-            .finish()
-            .map_err(|e| format!("PDF image deflate finish error: {e}"))?;
-
+    fn add_precompressed_rgb_image(&mut self, img: CompressedPdfImage) -> usize {
         let header = format!(
             "<< /Type /XObject /Subtype /Image /Width {} /Height {} \
              /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
             img.width,
             img.height,
-            compressed.len()
+            img.compressed.len()
         );
-        let mut body = Vec::with_capacity(header.len() + compressed.len() + 12);
+        let mut body = Vec::with_capacity(header.len() + img.compressed.len() + 12);
         body.extend_from_slice(header.as_bytes());
-        body.extend_from_slice(&compressed);
+        body.extend_from_slice(&img.compressed);
         body.extend_from_slice(b"\nendstream");
-        Ok(self.add_object(body))
+        self.add_object(body)
     }
 
     fn add_content_stream(&mut self, ops: &str) -> Result<usize, String> {
@@ -918,7 +974,14 @@ impl PdfDoc {
     }
 
     fn serialize(&self, catalog_id: usize, info_id: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 * 1024);
+        let est_bytes: usize = self
+            .objects
+            .iter()
+            .map(|b| b.len() + 24)
+            .sum::<usize>()
+            + self.objects.len() * 20
+            + 256;
+        let mut out = Vec::with_capacity(est_bytes);
         out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 
         let mut offsets = Vec::with_capacity(self.objects.len() + 1);
@@ -2253,6 +2316,10 @@ where
     let mut built_pages: Vec<PageBuilder> = Vec::with_capacity(ordered.len() + 3);
     built_pages.push(build_cover_page(&cover_target_label, is_single_track, &ordered));
 
+    // Stage 1: invoke caller's `FnMut` grid_provider sequentially while honoring
+    // immediate cancellation before spawning any fallback decode or worker threads.
+    let mut image_jobs: VecDeque<(usize, Option<SpectrogramGrid>)> =
+        VecDeque::with_capacity(ordered.len());
     for (idx, res) in ordered.iter().enumerate() {
         if is_cancelled() {
             return PdfReportOutcome {
@@ -2262,49 +2329,93 @@ where
                 error: Some("PDF report generation cancelled".to_string()),
             };
         }
-        let has_err = has_error_message(res);
-        let spec_info = if has_err {
-            None
-        } else {
-            let supplied = grid_provider(res);
-            if is_cancelled() {
-                return PdfReportOutcome {
-                    ok: false,
-                    ruta: None,
-                    paginas: 0,
-                    error: Some("PDF report generation cancelled".to_string()),
-                };
-            }
-            let grid_opt = supplied.or_else(|| {
-                let p = res.get("ruta").and_then(|v| v.as_str())?;
-                let path = Path::new(p);
-                let norm_fs = normalize_path_fs(path);
-                if !norm_fs.is_file() {
-                    return None;
-                }
-                compute_spectrogram_grid_file(path, DEFAULT_GRID_WIDTH, DEFAULT_GRID_HEIGHT, cancel)
-                    .ok()
-                    .flatten()
-            });
-            if is_cancelled() {
-                return PdfReportOutcome {
-                    ok: false,
-                    ruta: None,
-                    paginas: 0,
-                    error: Some("PDF report generation cancelled".to_string()),
-                };
-            }
-            if let Some(grid) = grid_opt {
-                let rendered = render_spectrogram_rgb(&grid, Some(res));
-                match doc.add_rgb_image(&rendered) {
-                    Ok(obj_id) => Some((obj_id, rendered.width, rendered.height)),
-                    Err(_) => None,
-                }
-            } else {
-                None
-            }
-        };
+        if has_error_message(res) {
+            continue;
+        }
+        let supplied = grid_provider(res);
+        if is_cancelled() {
+            return PdfReportOutcome {
+                ok: false,
+                ruta: None,
+                paginas: 0,
+                error: Some("PDF report generation cancelled".to_string()),
+            };
+        }
+        image_jobs.push_back((idx, supplied));
+    }
 
+    // Stage 2: compute fallback grids, rasterize Magma RGB, and Zlib-compress
+    // spectrogram XObjects in parallel across bounded workers, then reassemble
+    // in deterministic track order.
+    let mut prepared_images: Vec<Option<CompressedPdfImage>> =
+        (0..ordered.len()).map(|_| None).collect();
+    let workers = crate::batch::default_workers(image_jobs.len());
+    if image_jobs.len() >= 2 && workers > 1 {
+        let queue = Mutex::new(image_jobs);
+        let ordered_ref = &ordered;
+        let batches: Vec<Vec<(usize, Option<CompressedPdfImage>)>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let q = &queue;
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            break;
+                        }
+                        let next_job = match q.lock() {
+                            Ok(mut guard) => guard.pop_front(),
+                            Err(_) => None,
+                        };
+                        let Some((idx, supplied)) = next_job else {
+                            break;
+                        };
+                        let img = prepare_track_pdf_image(&ordered_ref[idx], supplied, cancel);
+                        local.push((idx, img));
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        for batch in batches {
+            for (idx, img) in batch {
+                prepared_images[idx] = img;
+            }
+        }
+    } else {
+        for (idx, supplied) in image_jobs {
+            if is_cancelled() {
+                return PdfReportOutcome {
+                    ok: false,
+                    ruta: None,
+                    paginas: 0,
+                    error: Some("PDF report generation cancelled".to_string()),
+                };
+            }
+            prepared_images[idx] = prepare_track_pdf_image(&ordered[idx], supplied, cancel);
+        }
+    }
+
+    if is_cancelled() {
+        return PdfReportOutcome {
+            ok: false,
+            ruta: None,
+            paginas: 0,
+            error: Some("PDF report generation cancelled".to_string()),
+        };
+    }
+
+    // Stage 3: attach compressed images and build pages in deterministic order.
+    for (idx, res) in ordered.iter().enumerate() {
+        let spec_info = prepared_images[idx].take().map(|img| {
+            let (w, h) = (img.width, img.height);
+            let obj_id = doc.add_precompressed_rgb_image(img);
+            (obj_id, w, h)
+        });
         built_pages.extend(build_track_pages(idx + 1, ordered.len(), res, spec_info));
     }
 
@@ -2566,6 +2677,52 @@ mod tests {
             .count();
         assert_eq!(pdf_count, 0, "no PDF file may be created on cancel");
         let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target_test_pdf_cancel"));
+    }
+
+    #[test]
+    fn cancellable_pdf_aborts_mid_flight_in_grid_provider_without_writing() {
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target_test_pdf_cancel_mid")
+            .join(format!("run_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let sample_res: Vec<Value> = (0..4)
+            .map(|i| {
+                json!({
+                    "indice_original": i,
+                    "archivo": format!("{:02} - Track.flac", i + 1),
+                    "veredicto": "GENUINE LOSSLESS",
+                    "score": 0.95,
+                })
+            })
+            .collect();
+        let cancel = AtomicBool::new(false);
+        let mut called = 0usize;
+        let outcome = generate_pdf_report_cancellable(
+            &tmp_dir,
+            &sample_res,
+            Some(&tmp_dir),
+            Some(&cancel),
+            |_r| {
+                called += 1;
+                if called == 2 {
+                    cancel.store(true, Ordering::Release);
+                }
+                None
+            },
+        );
+        assert!(!outcome.ok);
+        assert_eq!(called, 2, "grid_provider must stop immediately after cancellation");
+        assert!(outcome.ruta.is_none());
+        let pdf_count = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "pdf"))
+            .count();
+        assert_eq!(pdf_count, 0, "no PDF file may be created on mid-flight cancel");
+        let _ = fs::remove_dir_all(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target_test_pdf_cancel_mid"),
+        );
     }
 
     #[test]

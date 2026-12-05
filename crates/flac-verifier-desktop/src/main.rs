@@ -236,31 +236,44 @@ fn fv_get_albums(
     let all_for_pills = state
         .db
         .query_albums(root_id, "all", &search_s, &eff_sort, eff_desc);
-    let ok_c = all_for_pills
-        .iter()
-        .filter(|a| {
-            a.get("flagged_count").and_then(|v| v.as_i64()).unwrap_or(0) == 0
-                && a.get("suspicious_count").and_then(|v| v.as_i64()).unwrap_or(0) == 0
-        })
-        .count();
-    let warn_c = all_for_pills
-        .iter()
-        .filter(|a| {
-            a.get("flagged_count").and_then(|v| v.as_i64()).unwrap_or(0) == 0
-                && a.get("suspicious_count").and_then(|v| v.as_i64()).unwrap_or(0) > 0
-        })
-        .count();
-    let bad_c = all_for_pills
-        .iter()
-        .filter(|a| a.get("flagged_count").and_then(|v| v.as_i64()).unwrap_or(0) > 0)
-        .count();
+    let mut ok_c = 0usize;
+    let mut warn_c = 0usize;
+    let mut bad_c = 0usize;
+    for a in &all_for_pills {
+        let flagged = a.get("flagged_count").and_then(|v| v.as_i64()).unwrap_or(0);
+        let suspicious = a
+            .get("suspicious_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if flagged > 0 {
+            bad_c += 1;
+        } else if suspicious > 0 {
+            warn_c += 1;
+        } else {
+            ok_c += 1;
+        }
+    }
 
-    let albums = if pill == "all" {
-        all_for_pills
-    } else {
-        state
-            .db
-            .query_albums(root_id, &pill, &search_s, &eff_sort, eff_desc)
+    let albums = match pill.as_str() {
+        "ok" => all_for_pills
+            .into_iter()
+            .filter(|a| {
+                a.get("flagged_count").and_then(|v| v.as_i64()).unwrap_or(0) == 0
+                    && a.get("suspicious_count").and_then(|v| v.as_i64()).unwrap_or(0) == 0
+            })
+            .collect(),
+        "warn" => all_for_pills
+            .into_iter()
+            .filter(|a| {
+                a.get("flagged_count").and_then(|v| v.as_i64()).unwrap_or(0) == 0
+                    && a.get("suspicious_count").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+            })
+            .collect(),
+        "bad" => all_for_pills
+            .into_iter()
+            .filter(|a| a.get("flagged_count").and_then(|v| v.as_i64()).unwrap_or(0) > 0)
+            .collect(),
+        _ => all_for_pills,
     };
     json!({
         "ok": true,
@@ -338,39 +351,20 @@ fn fv_get_tracks(
     offset: Option<i64>,
 ) -> Value {
     let pill = verdict_pill.unwrap_or_else(|| "all".to_string());
-    let all_rows = state.db.query_tracks(&TrackQuery {
+    let (tracks, total, pill_counts) = state.db.query_tracks_with_pills(&TrackQuery {
         album_id: None,
         root_id,
         view: view.unwrap_or_else(|| "all".into()),
-        verdict_pill: "all".into(),
+        verdict_pill: pill,
         search: search.unwrap_or_default(),
         sort_by: sort_by.unwrap_or_else(|| "num".into()),
         sort_desc: sort_desc.unwrap_or(false),
-        limit: None,
-        offset: 0,
+        limit: limit.map(|l| l.max(1)),
+        offset: offset.unwrap_or(0).max(0),
     });
-    let pill_counts = count_verdict_pills(&all_rows);
-    let mut filtered: Vec<Value> = if pill == "all" {
-        all_rows
-    } else {
-        all_rows
-            .into_iter()
-            .filter(|t| t.get("verdict_class").and_then(|v| v.as_str()) == Some(pill.as_str()))
-            .collect()
-    };
-    let total = filtered.len();
-    if let Some(lim) = limit {
-        let start = offset.unwrap_or(0).max(0) as usize;
-        let end = (start + lim.max(1) as usize).min(filtered.len());
-        filtered = if start < filtered.len() {
-            filtered[start..end].to_vec()
-        } else {
-            Vec::new()
-        };
-    }
     json!({
         "ok": true,
-        "tracks": filtered,
+        "tracks": tracks,
         "total": total,
         "pill_counts": pill_counts,
     })

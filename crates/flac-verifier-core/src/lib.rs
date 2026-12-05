@@ -29,6 +29,8 @@ pub mod verdict;
 
 use std::io::{Cursor, Read, Seek};
 #[cfg(not(target_arch = "wasm32"))]
+use std::io::{BufReader, SeekFrom};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -42,8 +44,6 @@ use crate::flac_io::{
     parse_flac_header_reader, stream_flac_blocks_reader_cancellable, verify_signature_reader,
     FlacIoError, ParsedFlacHeader,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use crate::flac_io::{parse_flac_header, stream_flac_blocks, verify_signature};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::{BitDepthReport, Phase1TrackResult};
 use crate::model::{ForensicBitsReport, Md5Status};
@@ -82,15 +82,30 @@ fn make_error(
 /// Runs the complete Phase 1 single-pass streaming analysis on one FLAC file.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
-    if !verify_signature(path) {
+    let norm = flac_io::normalize_path_fs(path);
+    let file = match flac_io::retry_io(|| std::fs::File::open(&norm)) {
+        Ok(f) => f,
+        Err(_) => {
+            return make_error(
+                path,
+                "file is not a valid FLAC (missing fLaC signature)",
+                None,
+            );
+        }
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    if !verify_signature_reader(&mut reader) {
         return make_error(
             path,
             "file is not a valid FLAC (missing fLaC signature)",
             None,
         );
     }
+    if reader.seek(SeekFrom::Start(0)).is_err() {
+        return make_error(path, "invalid FLAC metadata: seek failed", None);
+    }
 
-    let header = match parse_flac_header(path) {
+    let header = match parse_flac_header_reader(&mut reader) {
         Ok(h) => h,
         Err(msg) => {
             let meta = model::FlacMetadata::invalid(Some(msg.clone()));
@@ -115,29 +130,34 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
         None
     };
 
-    let mut peak_abs_int: i64 = 0;
+    let mut peak_abs_int: u32 = 0;
 
-    let stream_res = stream_flac_blocks(path, &header, |slab, n_frames, offset| {
-        let mut block_max_abs: i64 = 0;
-        for &s in slab {
-            let a = (s as i64).abs();
-            if a > block_max_abs {
-                block_max_abs = a;
+    let stream_res = stream_flac_blocks_reader_cancellable(
+        reader,
+        &header,
+        None,
+        |slab, n_frames, offset| {
+            let mut block_max_abs: u32 = 0;
+            for &s in slab {
+                let a = s.unsigned_abs();
+                if a > block_max_abs {
+                    block_max_abs = a;
+                }
             }
-        }
-        if block_max_abs > peak_abs_int {
-            peak_abs_int = block_max_abs;
-        }
+            if block_max_abs > peak_abs_int {
+                peak_abs_int = block_max_abs;
+            }
 
-        md5_acc.add_interleaved_i32(slab);
-        ar_acc.add_interleaved_i32(slab);
-        clip_acc.add_interleaved_i32(slab, block_max_abs);
-        dr_acc.add_interleaved_i32(slab);
-        bdi_acc.add_block_i32(slab, n_frames, offset);
-        if let Some(ref mut f_acc) = forensic_acc {
-            f_acc.add_interleaved_i32(slab);
-        }
-    });
+            md5_acc.add_interleaved_i32(slab);
+            ar_acc.add_interleaved_i32(slab);
+            clip_acc.add_interleaved_i32(slab, block_max_abs as i64);
+            dr_acc.add_interleaved_i32(slab);
+            bdi_acc.add_block_i32(slab, n_frames, offset);
+            if let Some(ref mut f_acc) = forensic_acc {
+                f_acc.add_interleaved_i32(slab);
+            }
+        },
+    );
 
     if let Err(err) = stream_res {
         return make_error(path, err.to_string(), Some(meta));
@@ -215,6 +235,7 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
 }
 
 /// Core single-pass forensic analysis shared by both native files and `wasm32` byte buffers.
+#[allow(clippy::too_many_arguments)]
 fn analyze_stream_metrics<R: Read + Seek>(
     reader: R,
     header: &ParsedFlacHeader,
@@ -223,6 +244,7 @@ fn analyze_stream_metrics<R: Read + Seek>(
     mode: SpectralMode,
     seconds: Option<f64>,
     cancel: Option<&AtomicBool>,
+    mut grid_acc: Option<&mut spectrogram::FullTrackSpectrogramAccumulator>,
 ) -> Value {
     let meta = header.to_metadata();
     let bits = header.bits_per_sample;
@@ -241,12 +263,12 @@ fn analyze_stream_metrics<R: Read + Seek>(
         None
     };
     let mut spec_acc = SpectralAccumulator::new(sr, channels, bits, mode, seconds);
-    let mut peak_abs_int: i64 = 0;
+    let mut peak_abs_int: u32 = 0;
 
     let stream_res = stream_flac_blocks_reader_cancellable(reader, header, cancel, |slab, n_frames, offset| {
-        let mut block_max_abs: i64 = 0;
+        let mut block_max_abs: u32 = 0;
         for &s in slab {
-            let a = (s as i64).abs();
+            let a = s.unsigned_abs();
             if a > block_max_abs {
                 block_max_abs = a;
             }
@@ -256,13 +278,16 @@ fn analyze_stream_metrics<R: Read + Seek>(
         }
         md5_acc.add_interleaved_i32(slab);
         ar_acc.add_interleaved_i32(slab);
-        clip_acc.add_interleaved_i32(slab, block_max_abs);
+        clip_acc.add_interleaved_i32(slab, block_max_abs as i64);
         dr_acc.add_interleaved_i32(slab);
         bdi_acc.add_block_i32(slab, n_frames, offset);
         if let Some(ref mut f_acc) = forensic_acc {
             f_acc.add_interleaved_i32(slab);
         }
         spec_acc.add_interleaved_i32(slab, n_frames, offset);
+        if let Some(ref mut g_acc) = grid_acc {
+            g_acc.add_interleaved_i32(slab, n_frames);
+        }
     });
 
     if let Err(err) = stream_res {
@@ -380,14 +405,33 @@ pub fn analyze_file_phase3a_cancellable(
         .unwrap_or_default();
     let path_str = path.to_string_lossy().into_owned();
 
-    if !verify_signature(path) {
+    let norm = flac_io::normalize_path_fs(path);
+    let file = match flac_io::retry_io(|| std::fs::File::open(&norm)) {
+        Ok(f) => f,
+        Err(_) => {
+            return json!({
+                "archivo": filename,
+                "ruta": path_str,
+                "error": "Not a valid FLAC signature",
+            });
+        }
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    if !verify_signature_reader(&mut reader) {
         return json!({
             "archivo": filename,
             "ruta": path_str,
             "error": "Not a valid FLAC signature",
         });
     }
-    let header = match parse_flac_header(path) {
+    if let Err(err) = reader.seek(SeekFrom::Start(0)) {
+        return json!({
+            "archivo": filename,
+            "ruta": path_str,
+            "error": format!("Could not read FLAC metadata (I/O error: {err})"),
+        });
+    }
+    let header = match parse_flac_header_reader(&mut reader) {
         Ok(h) => h,
         Err(msg) => {
             return json!({
@@ -397,19 +441,9 @@ pub fn analyze_file_phase3a_cancellable(
             });
         }
     };
-    let norm = flac_io::normalize_path_fs(path);
-    let file = match flac_io::retry_io(|| std::fs::File::open(&norm)) {
-        Ok(f) => f,
-        Err(err) => {
-            return json!({
-                "archivo": filename,
-                "ruta": path_str,
-                "meta": header.to_metadata(),
-                "error": format!("Could not decode the audio (I/O error: {err})"),
-            });
-        }
-    };
-    analyze_stream_metrics(file, &header, &filename, &path_str, mode, seconds, cancel)
+    analyze_stream_metrics(
+        reader, &header, &filename, &path_str, mode, seconds, cancel, None,
+    )
 }
 
 /// Runs the complete Engine 17.6 single-pass forensic analysis on one FLAC file on disk.
@@ -472,6 +506,7 @@ pub fn analyze_flac_bytes(
         mode,
         seconds,
         None,
+        None,
     );
     if let Some(obj) = val.as_object_mut() {
         if obj.contains_key("error") {
@@ -481,4 +516,78 @@ pub fn analyze_flac_bytes(
         finalize_track_verdict(obj);
     }
     val
+}
+
+/// Runs the complete Engine 17.6 forensic analysis AND computes a `[height, width]`
+/// uint8 dBFS spectrogram grid over an in-memory FLAC byte slice in a single
+/// streaming FLAC decode pass (eliminating the second decode pass in Web Workers).
+pub fn analyze_flac_bytes_with_spectrogram(
+    bytes: &[u8],
+    filename: &str,
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    width: usize,
+    height: usize,
+) -> (Value, Option<spectrogram::SpectrogramGrid>) {
+    let mut cursor = Cursor::new(bytes);
+    if !verify_signature_reader(&mut cursor) {
+        return (
+            json!({
+                "archivo": filename,
+                "ruta": filename,
+                "error": "Not a valid FLAC signature",
+            }),
+            None,
+        );
+    }
+    cursor.set_position(0);
+    let header = match parse_flac_header_reader(&mut cursor) {
+        Ok(h) => h,
+        Err(msg) => {
+            return (
+                json!({
+                    "archivo": filename,
+                    "ruta": filename,
+                    "error": format!("Could not read FLAC metadata ({msg})"),
+                }),
+                None,
+            );
+        }
+    };
+    let eff_w = if width == 0 {
+        spectrogram::DEFAULT_GRID_WIDTH
+    } else {
+        width
+    };
+    let eff_h = if height == 0 {
+        spectrogram::DEFAULT_GRID_HEIGHT
+    } else {
+        height
+    };
+    let mut grid_acc = spectrogram::FullTrackSpectrogramAccumulator::new(
+        header.sample_rate,
+        header.channels as usize,
+        header.bits_per_sample,
+        eff_w,
+        eff_h,
+        header.total_samples,
+    );
+    let mut val = analyze_stream_metrics(
+        Cursor::new(bytes),
+        &header,
+        filename,
+        filename,
+        mode,
+        seconds,
+        None,
+        Some(&mut grid_acc),
+    );
+    if let Some(obj) = val.as_object_mut() {
+        if obj.contains_key("error") {
+            return (val, None);
+        }
+        obj.remove("pico");
+        finalize_track_verdict(obj);
+    }
+    (val, Some(grid_acc.finalize()))
 }

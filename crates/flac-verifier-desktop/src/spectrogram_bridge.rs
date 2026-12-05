@@ -204,7 +204,7 @@ pub fn write_cached_grid(
     let write_ok = File::create(&tmp).and_then(|mut f| {
         f.write_all(&header)?;
         f.write_all(&compressed)?;
-        f.sync_all()
+        f.flush()
     });
     if write_ok.is_err() {
         let _ = fs::remove_file(&tmp);

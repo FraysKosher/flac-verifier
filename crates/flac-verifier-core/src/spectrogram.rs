@@ -53,8 +53,11 @@ pub struct FullTrackSpectrogramAccumulator {
     scratch: RealFftScratch,
     fft_in: Vec<f32>,
     fft_out: Vec<Complex32>,
+    power_buf: Vec<f32>,
+    rows_buf: Vec<f32>,
     offset: usize,
-    remainder: Vec<f32>,
+    buf_start: usize,
+    work_buf: Vec<f32>,
     fixed_mode: bool,
     grid: Vec<f32>, // [height * width], row-major
     filled: Vec<bool>,
@@ -105,6 +108,8 @@ impl FullTrackSpectrogramAccumulator {
         let scratch = plan.make_scratch();
         let fft_in = vec![0.0_f32; n_fft];
         let fft_out = vec![Complex32::default(); n_bins];
+        let power_buf = vec![0.0_f32; n_bins];
+        let rows_buf = vec![0.0_f32; height];
         let scale_f32 = (1.0 / ((1u64 << bits_per_sample.saturating_sub(1)) as f64)) as f32;
 
         let fixed_mode = total > 0;
@@ -144,8 +149,11 @@ impl FullTrackSpectrogramAccumulator {
             scratch,
             fft_in,
             fft_out,
+            power_buf,
+            rows_buf,
             offset: 0,
-            remainder: Vec::new(),
+            buf_start: 0,
+            work_buf: Vec::new(),
             fixed_mode,
             grid,
             filled,
@@ -157,8 +165,8 @@ impl FullTrackSpectrogramAccumulator {
         }
     }
 
-    fn bin_power_to_rows(&self, power: &[f32]) -> Vec<f32> {
-        let mut rows = vec![0.0_f32; self.height];
+    fn fill_rows_from_power(&mut self) {
+        let power = &self.power_buf;
         if self.use_reduceat {
             for r in 0..self.height {
                 let a = self.bin_edges[r];
@@ -169,116 +177,151 @@ impl FullTrackSpectrogramAccumulator {
                         mx = v;
                     }
                 }
-                rows[r] = mx;
+                self.rows_buf[r] = mx;
             }
         } else {
             let n_bins = power.len();
             if n_bins == 0 {
-                return rows;
+                self.rows_buf.fill(0.0_f32);
+                return;
             }
             for r in 0..self.height {
                 let pos = (r as f64) * ((n_bins - 1) as f64) / ((self.height - 1).max(1) as f64);
                 let lo = (pos.floor() as usize).min(n_bins - 1);
                 let hi = (lo + 1).min(n_bins - 1);
                 let frac = (pos - (lo as f64)) as f32;
-                rows[r] = power[lo] * (1.0 - frac) + power[hi] * frac;
+                self.rows_buf[r] = power[lo] * (1.0 - frac) + power[hi] * frac;
             }
         }
-        rows
     }
 
-    fn column_power(&mut self, slice: &[f32]) -> Vec<f32> {
+    fn compute_column_rows_into_buf(&mut self, rel: usize, end: usize) {
         let n_fft = self.n_fft;
         let n_bins = n_fft / 2 + 1;
-        let mut power = vec![0.0_f32; n_bins];
+        let slice_len = end - rel;
+        self.power_buf.fill(0.0_f32);
 
-        if slice.len() >= n_fft {
+        if slice_len >= n_fft {
             for k in 0..n_fft {
-                self.fft_in[k] = slice[k] * self.scaled_win[k];
+                self.fft_in[k] = self.work_buf[rel + k] * self.scaled_win[k];
             }
             self.plan
                 .process(&self.fft_in, &mut self.fft_out, &mut self.scratch);
             for b in 0..n_bins {
                 let c = self.fft_out[b];
-                power[b] = c.re * c.re + c.im * c.im;
+                self.power_buf[b] = c.re * c.re + c.im * c.im;
             }
-            if slice.len() >= n_fft + self.hop {
-                let off = self.hop;
+            if slice_len >= n_fft + self.hop {
+                let off = rel + self.hop;
                 for k in 0..n_fft {
-                    self.fft_in[k] = slice[off + k] * self.scaled_win[k];
+                    self.fft_in[k] = self.work_buf[off + k] * self.scaled_win[k];
                 }
                 self.plan
                     .process(&self.fft_in, &mut self.fft_out, &mut self.scratch);
                 for b in 0..n_bins {
                     let c = self.fft_out[b];
                     let p = c.re * c.re + c.im * c.im;
-                    if p > power[b] {
-                        power[b] = p;
+                    if p > self.power_buf[b] {
+                        self.power_buf[b] = p;
                     }
                 }
             }
-        } else if !slice.is_empty() {
+        } else if slice_len > 0 {
             self.fft_in.fill(0.0_f32);
-            for (k, &v) in slice.iter().enumerate() {
-                self.fft_in[k] = v * self.scaled_win[k];
+            for k in 0..slice_len {
+                self.fft_in[k] = self.work_buf[rel + k] * self.scaled_win[k];
             }
             self.plan
                 .process(&self.fft_in, &mut self.fft_out, &mut self.scratch);
             for b in 0..n_bins {
                 let c = self.fft_out[b];
-                power[b] = c.re * c.re + c.im * c.im;
+                self.power_buf[b] = c.re * c.re + c.im * c.im;
             }
         }
 
-        self.bin_power_to_rows(&power)
+        self.fill_rows_from_power();
+    }
+
+    fn push_mono_samples(&mut self, samples: &[i32], n_frames: usize) {
+        if n_frames == 0 || samples.is_empty() {
+            return;
+        }
+        let n_ch = self.channels;
+        let sf = self.scale_f32;
+        let used = (n_frames * n_ch).min(samples.len());
+        let slice = &samples[..used];
+        self.work_buf.reserve(used / n_ch);
+        match n_ch {
+            2 => {
+                let half_sf = 0.5_f32 * sf;
+                for frame in slice.as_chunks::<2>().0 {
+                    self.work_buf
+                        .push(((frame[0] as f32) + (frame[1] as f32)) * half_sf);
+                }
+            }
+            1 => {
+                for &s in slice {
+                    self.work_buf.push((s as f32) * sf);
+                }
+            }
+            _ => {
+                let inv = sf / (n_ch as f32);
+                for frame in slice.chunks_exact(n_ch) {
+                    let mut sum = 0.0_f32;
+                    for &s in frame {
+                        sum += s as f32;
+                    }
+                    self.work_buf.push(sum * inv);
+                }
+            }
+        }
     }
 
     pub fn add_interleaved_i32(&mut self, samples: &[i32], n_frames: usize) {
         if n_frames == 0 {
             return;
         }
-        let n_ch = self.channels;
-        let sf = self.scale_f32;
-        let mut mono_block = Vec::with_capacity(n_frames);
-        match n_ch {
-            2 => {
-                let half_sf = 0.5_f32 * sf;
-                for frame in samples.as_chunks::<2>().0 {
-                    mono_block.push(((frame[0] as f32) + (frame[1] as f32)) * half_sf);
-                }
-            }
-            1 => {
-                for &s in samples {
-                    mono_block.push((s as f32) * sf);
-                }
-            }
-            _ => {
-                let inv = sf / (n_ch as f32);
-                for frame in samples.chunks_exact(n_ch) {
-                    let mut sum = 0.0_f32;
-                    for &s in frame {
-                        sum += s as f32;
-                    }
-                    mono_block.push(sum * inv);
-                }
-            }
-        }
-
-        let rem_len = self.remainder.len();
-        let base_offset = self.offset.saturating_sub(rem_len);
-        let work = if rem_len > 0 {
-            let mut w = Vec::with_capacity(rem_len + n_frames);
-            w.extend_from_slice(&self.remainder);
-            w.extend_from_slice(&mono_block);
-            w
-        } else {
-            mono_block
-        };
-        self.offset += n_frames;
-        let n_avail = work.len();
 
         if self.fixed_mode {
-            if n_avail >= self.n_fft && self.next_col < self.width {
+            let blk_start = self.offset;
+            let blk_end = blk_start + n_frames;
+            self.offset = blk_end;
+
+            if self.next_col >= self.width {
+                self.work_buf.clear();
+                return;
+            }
+            let next_tgt = self.targets[self.next_col];
+            if blk_end <= next_tgt {
+                self.work_buf.clear();
+                return;
+            }
+            if !self.work_buf.is_empty() && self.buf_start < next_tgt {
+                let drop_n = (next_tgt - self.buf_start).min(self.work_buf.len());
+                if drop_n >= self.work_buf.len() {
+                    self.work_buf.clear();
+                } else {
+                    let rem = self.work_buf.len() - drop_n;
+                    self.work_buf.copy_within(drop_n.., 0);
+                    self.work_buf.truncate(rem);
+                    self.buf_start += drop_n;
+                }
+            }
+            let skip = if self.work_buf.is_empty() {
+                let s = next_tgt.saturating_sub(blk_start);
+                self.buf_start = blk_start + s;
+                s
+            } else {
+                0
+            };
+            let start_sample = skip.saturating_mul(self.channels);
+            if start_sample < samples.len() {
+                self.push_mono_samples(&samples[start_sample..], n_frames - skip);
+            }
+
+            let base_offset = self.buf_start;
+            let n_avail = self.work_buf.len();
+            if n_avail >= self.n_fft {
                 let max_target = base_offset + n_avail - self.n_fft;
                 while self.next_col < self.width && self.targets[self.next_col] <= max_target {
                     let col = self.next_col;
@@ -286,22 +329,51 @@ impl FullTrackSpectrogramAccumulator {
                     self.next_col += 1;
                     let rel = tgt.saturating_sub(base_offset);
                     let end = (rel + self.read_len).min(n_avail);
-                    let rows = self.column_power(&work[rel..end]);
+                    self.compute_column_rows_into_buf(rel, end);
                     for r in 0..self.height {
-                        self.grid[r * self.width + col] = rows[r];
+                        self.grid[r * self.width + col] = self.rows_buf[r];
                     }
                     self.filled[col] = true;
                 }
             }
-        } else if n_avail >= self.n_fft {
+
+            if self.next_col >= self.width {
+                self.work_buf.clear();
+            } else {
+                let keep_from = self.targets[self.next_col];
+                if keep_from >= blk_end {
+                    self.work_buf.clear();
+                } else if keep_from > self.buf_start {
+                    let drop_n = (keep_from - self.buf_start).min(self.work_buf.len());
+                    let rem = self.work_buf.len() - drop_n;
+                    if rem == 0 {
+                        self.work_buf.clear();
+                    } else {
+                        self.work_buf.copy_within(drop_n.., 0);
+                        self.work_buf.truncate(rem);
+                        self.buf_start += drop_n;
+                    }
+                }
+            }
+            return;
+        }
+
+        let rem_len = self.work_buf.len();
+        let base_offset = self.offset.saturating_sub(rem_len);
+        self.push_mono_samples(samples, n_frames);
+
+        self.offset += n_frames;
+        let n_avail = self.work_buf.len();
+
+        if n_avail >= self.n_fft {
             let max_target = base_offset + n_avail - self.n_fft;
             while self.dyn_next_target <= max_target {
                 let tgt = self.dyn_next_target;
                 self.dyn_next_target += self.dyn_step;
                 let rel = tgt.saturating_sub(base_offset);
                 let end = (rel + self.read_len).min(n_avail);
-                let rows = self.column_power(&work[rel..end]);
-                self.dyn_cols.push(rows);
+                self.compute_column_rows_into_buf(rel, end);
+                self.dyn_cols.push(self.rows_buf.clone());
                 while self.dyn_cols.len() >= 2 * self.width {
                     let n_pairs = self.dyn_cols.len() / 2;
                     let mut folded = Vec::with_capacity(n_pairs);
@@ -319,9 +391,11 @@ impl FullTrackSpectrogramAccumulator {
         }
 
         let keep = self.read_len.min(n_avail);
-        self.remainder.clear();
-        if keep > 0 {
-            self.remainder.extend_from_slice(&work[n_avail - keep..]);
+        if keep > 0 && keep < n_avail {
+            self.work_buf.copy_within(n_avail - keep..n_avail, 0);
+            self.work_buf.truncate(keep);
+        } else if keep == 0 {
+            self.work_buf.clear();
         }
     }
 
@@ -330,12 +404,13 @@ impl FullTrackSpectrogramAccumulator {
         let grid_lin: Vec<f32> = if self.fixed_mode {
             let any_filled = self.filled.iter().any(|&f| f);
             let all_filled = self.filled.iter().all(|&f| f);
-            if !any_filled && !self.remainder.is_empty() {
-                let rem = self.remainder.clone();
-                let col_vals = self.column_power(&rem);
+            if !any_filled && !self.work_buf.is_empty() {
+                let wlen = self.work_buf.len();
+                self.compute_column_rows_into_buf(0, wlen);
                 for r in 0..self.height {
+                    let val = self.rows_buf[r];
                     for c in 0..self.width {
-                        self.grid[r * self.width + c] = col_vals[r];
+                        self.grid[r * self.width + c] = val;
                     }
                 }
             } else if any_filled && !all_filled {
@@ -356,12 +431,13 @@ impl FullTrackSpectrogramAccumulator {
         } else {
             let mut out = vec![0.0_f32; self.height * self.width];
             if self.dyn_cols.is_empty() {
-                if !self.remainder.is_empty() {
-                    let rem = self.remainder.clone();
-                    let col_vals = self.column_power(&rem);
+                if !self.work_buf.is_empty() {
+                    let wlen = self.work_buf.len();
+                    self.compute_column_rows_into_buf(0, wlen);
                     for r in 0..self.height {
+                        let val = self.rows_buf[r];
                         for c in 0..self.width {
-                            out[r * self.width + c] = col_vals[r];
+                            out[r * self.width + c] = val;
                         }
                     }
                 }
@@ -488,20 +564,26 @@ pub fn compute_spectrogram_grid_file(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Option<SpectrogramGrid>, String> {
     use std::fs::File;
-    use std::io::BufReader;
+    use std::io::{BufReader, Seek, SeekFrom};
     use std::sync::atomic::Ordering;
 
-    use crate::flac_io::{normalize_path_fs, parse_flac_header, retry_io, verify_signature};
+    use crate::flac_io::{normalize_path_fs, retry_io, stream_flac_blocks_reader_cancellable};
 
     if let Some(flag) = cancel {
         if flag.load(Ordering::Relaxed) {
             return Ok(None);
         }
     }
-    if !verify_signature(path) {
+    let norm = normalize_path_fs(path);
+    let file = retry_io(|| File::open(&norm)).map_err(|_| "Not a valid FLAC signature".to_string())?;
+    let mut buffered = BufReader::with_capacity(64 * 1024, file);
+    if !verify_signature_reader(&mut buffered) {
         return Err("Not a valid FLAC signature".to_string());
     }
-    let header = parse_flac_header(path)?;
+    buffered
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("OSError: {e}"))?;
+    let header = parse_flac_header_reader(&mut buffered)?;
     let mut acc = FullTrackSpectrogramAccumulator::new(
         header.sample_rate,
         header.channels as usize,
@@ -510,13 +592,11 @@ pub fn compute_spectrogram_grid_file(
         if height == 0 { DEFAULT_GRID_HEIGHT } else { height },
         header.total_samples,
     );
-    let norm = normalize_path_fs(path);
-    let file = retry_io(|| File::open(&norm)).map_err(|e| format!("OSError: {e}"))?;
     let reader = CancelReader {
-        inner: BufReader::new(file),
+        inner: buffered,
         cancel,
     };
-    match stream_flac_blocks_reader(reader, &header, |slab, n_frames, _offset| {
+    match stream_flac_blocks_reader_cancellable(reader, &header, cancel, |slab, n_frames, _offset| {
         if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return;
         }
@@ -534,5 +614,120 @@ pub fn compute_spectrogram_grid_file(
             }
             Err(format!("Could not decode the audio ({err})"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dense_reference_grid(
+        sr: u32,
+        channels: usize,
+        bits: u32,
+        width: usize,
+        height: usize,
+        total_frames: u64,
+        chunks: &[(&[i32], usize)],
+    ) -> SpectrogramGrid {
+        // Dense baseline using the exact original per-block logic without sparse skipping.
+        let mut acc = FullTrackSpectrogramAccumulator::new(
+            sr,
+            channels,
+            bits,
+            width,
+            height,
+            total_frames,
+        );
+        for &(samples, n_frames) in chunks {
+            if n_frames == 0 {
+                continue;
+            }
+            let rem_len = acc.work_buf.len();
+            let base_offset = acc.offset.saturating_sub(rem_len);
+            acc.push_mono_samples(samples, n_frames);
+            acc.offset += n_frames;
+            let n_avail = acc.work_buf.len();
+            if n_avail >= acc.n_fft && acc.next_col < acc.width {
+                let max_target = base_offset + n_avail - acc.n_fft;
+                while acc.next_col < acc.width && acc.targets[acc.next_col] <= max_target {
+                    let col = acc.next_col;
+                    let tgt = acc.targets[col];
+                    acc.next_col += 1;
+                    let rel = tgt.saturating_sub(base_offset);
+                    let end = (rel + acc.read_len).min(n_avail);
+                    acc.compute_column_rows_into_buf(rel, end);
+                    for r in 0..acc.height {
+                        acc.grid[r * acc.width + col] = acc.rows_buf[r];
+                    }
+                    acc.filled[col] = true;
+                }
+            }
+            let keep = acc.read_len.min(n_avail);
+            if keep > 0 && keep < n_avail {
+                acc.work_buf.copy_within(n_avail - keep..n_avail, 0);
+                acc.work_buf.truncate(keep);
+            } else if keep == 0 {
+                acc.work_buf.clear();
+            }
+        }
+        acc.finalize()
+    }
+
+    #[test]
+    fn sparse_fixed_mode_matches_dense_streaming_bit_for_bit() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut make_samples = |frames: usize, ch: usize| -> Vec<i32> {
+            (0..frames * ch)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((seed >> 16) as i32) - 32768
+                })
+                .collect()
+        };
+
+        // 1. Long sparse stereo track (targets skip multiple blocks)
+        let n_long = 220_500usize;
+        let pcm_long = make_samples(n_long, 2);
+        for blk in [4096usize, 1024, 777] {
+            let mut chunks = Vec::new();
+            let mut off = 0usize;
+            while off < n_long {
+                let nf = blk.min(n_long - off);
+                chunks.push((&pcm_long[off * 2..(off + nf) * 2], nf));
+                off += nf;
+            }
+            let expected = dense_reference_grid(44100, 2, 16, 32, 32, n_long as u64, &chunks);
+            let mut sparse = FullTrackSpectrogramAccumulator::new(44100, 2, 16, 32, 32, n_long as u64);
+            for &(s, nf) in &chunks {
+                sparse.add_interleaved_i32(s, nf);
+            }
+            let got = sparse.finalize();
+            assert_eq!(got.grid_bytes, expected.grid_bytes, "mismatch for blk={blk}");
+        }
+
+        // 2. Short track (< n_fft) where `!any_filled` fallback fires
+        let pcm_short = make_samples(1200, 1);
+        let short_chunks = vec![(&pcm_short[..500], 500usize), (&pcm_short[500..], 700usize)];
+        let expected_short = dense_reference_grid(44100, 1, 16, 32, 32, 1200, &short_chunks);
+        let mut sparse_short = FullTrackSpectrogramAccumulator::new(44100, 1, 16, 32, 32, 1200);
+        for &(s, nf) in &short_chunks {
+            sparse_short.add_interleaved_i32(s, nf);
+        }
+        assert_eq!(sparse_short.finalize().grid_bytes, expected_short.grid_bytes);
+
+        // 3. Truncated stream (header claims 100k frames, only 20k decoded)
+        let pcm_trunc = make_samples(20_000, 2);
+        let mut trunc_chunks = Vec::new();
+        for off in (0..20_000).step_by(4096) {
+            let nf = 4096.min(20_000 - off);
+            trunc_chunks.push((&pcm_trunc[off * 2..(off + nf) * 2], nf));
+        }
+        let expected_trunc = dense_reference_grid(44100, 2, 16, 64, 32, 100_000, &trunc_chunks);
+        let mut sparse_trunc = FullTrackSpectrogramAccumulator::new(44100, 2, 16, 64, 32, 100_000);
+        for &(s, nf) in &trunc_chunks {
+            sparse_trunc.add_interleaved_i32(s, nf);
+        }
+        assert_eq!(sparse_trunc.finalize().grid_bytes, expected_trunc.grid_bytes);
     }
 }

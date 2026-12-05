@@ -326,3 +326,28 @@ test('a worker that never answers times out, errors the track and the batch cont
   assert.ok(events.some((e) => e.type === 'done'));
   assert.ok(env.workers.some((w) => w.terminated));
 });
+
+test('LPT dispatches largest files first while preserving natural emission order for held tracks', async () => {
+  const [a, b, c] = ['01.flac', '02.flac', '03.flac'].map((n) => V('A', n));
+  const script = {
+    [a]: { json: verdict('ok', a), deferred: true },
+    [b]: { json: verdict('ok', b), deferred: true },
+    [c]: { json: verdict('ok', c), deferred: true },
+  };
+  const { env, events, sched } = setup(script, { poolSize: 1 });
+  const sizedAlbum = {
+    key: 'A',
+    label: 'A',
+    tracks: [
+      { file: { size: 100, lastModified: 1, name: '01.flac' }, relPath: 'A/01.flac', vpath: a },
+      { file: { size: 900, lastModified: 1, name: '02.flac' }, relPath: 'A/02.flac', vpath: b },
+      { file: { size: 400, lastModified: 1, name: '03.flac' }, relPath: 'A/03.flac', vpath: c },
+    ],
+  };
+  sched.run([sizedAlbum], opts);
+  await done(events);
+  assert.deepEqual(env.analyzed, [b, c, a]);
+  const emitted = events.filter((e) => e.type === 'track').map((e) => e.relPath);
+  assert.deepEqual(emitted, ['A/01.flac', 'A/02.flac', 'A/03.flac']);
+  assert.deepEqual(env.coherenceInputs[0].map((r) => r.ruta), [a, b, c]);
+});

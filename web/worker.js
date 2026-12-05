@@ -35,17 +35,26 @@ async function handleAnalyze({ id, file, bytes, vpath, filename, mode = 'full', 
     ? (bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes))
     : new Uint8Array(await file.arrayBuffer());
 
-  const result = engine.analyzeFlacBytes(raw, name, { mode, seconds: seconds || 0 });
-  if (vpath) result.ruta = vpath;
-
+  let result;
   let spec = null;
-  if (!result.error) {
-    try {
-      spec = engine.computeSpectrogramGrid(raw, { width: 720, height: 320 });
-    } catch {
-      spec = null;
+  if (typeof engine.analyzeFlacAndSpectrogram === 'function') {
+    ({ result, spec } = engine.analyzeFlacAndSpectrogram(raw, name, {
+      mode,
+      seconds: seconds || 0,
+      width: 720,
+      height: 320,
+    }));
+  } else {
+    result = engine.analyzeFlacBytes(raw, name, { mode, seconds: seconds || 0 });
+    if (!result.error) {
+      try {
+        spec = engine.computeSpectrogramGrid(raw, { width: 720, height: 320 });
+      } catch {
+        spec = null;
+      }
     }
   }
+  if (vpath) result.ruta = vpath;
 
   const transfer = spec && spec.gridBytes && spec.gridBytes.buffer ? [spec.gridBytes.buffer] : [];
   postMessage(
