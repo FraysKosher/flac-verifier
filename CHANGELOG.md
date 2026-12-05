@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **AUR publish workflow (`.github/workflows/aur.yml`):** when a stable release is published, CI updates the Arch Linux AUR package [`flac-verifier-bin`](https://aur.archlinux.org/packages/flac-verifier-bin) to the new version, test-builds it, and pushes it.
+
 ## [4.1.4] - 2026-12-03
 
 ### Added
