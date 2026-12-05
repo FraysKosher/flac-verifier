@@ -4,8 +4,11 @@
 // HTML/JS/CSS are network-first so GitHub Pages deploys appear immediately.
 
 // assemble.sh replaces the placeholder with a hash of flac_verifier_wasm.wasm.
+// Bump BRAND_REV whenever static brand/CSS/icon assets (including favicon.svg)
+// change so returning visitors immediately evict older cached styles & icons.
 const WASM_REV = '__WASM_HASH__';
-const CACHE = `fv-wasm-${WASM_REV}`;
+const BRAND_REV = 'v5';
+const CACHE = `fv-wasm-${BRAND_REV}-${WASM_REV}`;
 const PREFIX = 'fv-wasm-';
 const LEGACY_PREFIX = 'fv-engine-';
 const inflight = new Map();

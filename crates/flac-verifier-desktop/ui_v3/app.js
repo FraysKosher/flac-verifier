@@ -499,6 +499,7 @@ function renderIndexerFooter() {
   const detEl = $("#idx-detail");
   const btn = $("#idx-btn");
   const cancelBtn = $("#idx-cancel");
+  const track = $("#idx-progress-track");
   const bar = $("#idx-bar");
 
   dot.classList.remove("scanning", "paused");
@@ -506,6 +507,7 @@ function renderIndexerFooter() {
   if (st.state === "scanning" || st.state === "pausing") {
     dot.classList.add("scanning");
     bar.classList.add("scanning");
+    if (track) track.hidden = false;
     const prog = computeLibraryProgress(st);
     const workers = Number(st.active_workers || state.settings.workers || Math.min(8, state.cpuCount));
     bar.style.width = `${prog.barPct.toFixed(1)}%`;
@@ -532,6 +534,7 @@ function renderIndexerFooter() {
     cancelBtn.hidden = false;
   } else if (st.state === "paused") {
     dot.classList.add("paused");
+    if (track) track.hidden = false;
     const prog = computeLibraryProgress(st);
     bar.style.width = `${prog.barPct.toFixed(1)}%`;
     albEl.textContent = st.current_album || "Scan paused";
@@ -551,7 +554,8 @@ function renderIndexerFooter() {
     btn.textContent = "Resume";
     cancelBtn.hidden = false;
   } else {
-    bar.style.width = "100%";
+    if (track) track.hidden = true;
+    bar.style.width = "0%";
     albEl.textContent = state.counts.albums ? "Library up to date" : "Ready to index";
     albEl.title = "";
     if (pctEl) {
@@ -825,20 +829,31 @@ async function refreshCurrentView() {
   }
 }
 
+const FALCON_MARK_SVG = (cls) => `
+  <svg class="${cls} falcon-mark" viewBox="0 0 512 512" fill="none" aria-hidden="true">
+    <circle class="falcon-ring" cx="256" cy="256" r="234" stroke-width="20"/>
+    <g transform="translate(4.53, -18.51) scale(0.490193)">
+      <path class="falcon-body" d="m864.6 382.1c17.49 33.28 16.85 70.61 0.8533 96-30.93-25.39-79.36-37.33-132.9-37.33-119 0-223.8 69.97-260.3 131l-57.81-52.05c34.99-49.28 118.6-91.52 164.1-104.7-75.09-30.72-170.9-32.85-245.3-16.21 39.68-22.19 100.3-34.56 152.1-34.56 53.97 0 108.6 14.08 148.5 27.95 30.93 10.88 61.44 19.2 88.53 19.2 49.28 0.8533 94.29-24.11 118-56.75-59.09-94.08-173.7-143.4-297-143.4-105.6 0-200.5 42.45-244.5 82.35 56.75-20.48 125.4-30.08 182.2-21.33-116.1 6.827-217.6 57.17-272.2 108.8 12.59-3.413 25.17-6.4 36.69-7.253-81.49 53.55-138.5 137.2-138.5 228.7 0 146.3 130.3 248.7 226.1 248.7h454.2c-30.72-41.17-67.84-77.87-102-106.5-52.27-44.16-87.47-80.64-87.47-129.5 0-23.89 8.107-43.95 19.2-54.61-1.92 25.6 3.413 47.15 17.28 69.76 18.77 30.72 44.8 64 62.08 83.84h0.64c-22.61-37.76-38.83-77.01-38.83-112.4 0-71.68 66.13-120.7 134.6-120.7 48 0 98.77 20.69 97.07 62.72 15.57-20.05 23.68-42.45 23.68-67.2 0-39.68-23.04-76.37-49.07-94.51z"/>
+      <path class="falcon-body" d="m825.6 383.1c-4.053 3.627-0.2133 15.79 8.96 16 6.4 0.2133 11.31 2.56 14.51 5.973-0.4267-17.07-13.87-24.32-23.47-21.97z"/>
+      <path class="falcon-accent" d="m730.9 347.1c-4.48 7.253-12.59 12.16-22.19 12.16-16.64 0-27.52-15.15-23.25-31.15l-60.59-21.97 24.11 20.05c-5.76 29.01 22.61 60.16 55.68 60.16 19.41 0 36.69-9.813 44.8-23.25l12.8-1.067-31.36-14.93z"/>
+      <g class="falcon-accent">
+        <path d="m205.2 549.8c-7.893 0-14.08 5.973-14.08 13.44v48.43c0 7.467 6.4 13.87 14.08 13.87s14.29-5.973 14.29-13.87v-48.43c0-7.467-6.4-13.44-14.29-13.44z"/>
+        <path d="m256.6 506.7c-7.893 0-13.87 5.973-13.87 13.44v135.3c0 7.467 6.187 13.87 13.87 13.87 7.893 0 14.51-5.973 14.51-13.87v-135.3c0-7.467-6.613-13.44-14.51-13.44z"/>
+        <path d="m308.1 454.8c-7.893 0-13.65 6.187-13.65 13.44v237.4c0 7.68 5.973 14.08 13.65 14.08 7.893 0 14.72-5.973 14.72-14.08v-237.4c0-7.253-6.827-13.44-14.72-13.44z"/>
+        <path d="m359.7 506.9c-7.893 0-13.87 5.973-13.87 13.44v134.8c0 7.467 6.187 13.87 13.87 13.87 7.68 0 14.29-5.973 14.29-13.87v-134.8c0-7.467-6.4-13.44-14.29-13.44z"/>
+        <path d="m411.3 550c-7.893 0-14.08 5.973-14.08 13.44v48c0 7.253 6.187 13.44 14.08 13.44 7.68 0 13.65-5.76 13.65-13.44v-48c0-7.467-6.187-13.44-13.65-13.44z"/>
+      </g>
+    </g>
+  </svg>`;
+
 function renderWelcomeEmptyState() {
   detachVirtualScroll();
   $("#viewport").innerHTML = `
     <div class="welcome-wrap">
       <div class="welcome-card">
-        <svg class="welcome-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-          <rect width="64" height="64" rx="14" fill="#0f0f0d"/>
-          <rect x="2" y="32" width="8" height="28" rx="3" fill="#ffffff"/>
-          <rect x="15" y="16" width="8" height="44" rx="3" fill="#ffffff"/>
-          <rect x="28" y="0" width="8" height="60" rx="3" fill="#ffffff"/>
-          <rect x="41" y="24" width="8" height="36" rx="3" fill="#ffffff"/>
-          <rect x="54" y="8" width="8" height="52" rx="3" fill="#ffffff"/>
-          <polyline points="42,56 48,62 62,48" stroke="#5cb2bc" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
+        <div class="welcome-mark-badge">
+          ${FALCON_MARK_SVG("welcome-mark")}
+        </div>
         <h1 class="welcome-title">Verify your lossless library</h1>
         <p class="welcome-sub">
           Connect a root music folder to discover and audit every album recursively in the background, or run a one-off check with Quick Drop.
@@ -2001,7 +2016,7 @@ function renderQuickDrop() {
               <div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.label)}</div>
               <div style="font-size:11.5px;color:var(--text-tertiary)">${r.track_count} ${Number(r.track_count) === 1 ? "track" : "tracks"} · ${r.flagged_count} flagged · Engine ${esc(r.engine_version || state.engineVersion)}</div>
             </div>
-            <span class="mono" style="font-size:11px;color:var(--text-tertiary)">${esc((r.scanned_at || "").slice(0, 10))}</span>
+            <span class="tabular" style="font-size:11.5px;color:var(--text-tertiary)">${esc((r.scanned_at || "").slice(0, 10))}</span>
           </button>
           <button type="button" class="recent-remove-btn" data-remove-recent-id="${r.id}" title="Remove from recently checked list" aria-label="Remove ${esc(r.label)} from recently checked list">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -2017,24 +2032,26 @@ function renderQuickDrop() {
         <p>Run a one-off audit on a single FLAC file, album, or multi-album folder without indexing your persistent library.</p>
       </div>
 
-      <div class="drop-zone" id="drop-zone">
-        <div class="drop-icon">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+      <div class="drop-panel">
+        <div class="drop-zone" id="drop-zone">
+          <div class="drop-icon drop-icon-falcon">
+            ${FALCON_MARK_SVG("drop-falcon-svg")}
+          </div>
+          <div class="drop-title">Drop a .flac file, album, or multi-album folder here</div>
+          <div class="drop-sub">One-off audit only · does not index your library · leaves source files untouched</div>
+          <div class="drop-actions">
+            <button class="btn-primary" id="btn-drop-browse-dir">Select folder…</button>
+            <button class="btn-secondary" id="btn-drop-browse-file">Select .flac…</button>
+          </div>
         </div>
-        <div class="drop-title">Drop a .flac file, album, or multi-album folder here</div>
-        <div class="drop-sub">One-off audit only · does not index your library · leaves source files untouched</div>
-        <div class="drop-actions">
-          <button class="btn-primary" id="btn-drop-browse-dir">Select folder…</button>
-          <button class="btn-secondary" id="btn-drop-browse-file">Select .flac…</button>
-        </div>
-      </div>
 
-      <div class="drop-options">
-        <label class="opt-check"><input type="checkbox" id="chk-drop-pdf" ${state.dropPdf ? "checked" : ""}> Generate PDF report</label>
-        <label class="opt-check"><input type="checkbox" id="chk-drop-nocache" ${state.dropIgnoreCache ? "checked" : ""}> Ignore cache</label>
-        <div class="opt-select">
-          <span>Workers</span>
-          <select id="sel-drop-workers">${workerOpts}</select>
+        <div class="drop-options">
+          <label class="opt-check"><input type="checkbox" id="chk-drop-pdf" ${state.dropPdf ? "checked" : ""}> Generate PDF report</label>
+          <label class="opt-check"><input type="checkbox" id="chk-drop-nocache" ${state.dropIgnoreCache ? "checked" : ""}> Ignore cache</label>
+          <div class="opt-select">
+            <span>Workers</span>
+            <select id="sel-drop-workers">${workerOpts}</select>
+          </div>
         </div>
       </div>
 
@@ -2751,6 +2768,24 @@ function parseQuickDropTrackNum(filename) {
   return single ? single[1].padStart(2, "0") : "";
 }
 
+function cleanQuickDropTrackTitle(filename) {
+  const stem = String(filename || "").replace(/^.*[\\/]/, "").replace(/\.flac$/i, "");
+  // 1. Disc-track prefix: "01-01 Song", "1-02 - Song", "02.07. Song".
+  const dt = stem.match(/^\s*\d{1,2}\s*[-.]\s*\d{1,3}[\s._)\-–—]+(.+)$/);
+  if (dt && dt[1].trim() && !/^\d+$/.test(dt[1].trim())) return dt[1].trim();
+  // 2. Track number with explicit separator: "01 - Song", "01. Song", "01_Song", "1) Song" (keeps "2-Step").
+  const sep = stem.match(/^\s*(\d{1,3})(\s*)([._)\-–—])(\s*)(.+)$/);
+  if (sep) {
+    const isHyphenCompound = sep[3] === "-" && sep[1].length === 1 && !sep[2] && !sep[4];
+    const rest = sep[5].replace(/^[\s._\-–—]+/, "").trim();
+    if (!isHyphenCompound && rest && !/^\d+$/.test(rest)) return rest;
+  }
+  // 3. Zero-padded track number + space: "01 Song" (keeps "7 Rings", "21 Guns", "1989").
+  const zp = stem.match(/^\s*0\d\s+(.+)$/);
+  if (zp && zp[1].trim() && !/^\d+$/.test(zp[1].trim())) return zp[1].trim();
+  return stem;
+}
+
 function normalizeQuickDropResult(ev, albumFolder, albumIndex = 0) {
   const meta = ev.meta || {};
   const esp = ev.esp || {};
@@ -2839,7 +2874,7 @@ function normalizeQuickDropResult(ev, albumFolder, albumIndex = 0) {
     _origIndex: typeof ev.indice_original === "number" ? ev.indice_original : 999999,
     file_path: ev.ruta || "",
     filename,
-    title: filename.replace(/\.flac$/i, ""),
+    title: cleanQuickDropTrackTitle(filename),
     album_title: albumFolder ? albumFolder.split(/[\\/]/).pop() : "Quick Drop",
     album_artist: "",
     track_number: parseQuickDropTrackNum(filename),

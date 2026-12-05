@@ -19,11 +19,11 @@
         "minHeight": 640,
         "resizable": true,
         "dragDropEnabled": true,
-        "backgroundColor": "#0d0f11"
+        "backgroundColor": "#101113"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' http://fvcover.localhost fvcover: data: blob:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' http://fvcover.localhost fvcover: data: blob:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'"
     }
   },
   "bundle": {

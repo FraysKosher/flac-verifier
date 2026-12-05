@@ -2360,12 +2360,53 @@ fn clean_title_from_filename(filename: &str) -> String {
         .unwrap_or(base);
     let trimmed = stem.trim_start();
     let dlen = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+
+    // Handle disc-track prefixes like "01-01 Song", "1-02 - Song", "02.07 Song".
+    if (1..=2).contains(&dlen) {
+        let after_d1 = trimmed[dlen..].trim_start();
+        if let Some(sep1) = after_d1.chars().next().filter(|c| matches!(c, '-' | '.')) {
+            let after_sep1 = after_d1[sep1.len_utf8()..].trim_start();
+            let d2_len = after_sep1.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if (1..=3).contains(&d2_len) {
+                let after_d2 = &after_sep1[d2_len..];
+                if let Some(next_ch) = after_d2.chars().next() {
+                    if next_ch.is_whitespace() || matches!(next_ch, '-' | '.' | '_' | ')' | '–' | '—') {
+                        let cleaned = after_d2.trim_start_matches(|c: char| {
+                            c.is_whitespace() || matches!(c, '-' | '.' | '_' | ')' | '–' | '—')
+                        });
+                        if !cleaned.is_empty() && !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+                            return cleaned.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if (1..=3).contains(&dlen) {
-        let rest = trimmed[dlen..].trim_start();
+        let raw_rest = &trimmed[dlen..];
+        let had_ws_before = raw_rest.starts_with(char::is_whitespace);
+        let rest = raw_rest.trim_start();
         if let Some(first) = rest.chars().next() {
-            if matches!(first, '-' | '.' | '_' | ')') {
-                let cleaned = rest[first.len_utf8()..].trim();
-                if !cleaned.is_empty() {
+            if matches!(first, '-' | '.' | '_' | ')' | '–' | '—') {
+                let after_sep = &rest[first.len_utf8()..];
+                let had_ws_after = after_sep.starts_with(char::is_whitespace);
+                let is_hyphen_compound =
+                    first == '-' && dlen == 1 && !had_ws_before && !had_ws_after;
+                if !is_hyphen_compound {
+                    let cleaned = after_sep.trim_start_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '-' | '.' | '_' | '–' | '—')
+                    });
+                    if !cleaned.is_empty() && !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+                        return cleaned.to_string();
+                    }
+                }
+            }
+        }
+        if dlen == 2 && trimmed.starts_with('0') {
+            if let Some(after_sp) = trimmed[2..].strip_prefix(' ') {
+                let cleaned = after_sp.trim_start();
+                if !cleaned.is_empty() && !cleaned.bytes().all(|b| b.is_ascii_digit()) {
                     return cleaned.to_string();
                 }
             }
