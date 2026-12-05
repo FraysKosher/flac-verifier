@@ -5,11 +5,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [4.2.0] - 2026-12-05
 
 ### Added
 
-- **AUR publish workflow (`.github/workflows/aur.yml`):** when a stable release is published, CI updates the Arch Linux AUR package [`flac-verifier-bin`](https://aur.archlinux.org/packages/flac-verifier-bin) to the new version, test-builds it, and pushes it.
+- **"Falcon Precision" Visual Identity & Offline Typography (`assets/brand/`, Desktop `ui_v3/`, Web & Icons):**
+  - Replaced the legacy `Logo/` asset folder with a complete vector SVG identity kit (`assets/brand/`) featuring the 360° Falcon mark, geometric `FLAC VERIFIER` wordmarks, adaptive light/dark SVG favicon, 7-layer Windows `icon.ico`, 11-chunk macOS `icon.icns`, and refreshed `web/social-preview.png`.
+  - Bundled 100% offline **Inter** (`latin` + `latin-ext`) and **JetBrains Mono** WOFF2 variable fonts in both Desktop (`ui_v3/fonts/` under strict `font-src 'self'` CSP) and Web (`web/fonts/` with `assemble.sh` packaging and `sw.js` `BRAND_REV = 'v5'` cache eviction).
+  - Updated Desktop and Web themes to Obsidian Ink (`#101113`) dark & editorial paper light surfaces with Signal Orange (`#F15A24`) precision accents, matching Windows DWM titlebar tinting, and added `build.rs` `rerun-if-changed` directives for icon/config rebuilds.
+- **Single-Pass WebAssembly Endpoint (`crates/flac-verifier-wasm`, `web/`):**
+  - Added `fv_analyze_and_spectrogram` (`analyzeFlacAndSpectrogram`) to decode and analyze a track plus build its `720×320` spectrogram grid in a single bounded-memory pass, eliminating redundant second-pass decoding in Web Workers while keeping legacy endpoints intact.
+- **AUR Publish Workflow (`.github/workflows/aur.yml`, credit to `@weiss-d`, #29):**
+  - When a stable release is published, CI automatically updates the Arch Linux AUR package [`flac-verifier-bin`](https://aur.archlinux.org/packages/flac-verifier-bin), verifies the release SHA-256 checksums, test-builds with `makepkg`, runs `flac-verifier-rs --version`, and pushes cleanly when `AUR_SSH_PRIVATE_KEY` is configured.
+
+### Changed
+
+- **Swiss Editorial Pure-Rust PDF 1.4 Forensic Reports (`crates/flac-verifier-core/src/report_pdf.rs`, `library_db.rs`):**
+  - Redesigned cover, per-track telemetry, and overall summary pages with pure PDF 1.4 vector Falcon mark & `FLAC` wordmark, modal album format line, executive audit conclusion, 3-column methodology note, plain-language verdict guide, prominent framed Magma spectrograms, and clean track display titles stripping disc/track prefixes (`01-12 ... .flac`) across both album and single-file reports while preserving numeric song titles (`1989`, `7 Rings`, `2-Step`).
+  - Parallelized spectrogram decode, RGB render, and zlib level-2 compression across tracks via `std::thread::scope`, cutting 12-track PDF generation from `573.6 ms -> 24.5 ms` (**23.4×**) cached and `1,378.0 ms -> 169.2 ms` (**8.1×**) uncached.
+- **Core DSP, FLAC I/O, Web & Desktop SQLite Performance Pass (zero forensic regression, `ENGINE_VERSION = "17.6"` preserved):**
+  - **DSP & Pillars (`fft.rs`, `pillars.rs`, `spectral.rs`, `lattice.rs`):** added runtime-detected AVX2+FMA and WASM SIMD128 radix-4 FFT/RFFT kernels (**3.31×** faster `RFFT4096`), replaced 3× 524K FFT decimation with a `OnceLock`-cached polyphase FIR filter (**56.8×** faster on `262k` blocks), fused `track_hires_unclip` into STFT windowing with guarded `prod8_log10`, and added AVX2+FMA PQMF MDCT-36 + 48 kHz subband caching + zero-copy `score_pqmf_576_subbands`.
+  - **FLAC I/O, Accumulators & Reports (`flac_io.rs`, `bits.rs`, `batch.rs`, `lib.rs`, `spectrogram.rs`, `report_png.rs`):** added `const` CRC-8/16/32 lookup tables, unrolled RFC 9639 Rice/LPC decoders, single-open `64 KiB` `BufReader` streaming, stack-chunked MD5, sparse `fixed_mode` spectrogram extraction, and buffer reuse — yielding **+55% to +76% real-world throughput** (`241.4 MB/s` vs `155.7 MB/s` across 89 real Mega-Arena FLACs / `2.66 GB` with `0/89` verdict, score, finding-code, or MD5 diffs).
+  - **Web/WASM (`web/`):** zero-copy typed array views, Largest-Processing-Time (LPT) worker dispatch preserving natural track order, and tuned default worker pool (**+68% to +77% MB/s**, `maxPixelDiff = 0`, `~338 KB` gzip-9).
+  - **Desktop SQLite & UI (`library_db.rs`, `main.rs`, `covers.rs`, `spectrogram_bridge.rs`, `ui_v3/`):** added 3 idempotent covering indexes for existing v2 databases, replaced O(A×T) correlated subqueries with grouped `LEFT JOIN`s, cached prepared statements, moved pill counts and command-palette `LIMIT` into SQL (500-album / 6,000-track load `~2,928 ms -> 1.77 ms`, `Ctrl+K` `378 ms -> 4.6 ms`), added opaque JPEG cover fast-path, and delegated DOM events in `ui_v3/`.
+  - Expanded test coverage to **131 native Rust tests** (Windows; 130 Unix) and **27 Web Node/WASM tests** with strict zero-warning Clippy across native and `wasm32` targets.
 
 ## [4.1.4] - 2026-12-03
 
