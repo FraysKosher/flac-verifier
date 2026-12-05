@@ -9,7 +9,7 @@ code, comments, docstrings, docs, workflows, commit messages — is **English**.
 
 ## Project
 
-FLAC VERIFIER (`v4.1.4`, `ENGINE_VERSION = "17.6"`): a pure-Rust forensic audio tool
+FLAC VERIFIER (`v4.2.0`, `ENGINE_VERSION = "17.6"`): a pure-Rust forensic audio tool
 (core engine + Tri-OS Tauri v2 desktop studio + multi-OS CLI + WebAssembly SIMD128 web
 app) that decides whether a FLAC file is genuine lossless or a lossy transcode / fake
 Hi-Res / fake 24-bit container.
@@ -20,7 +20,7 @@ The legacy Python `v3.0.2` codebase is archived untouched on the `v3-python-lega
 |---|---|
 | `crates/flac-verifier-core` | Pure-Rust Engine `17.6` library (zero C/DSP deps, native 8/16/24/32-bit RFC 9639 FLAC streaming, runtime AVX2+FMA FFT/STFT, filterbank/SBR/neural/Hi-Res/DSD detectors, scoring, album coherence, LPT parallel pool, `cache_rs` per-track cache, pure-Rust PDF 1.4 & Magma PNG generators) |
 | `crates/flac-verifier-cli` | Multi-OS standalone CLI (`flac-verifier-rs`, ~2 MB) implementing the `motor_flac.py`-compatible NDJSON protocol (`--path`, `--analyze`, `--batch`, `--pdf`, `--png`, `--version`) |
-| `crates/flac-verifier-wasm` | `wasm32-unknown-unknown` SIMD128 engine binding (~301 KB gzip) over in-memory byte slices for `web/` |
+| `crates/flac-verifier-wasm` | `wasm32-unknown-unknown` SIMD128 engine binding (~338 KB gzip) over in-memory byte slices for `web/` |
 | `crates/flac-verifier-desktop` | Tri-OS Tauri v2 desktop studio (`ui_v3/` presentation, SQLite WAL `library_db.rs`, `.jpg`/`.webp` `covers.rs`, `scan_manager.rs`, `spectrogram_bridge.rs`, strict WinHTTP + SHA-256 `updater.rs`) |
 | `web/` | 100% static GitHub Pages frontend hosting `flac_verifier_wasm.wasm` (SIMD128), Web Workers, Canvas Magma spectrograms, and SEO metadata |
 | `installer/` | Inno Setup 6 per-user Windows installer (`flac_verifier.iss`) packaging the single `FLAC_Verifier.exe` binary |
@@ -28,11 +28,11 @@ The legacy Python `v3.0.2` codebase is archived untouched on the `v3-python-lega
 ## Commands
 
 ```bash
-cargo test --workspace --release                          # 115 native Rust tests on Windows / 114 on Unix (run first)
+cargo test --workspace --release                          # 131 native Rust tests on Windows / 130 on Unix (run first)
 cargo clippy --workspace --all-targets -- -D warnings     # strict zero-warning lint gate
 RUSTFLAGS="-C target-feature=+simd128" cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
 RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
-npm --prefix web test                                     # 26 Node & WASM integration tests
+npm --prefix web test                                     # 27 Node & WASM integration tests
 ```
 
 Native Rust tests need no external audio files or `ffmpeg`; synthetic FLAC fixtures are
@@ -90,6 +90,6 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 
 ## Known state
 
-- App version is **`4.1.4`**, `ENGINE_VERSION = "17.6"`, native Rust test suite is
-  **115 tests** on Windows / **114 tests** on Unix (`cargo test --workspace --release`),
-  and the Web test suite is **26 Node/WASM tests** (`npm --prefix web test`).
+- App version is **`4.2.0`**, `ENGINE_VERSION = "17.6"`, native Rust test suite is
+  **131 tests** on Windows / **130 tests** on Unix (`cargo test --workspace --release`),
+  and the Web test suite is **27 Node/WASM tests** (`npm --prefix web test`).

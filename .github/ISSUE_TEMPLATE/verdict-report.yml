@@ -18,7 +18,7 @@ body:
     attributes:
       label: App version
       description: Shown in Settings or `flac-verifier-rs --version`.
-      placeholder: "4.1.4"
+      placeholder: "4.2.0"
     validations:
       required: true
 
