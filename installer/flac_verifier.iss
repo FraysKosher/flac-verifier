@@ -37,6 +37,7 @@ OutputDir=..\dist
 OutputBaseFilename=FLAC_Verifier_Setup_{#MyAppVersion}-win64
 SetupIconFile=..\crates\flac-verifier-desktop\icons\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
+ChangesAssociations=yes
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -72,6 +73,23 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent
 
 [Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+  Ie4uinitPath: string;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    // Flush Windows 10/11 Shell icon cache (Desktop, Start Menu, Search, Taskbar)
+    // so in-place upgrades immediately pick up updated executable icons.
+    Ie4uinitPath := ExpandConstant('{sys}\ie4uinit.exe');
+    if FileExists(Ie4uinitPath) then
+    begin
+      Exec(Ie4uinitPath, '-show', '', SW_HIDE, ewNoWait, ResultCode);
+    end;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: string;
