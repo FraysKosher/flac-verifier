@@ -1154,7 +1154,7 @@ where
                 let old_len = slab.len();
                 slab.resize(old_len + take * 2, 0);
                 let dst = &mut slab[old_len..];
-                for ((&l, &r), out_pair) in c0.iter().zip(c1.iter()).zip(dst.chunks_exact_mut(2)) {
+                for ((&l, &r), out_pair) in c0.iter().zip(c1.iter()).zip(dst.as_chunks_mut::<2>().0.iter_mut()) {
                     out_pair[0] = l as i32;
                     out_pair[1] = r as i32;
                 }
@@ -1270,7 +1270,7 @@ where
                         slab.resize(old_len + take * 2, 0);
                         let dst = &mut slab[old_len..];
                         for ((&l, &r), out_pair) in
-                            ch0.iter().zip(ch1.iter()).zip(dst.chunks_exact_mut(2))
+                            ch0.iter().zip(ch1.iter()).zip(dst.as_chunks_mut::<2>().0.iter_mut())
                         {
                             out_pair[0] = l;
                             out_pair[1] = r;

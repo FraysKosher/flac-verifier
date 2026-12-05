@@ -1318,8 +1318,7 @@ struct PsychoSlices {
 #[inline]
 fn mean_db_prod8(slice: &[f32]) -> f64 {
     let mut sum_log10 = 0.0_f64;
-    let chunks = slice.chunks_exact(8);
-    let rem = chunks.remainder();
+    let (chunks, rem) = slice.as_chunks::<8>();
     for ch in chunks {
         let p0 = ch[0].max(FLOOR_F32) as f64;
         let p1 = ch[1].max(FLOOR_F32) as f64;
