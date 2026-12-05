@@ -1,0 +1,159 @@
+# Publishes each stable release to the AUR package flac-verifier-bin.
+# The package installs the release assets: the x86_64 .deb (desktop app) and
+# the x86_64 glibc CLI tarball.
+#
+# The release job makes a draft, and draft assets are not public. So this
+# workflow starts when a person publishes the release, not from release.yml.
+# A release that GITHUB_TOKEN publishes does not start other workflows.
+#
+# The PKGBUILD lives in the AUR repository. This workflow changes only
+# pkgver, pkgrel and the two checksums, and keeps the rest as it is.
+# The checksums come from the SHA256SUMS.txt asset of the release.
+#
+# Needs one secret, AUR_SSH_PRIVATE_KEY: a private key whose public half is on
+# an AUR account with co-maintainer access to flac-verifier-bin. When the
+# secret is not set, the run shows a warning and does nothing.
+name: AUR
+
+on:
+  # "released" skips prereleases, and also starts when a prerelease becomes a release.
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version, for example 4.1.4
+        required: true
+        type: string
+
+permissions: {}
+
+# Only one run at a time, so two runs never push to the AUR at the same time.
+concurrency:
+  group: aur-publish
+  cancel-in-progress: false
+
+# A container job without a shell setting uses sh. The steps need bash.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    env:
+      TAG: ${{ inputs.version || github.event.release.tag_name }}
+      PKG: flac-verifier-bin
+    steps:
+      # A step "if" cannot read secrets, so a step output holds the answer.
+      - name: Check for the AUR key
+        id: gate
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -n "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::AUR_SSH_PRIVATE_KEY is not set, skipping the AUR update"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      # makepkg does not run as root, so the build uses a separate user.
+      # Root keeps the git side. safe.directory allows the mixed ownership.
+      - name: Set up container
+        if: steps.gate.outputs.push == 'true'
+        run: |
+          pacman -Syu --noconfirm git openssh
+          useradd -m builder
+          git config --global --add safe.directory '*'
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      # In a container job, $HOME is /github/home but ssh reads ~/.ssh from
+      # /root. GIT_SSH_COMMAND gives explicit paths, so both sides agree.
+      - name: Set up SSH
+        if: steps.gate.outputs.push == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/aur"
+          chmod 600 "$HOME/.ssh/aur"
+          # Trust only the Ed25519 fingerprint that aur.archlinux.org shows on its home page.
+          ssh-keyscan -t ed25519 aur.archlinux.org > "$HOME/.ssh/aur_known_hosts" 2>/dev/null
+          fingerprint=$(ssh-keygen -lf "$HOME/.ssh/aur_known_hosts" | awk '{print $2}')
+          if [ "$fingerprint" != "SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4" ]; then
+            echo "::error::The aur.archlinux.org host key does not match the published fingerprint"
+            exit 1
+          fi
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/aur -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/aur_known_hosts" >> "$GITHUB_ENV"
+
+      # The old checksums come from .SRCINFO, in source order: the .deb, then
+      # the CLI tarball. A plain text swap keeps the PKGBUILD layout as it is.
+      # pkgrel goes back to 1 only on a new pkgver, so a re-run keeps a
+      # manual pkgrel bump. A version older than the AUR pkgver stops here,
+      # so a late hotfix release does not downgrade the package.
+      - name: Update PKGBUILD
+        id: update
+        if: steps.gate.outputs.push == 'true'
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error::Version '$VERSION' is not a plain version such as 4.1.4"
+            exit 1
+          fi
+          git clone "ssh://aur@aur.archlinux.org/$PKG.git"
+          cd "$PKG"
+          current=$(sed -n 's/^\tpkgver = //p' .SRCINFO)
+          if [ "$(vercmp "$VERSION" "$current")" -lt 0 ]; then
+            echo "::notice::$PKG is at $current, which is newer than v$VERSION. No update."
+            exit 0
+          fi
+          curl -fsSLo /tmp/SHA256SUMS.txt \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/SHA256SUMS.txt"
+          new_deb=$(awk -v f="FLAC_Verifier_${VERSION}-x86_64-linux.deb" '$2 == f { print $1 }' /tmp/SHA256SUMS.txt)
+          new_cli=$(awk -v f="flac-verifier-cli-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" '$2 == f { print $1 }' /tmp/SHA256SUMS.txt)
+          mapfile -t old < <(sed -n 's/^\tsha256sums = //p' .SRCINFO)
+          if [ -z "$new_deb" ] || [ -z "$new_cli" ]; then
+            echo "::error::SHA256SUMS.txt of v$VERSION has no checksum for the .deb or the CLI tarball"
+            exit 1
+          fi
+          if [ "${#old[@]}" -ne 2 ]; then
+            echo "::error::Expected 2 checksums in .SRCINFO, found ${#old[@]}"
+            exit 1
+          fi
+          if ! grep -qxF "pkgver=$VERSION" PKGBUILD; then
+            sed -i -e "s/^pkgver=.*/pkgver=$VERSION/" -e "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+          fi
+          sed -i -e "s/${old[0]}/$new_deb/" -e "s/${old[1]}/$new_cli/" PKGBUILD
+          chown -R builder .
+          runuser -u builder -- makepkg --printsrcinfo > .SRCINFO
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+      # Nothing compiles here. The build checks the downloads, the checksums
+      # and the asset layout that package() expects. -d skips the dependency
+      # check, so missing runtime dependencies (webkit2gtk-4.1, gtk3) do not
+      # stop the build. --noarchive skips the .pkg.tar.zst, because the checks
+      # below read pkg/ only.
+      - name: Test build
+        if: steps.update.outputs.build == 'true'
+        run: |
+          cd "$PKG"
+          runuser -u builder -- makepkg -d --noarchive --noconfirm
+          test -x "pkg/$PKG/usr/bin/flac-verifier-desktop"
+          "pkg/$PKG/usr/bin/flac-verifier-rs" --version
+
+      # Explicit adds, so build files (src/, pkg/, downloads) stay out.
+      # A run with no change does nothing, so a re-run is safe.
+      - name: Push
+        if: steps.update.outputs.build == 'true'
+        run: |
+          cd "$PKG"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "$PKG is already at v$VERSION"
+          else
+            git commit -m "Update to $VERSION"
+            git push origin HEAD:master
+          fi
