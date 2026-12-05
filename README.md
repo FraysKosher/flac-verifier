@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="Logo/logo_flac_verifier.png" alt="FLAC VERIFIER" width="120">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/lockup-horizontal-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/lockup-horizontal-light.svg">
+    <img alt="FLAC VERIFIER" src="assets/brand/lockup-horizontal-light.svg" width="360">
+  </picture>
 </p>
 
 # FLAC VERIFIER
@@ -364,7 +368,7 @@ FLAC VERIFIER/
 │   └── flac-verifier-desktop/           Tri-OS Tauri v2 desktop studio (`library_db`, `covers`, `scan_manager`, `spectrogram_bridge`, `updater`, `ui_v3/`, `icons/`)
 ├── web/                                 100% static GitHub Pages Rust/WASM SIMD128 app & Node tests
 ├── installer/                           Inno Setup 6 per-user Windows installer (`flac_verifier.iss`)
-├── Logo/                                Master visual identity assets
+├── assets/brand/                        Master Falcon Precision SVG identity kit
 └── docs/                                Technical reference, comparison, design system, validation & screenshots
 ```
 

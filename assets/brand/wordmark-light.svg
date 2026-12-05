@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 288 108" width="288" height="108">
+  <path fill="#101113" d="M4 6 H66 V16 H17 V28 H54 V38 H17 V54 H4 Z M78 6 H91 V44 H132 V54 H78 Z M174 6 L210 54 H195 L174 24 L153 54 H138 Z M222 18 C222 10 226.67 6 236 6 H280 V16 H238 C236 16 235 17.33 235 20 V40 C235 42.67 236 44 238 44 H280 V54 H236 C226.67 54 222 50 222 42 Z"/>
+  <text x="5" y="79" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="600" textLength="168" lengthAdjust="spacing" fill="#101113">VERIFIER</text>
+  <text x="5" y="102" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="11" font-weight="500" textLength="274" lengthAdjust="spacing" fill="#55585E">ANALYZE. VERIFY. TRUST.</text>
+</svg>

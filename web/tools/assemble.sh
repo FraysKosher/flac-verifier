@@ -9,10 +9,11 @@ site="$web/_site"
 rm -rf "$site"
 mkdir -p "$site"
 shopt -s nullglob
-for f in "$web"/*.html "$web"/*.js "$web"/*.css "$web"/*.wasm "$web"/*.txt "$web"/*.xml "$web"/*.png "$web"/*.ico; do
+for f in "$web"/*.html "$web"/*.js "$web"/*.css "$web"/*.wasm "$web"/*.txt "$web"/*.xml "$web"/*.png "$web"/*.ico "$web"/*.svg; do
   cp "$f" "$site/"
 done
 [ -d "$web/icons" ] && cp -r "$web/icons" "$site/icons"
+[ -d "$web/fonts" ] && cp -r "$web/fonts" "$site/fonts"
 cp "$root/LICENSE" "$site/LICENSE"
 if [ ! -f "$site/flac_verifier_wasm.wasm" ]; then
   echo "error: missing $site/flac_verifier_wasm.wasm" >&2

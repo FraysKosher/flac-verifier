@@ -40,62 +40,88 @@ const MAX_REPORT_STEM_CHARS: usize = 80;
 const MM: f64 = 72.0 / 25.4;
 const PAGE_W: f64 = 210.0 * MM; // 595.276 pt (A4)
 const PAGE_H: f64 = 297.0 * MM; // 841.890 pt (A4)
-const MARGIN_L: f64 = 20.0 * MM;
-const MARGIN_R: f64 = 20.0 * MM;
+const MARGIN_L: f64 = 18.0 * MM;
+const MARGIN_R: f64 = 18.0 * MM;
 const MARGIN_T: f64 = 18.0 * MM;
-const MARGIN_B: f64 = 20.0 * MM;
-const CONTENT_W: f64 = PAGE_W - MARGIN_L - MARGIN_R; // 170 mm
+const MARGIN_B: f64 = 16.0 * MM;
+const CONTENT_W: f64 = PAGE_W - MARGIN_L - MARGIN_R; // 174 mm
 
-// Print palette (light surface tokens harmonized with `informe_pdf.py`).
-const INK: [f64; 3] = [0.09, 0.10, 0.12];
-const INK_SEC: [f64; 3] = [0.38, 0.42, 0.47];
-const RULE: [f64; 3] = [0.84, 0.86, 0.89];
-const RAISED: [f64; 3] = [0.95, 0.96, 0.97];
-const ACCENT: [f64; 3] = [0.06, 0.48, 0.56];
+// Quiet editorial print palette (pure white A4 paper, Obsidian Ink type, hairline rules,
+// muted pastel status pills, and ultra-sparing Signal Orange precision accents).
+const INK: [f64; 3] = [0.063, 0.067, 0.075]; // Obsidian Ink (#101113)
+const INK_MUTED_1: [f64; 3] = [0.251, 0.271, 0.298]; // Editorial charcoal gray (#40454C, 9.5:1)
+const INK_MUTED_2: [f64; 3] = [0.333, 0.357, 0.388]; // Medium slate gray (#555B63, 6.8:1)
+const INK_MUTED_3: [f64; 3] = [0.408, 0.431, 0.463]; // Crisp graphite gray (#686E76, 5.1:1 AA)
+const RULE_STRONG: [f64; 3] = [0.067, 0.067, 0.067]; // #111111
+const RULE_MID: [f64; 3] = [0.200, 0.200, 0.200]; // #333333
+const RULE_SOFT: [f64; 3] = [0.898, 0.906, 0.922]; // #E5E7EB
+const SURFACE_TAG: [f64; 3] = [0.941, 0.941, 0.941]; // #F0F0F0
+const ACCENT: [f64; 3] = [0.945, 0.353, 0.141]; // Signal Orange (#F15A24)
+
+// Geometric vector wordmark for "FLAC" (normalized to origin 0..276 x 0..48 Y-down space).
+const FLAC_WORDMARK_PDF_PATH: &str = "\
+0 0 m 62 0 l 62 10 l 13 10 l 13 22 l 50 22 l 50 32 l 13 32 l 13 48 l 0 48 l h \
+74 0 m 87 0 l 87 38 l 128 38 l 128 48 l 74 48 l h \
+170 0 m 206 48 l 191 48 l 170 18 l 149 48 l 134 48 l h \
+218 12 m 218 4 222.67 0 232 0 c 276 0 l 276 10 l 234 10 l 232 10 231 11.33 231 14 c 231 34 l 231 36.67 232 38 234 38 c 276 38 l 276 48 l 232 48 l 222.67 48 218 44 218 36 c h";
+
+// Pure PDF 1.4 vector geometry for the Falcon Precision mark (normalized 512x512
+// Y-down SVG viewBox; mapped into PDF's Y-up coordinate space via a negative Y scale
+// transform inside `PageBuilder::draw_falcon_mark`). Zero raster/PNG overhead.
+const FALCON_BODY_PDF_PATHS: &[&str] = &[
+    "428.35 168.79 m 436.93 185.11 436.61 203.41 428.77 215.85 c 413.61 203.41 389.87 197.55 363.62 197.55 c 305.29 197.55 253.92 231.85 236.03 261.77 c 207.69 236.26 l 224.84 212.1 265.83 191.39 288.13 184.93 c 251.32 169.87 204.35 168.83 167.88 176.99 c 187.34 166.11 217.05 160.04 242.44 160.04 c 268.9 160.04 295.68 166.95 315.24 173.75 c 330.4 179.08 345.35 183.16 358.63 183.16 c 382.79 183.58 404.85 171.34 416.48 155.34 c 387.51 109.22 331.33 85.05 270.89 85.05 c 219.12 85.05 172.61 105.85 151.04 125.41 c 178.86 115.37 212.51 110.67 240.35 114.96 c 183.44 118.3 133.68 142.98 106.92 168.29 c 113.09 166.62 119.26 165.15 124.9 164.73 c 84.96 190.98 57.01 231.99 57.01 276.84 c 57.01 348.56 120.88 398.75 167.85 398.75 c 390.49 398.75 l 375.43 378.57 357.24 360.58 340.49 346.55 c 314.87 324.9 297.61 307.02 297.61 283.07 c 297.61 271.36 301.59 261.52 307.03 256.3 c 306.08 268.85 308.7 279.41 315.5 290.49 c 324.7 305.55 337.46 321.87 345.93 331.59 c 346.24 331.59 l 335.16 313.08 327.21 293.84 327.21 276.49 c 327.21 241.36 359.62 217.33 393.19 217.33 c 416.72 217.33 441.6 227.47 440.77 248.07 c 448.4 238.24 452.38 227.26 452.38 215.13 c 452.38 195.68 441.08 177.7 428.32 168.8 c h",
+    "409.23 169.28 m 407.25 171.06 409.13 177.02 413.63 177.13 c 416.76 177.23 419.17 178.38 420.74 180.06 c 420.53 171.69 413.94 168.13 409.23 169.29 c h",
+];
+
+const FALCON_ACCENT_PDF_PATHS: &[&str] = &[
+    "362.81 151.64 m 360.62 155.19 356.64 157.6 351.94 157.6 c 343.78 157.6 338.45 150.17 340.54 142.33 c 310.84 131.56 l 322.66 141.39 l 319.83 155.61 333.74 170.88 349.95 170.88 c 359.47 170.88 367.94 166.07 371.91 159.48 c 378.19 158.96 l 362.81 151.64 l h",
+    "105.12 251.0 m 101.25 251.0 98.22 253.93 98.22 257.59 c 98.22 281.33 l 98.22 284.99 101.35 288.13 105.12 288.13 c 108.88 288.13 112.12 285.2 112.12 281.33 c 112.12 257.59 l 112.12 253.93 108.99 251.0 105.12 251.0 c h",
+    "130.31 229.87 m 126.45 229.87 123.52 232.8 123.52 236.46 c 123.52 302.78 l 123.52 306.44 126.55 309.58 130.31 309.58 c 134.18 309.58 137.43 306.66 137.43 302.78 c 137.43 236.46 l 137.43 232.8 134.19 229.87 130.31 229.87 c h",
+    "155.56 204.43 m 151.69 204.43 148.87 207.46 148.87 211.02 c 148.87 327.39 l 148.87 331.16 151.8 334.29 155.56 334.29 c 159.43 334.29 162.78 331.37 162.78 327.39 c 162.78 211.02 l 162.78 207.46 159.43 204.43 155.56 204.43 c h",
+    "180.85 229.97 m 176.98 229.97 174.05 232.9 174.05 236.56 c 174.05 302.64 l 174.05 306.3 177.09 309.44 180.85 309.44 c 184.62 309.44 187.86 306.51 187.86 302.64 c 187.86 236.56 l 187.86 232.9 184.72 229.97 180.85 229.97 c h",
+    "206.15 251.1 m 202.28 251.1 199.25 254.03 199.25 257.69 c 199.25 281.22 l 199.25 284.77 202.28 287.8 206.15 287.8 c 209.91 287.8 212.84 284.98 212.84 281.22 c 212.84 257.69 l 212.84 254.03 209.81 251.1 206.15 251.1 c h",
+];
+
+// 360-degree precision ring (cx=256, cy=256, r=234, kappa=0.55228475*r=129.23).
+const FALCON_RING_PDF_PATH: &str = "490.00 256.00 m 490.00 385.23 385.23 490.00 256.00 490.00 c 126.77 490.00 22.00 385.23 22.00 256.00 c 22.00 126.77 126.77 22.00 256.00 22.00 c 385.23 22.00 490.00 126.77 490.00 256.00 c h";
 
 #[derive(Clone, Copy)]
 struct VerdictTone {
     label: &'static str,
     text: [f64; 3],
     bg: [f64; 3],
-    border: [f64; 3],
 }
 
+// Quiet, restrained pastel status pills matching the editorial print system.
 const TONE_OK: VerdictTone = VerdictTone {
     label: "GENUINE LOSSLESS",
-    text: [0.09, 0.42, 0.24],
-    bg: [0.91, 0.97, 0.93],
-    border: [0.64, 0.85, 0.72],
+    text: [0.271, 0.392, 0.286], // #456449
+    bg: [0.910, 0.957, 0.910],   // #E8F4E8
 };
 const TONE_PROB: VerdictTone = VerdictTone {
     label: "PROBABLY LOSSLESS",
-    text: [0.08, 0.40, 0.36],
-    bg: [0.91, 0.96, 0.96],
-    border: [0.62, 0.84, 0.82],
+    text: [0.235, 0.380, 0.365], // #3C615D
+    bg: [0.918, 0.953, 0.949],   // #EAF3F2
 };
 const TONE_WARN: VerdictTone = VerdictTone {
     label: "SUSPICIOUS",
-    text: [0.58, 0.37, 0.05],
-    bg: [0.99, 0.96, 0.89],
-    border: [0.92, 0.81, 0.56],
+    text: [0.549, 0.333, 0.333], // #8C5555
+    bg: [0.992, 0.941, 0.941],   // #FDF0F0
 };
 const TONE_BAD: VerdictTone = VerdictTone {
     label: "PROBABLE UPSCALE",
-    text: [0.63, 0.14, 0.17],
-    bg: [0.99, 0.92, 0.92],
-    border: [0.91, 0.67, 0.68],
+    text: [0.384, 0.341, 0.529], // #625787
+    bg: [0.953, 0.941, 0.980],   // #F3F0FA
 };
 const TONE_UNK: VerdictTone = VerdictTone {
     label: "INDETERMINATE",
-    text: [0.33, 0.37, 0.43],
-    bg: [0.94, 0.95, 0.96],
-    border: [0.76, 0.79, 0.83],
+    text: [0.420, 0.440, 0.470],
+    bg: [0.945, 0.950, 0.955],
 };
 const TONE_ERR: VerdictTone = VerdictTone {
     label: "NO VERDICT (ERROR)",
-    text: [0.62, 0.11, 0.16],
-    bg: [0.99, 0.91, 0.92],
-    border: [0.90, 0.62, 0.65],
+    text: [0.580, 0.260, 0.280],
+    bg: [0.988, 0.933, 0.937],
 };
 
 #[derive(Debug, Clone)]
@@ -198,6 +224,11 @@ pub fn format_pdf_target_labels(
         .map(|s| (*s).to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| if is_single_file { "track.flac".to_string() } else { "Album".to_string() });
+    let display_basename = if is_single_file {
+        clean_track_display_title(&basename).to_string()
+    } else {
+        basename.clone()
+    };
 
     let tag_album = results.iter().find_map(|r| {
         let raw_tag = r
@@ -215,7 +246,7 @@ pub fn format_pdf_target_labels(
 
     if !privacy.include_folder_names {
         if is_single_file {
-            return (basename.clone(), basename);
+            return (display_basename.clone(), display_basename);
         }
         if let Some(title) = tag_album {
             return (title.clone(), title);
@@ -227,9 +258,9 @@ pub fn format_pdf_target_labels(
     }
 
     if privacy.include_drive_path {
-        (raw.into_owned(), basename)
+        (raw.into_owned(), display_basename)
     } else {
-        (basename.clone(), basename)
+        (display_basename.clone(), display_basename)
     }
 }
 
@@ -424,7 +455,7 @@ fn pdf_escape_winansi(s: &str) -> String {
 /// Approximate width of text in points for Helvetica, accounting for WinAnsi expansions
 /// (`σ` -> `sigma`, `≤` -> `<=`, `≥` -> `>=`) and wide uppercase glyphs (`W`, `M`, `G`, `O`, `Q`).
 fn approx_text_width(text: &str, font: Font, size: f64) -> f64 {
-    let scale = if matches!(font, Font::Bold) { 1.07 } else { 1.0 };
+    let scale = if matches!(font, Font::Bold) { 1.03 } else { 1.0 };
     let mut units = 0.0;
     for ch in text.chars() {
         let w = match ch {
@@ -442,6 +473,30 @@ fn approx_text_width(text: &str, font: Font, size: f64) -> f64 {
         units += w;
     }
     units * size * scale
+}
+
+/// Exact Adobe AFM Helvetica-Bold width in points for uppercase status pills,
+/// keeping rounded verdict badges visually centered with symmetric padding.
+fn approx_pill_text_width(label: &str, size: f64, char_space: f64) -> f64 {
+    let mut units = 0.0;
+    let mut count = 0usize;
+    for ch in label.chars() {
+        count += 1;
+        let w = match ch {
+            ' ' | 'I' => 0.278,
+            'J' => 0.556,
+            'F' | 'L' | 'T' | 'Z' => 0.611,
+            'E' | 'P' | 'S' | 'V' | 'X' | 'Y' => 0.667,
+            'A' | 'B' | 'C' | 'D' | 'H' | 'K' | 'N' | 'R' | 'U' => 0.722,
+            'G' | 'O' | 'Q' => 0.778,
+            'M' => 0.833,
+            'W' => 0.944,
+            '-' => 0.333,
+            _ => 0.611,
+        };
+        units += w;
+    }
+    units * size + (count.saturating_sub(1) as f64) * char_space
 }
 
 fn wrap_text(text: &str, font: Font, size: f64, max_w: f64) -> Vec<String> {
@@ -554,6 +609,57 @@ impl PageBuilder {
         let _ = writeln!(self.ops, "{lw:.2} w {x:.2} {y_bot:.2} {w:.2} {h:.2} re S");
     }
 
+    fn round_rect_path(&mut self, x: f64, y_top: f64, w: f64, h: f64, r: f64) {
+        use std::fmt::Write;
+        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        let k = r * 0.552_284_75;
+        let x0 = x;
+        let x1 = x + w;
+        let yt = Self::py(y_top);
+        let yb = Self::py(y_top + h);
+        let _ = writeln!(
+            self.ops,
+            "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+             {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+             {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+             {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c h",
+            x0 + r, yt,
+            x1 - r, yt,
+            x1 - r + k, yt, x1, yt - r + k, x1, yt - r,
+            x1, yb + r,
+            x1, yb + r - k, x1 - r + k, yb, x1 - r, yb,
+            x0 + r, yb,
+            x0 + r - k, yb, x0, yb + r - k, x0, yb + r,
+            x0, yt - r,
+            x0, yt - r + k, x0 + r - k, yt, x0 + r, yt,
+        );
+    }
+
+    fn fill_round_rect(&mut self, x: f64, y_top: f64, w: f64, h: f64, r: f64, c: [f64; 3]) {
+        self.set_fill(c);
+        self.round_rect_path(x, y_top, w, h, r);
+        self.ops.push_str("f\n");
+    }
+
+    fn fill_circle(&mut self, cx: f64, cy_top: f64, r: f64, c: [f64; 3]) {
+        use std::fmt::Write;
+        self.set_fill(c);
+        let cy = Self::py(cy_top);
+        let k = r * 0.552_284_75;
+        let _ = writeln!(
+            self.ops,
+            "{:.2} {:.2} m {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+             {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+             {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+             {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c h f",
+            cx + r, cy,
+            cx + r, cy + k, cx + k, cy + r, cx, cy + r,
+            cx - k, cy + r, cx - r, cy + k, cx - r, cy,
+            cx - r, cy - k, cx - k, cy - r, cx, cy - r,
+            cx + k, cy - r, cx + r, cy - k, cx + r, cy,
+        );
+    }
+
     fn line(&mut self, x1: f64, y1_top: f64, x2: f64, y2_top: f64, lw: f64, c: [f64; 3]) {
         use std::fmt::Write;
         self.set_stroke(c);
@@ -577,9 +683,47 @@ impl PageBuilder {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn text_tracked(
+        &mut self,
+        x: f64,
+        y_top: f64,
+        font: Font,
+        size: f64,
+        char_space: f64,
+        c: [f64; 3],
+        s: &str,
+    ) {
+        use std::fmt::Write;
+        self.set_fill(c);
+        let baseline = Self::py(y_top + size * 0.80);
+        let escaped = pdf_escape_winansi(s);
+        let _ = writeln!(
+            self.ops,
+            "BT {char_space:.2} Tc {} {size:.2} Tf 1 0 0 1 {x:.2} {baseline:.2} Tm ({escaped}) Tj 0 Tc ET",
+            font.tag()
+        );
+    }
+
     fn text_right(&mut self, right_x: f64, y_top: f64, font: Font, size: f64, c: [f64; 3], s: &str) {
         let w = approx_text_width(s, font, size);
         self.text(right_x - w, y_top, font, size, c, s);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_right_tracked(
+        &mut self,
+        right_x: f64,
+        y_top: f64,
+        font: Font,
+        size: f64,
+        char_space: f64,
+        c: [f64; 3],
+        s: &str,
+    ) {
+        let chars = s.chars().count();
+        let w = approx_text_width(s, font, size) + (chars.saturating_sub(1) as f64) * char_space;
+        self.text_tracked(right_x - w, y_top, font, size, char_space, c, s);
     }
 
     fn text_center(&mut self, center_x: f64, y_top: f64, font: Font, size: f64, c: [f64; 3], s: &str) {
@@ -597,18 +741,114 @@ impl PageBuilder {
         );
     }
 
-    fn draw_footer(&mut self, album_label: &str, page_num: usize, total_pages: usize) {
-        let line_y = PAGE_H - 14.0 * MM;
-        self.line(MARGIN_L, line_y, PAGE_W - MARGIN_R, line_y, 0.45, RULE);
-        let left = truncate_to_width(
-            &format!("FLAC VERIFIER — {album_label}"),
-            Font::Regular,
-            7.5,
-            CONTENT_W * 0.65,
+    fn draw_falcon_mark(&mut self, x: f64, y_top: f64, size: f64) {
+        use std::fmt::Write;
+        let s = size / 512.0;
+        let y_pdf_top = Self::py(y_top);
+        let _ = writeln!(self.ops, "q {s:.6} 0 0 -{s:.6} {x:.2} {y_pdf_top:.2} cm");
+        // Paint 360-degree Signal Orange precision ring first, then Obsidian Ink body and orange accents.
+        self.set_stroke(ACCENT);
+        let _ = writeln!(self.ops, "20.00 w {FALCON_RING_PDF_PATH} S");
+        self.set_fill(INK);
+        for path in FALCON_BODY_PDF_PATHS {
+            let _ = writeln!(self.ops, "{path} f");
+        }
+        self.set_fill(ACCENT);
+        for path in FALCON_ACCENT_PDF_PATHS {
+            let _ = writeln!(self.ops, "{path} f");
+        }
+        let _ = writeln!(self.ops, "Q");
+    }
+
+    fn draw_flac_wordmark(&mut self, x: f64, y_top: f64, height: f64, c: [f64; 3]) {
+        use std::fmt::Write;
+        let s = height / 48.0;
+        let y_pdf_top = Self::py(y_top);
+        let _ = writeln!(self.ops, "q {s:.6} 0 0 -{s:.6} {x:.2} {y_pdf_top:.2} cm");
+        self.set_fill(c);
+        let _ = writeln!(self.ops, "{FLAC_WORDMARK_PDF_PATH} f");
+        let _ = writeln!(self.ops, "Q");
+    }
+
+    fn draw_pill(&mut self, x: f64, y_top: f64, label: &str, tone: VerdictTone) -> f64 {
+        let size = 7.0;
+        let char_space = 0.35;
+        let text_w = approx_pill_text_width(label, size, char_space);
+        let pad_x = 8.5;
+        let pill_w = text_w + pad_x * 2.0;
+        let pill_h = 15.0;
+        self.fill_round_rect(x, y_top, pill_w, pill_h, pill_h * 0.5, tone.bg);
+        self.text_tracked(x + pad_x, y_top + 4.3, Font::Bold, size, char_space, tone.text, label);
+        pill_w
+    }
+
+    fn draw_pill_right(&mut self, right_x: f64, y_top: f64, label: &str, tone: VerdictTone) -> f64 {
+        let size = 7.0;
+        let char_space = 0.35;
+        let text_w = approx_pill_text_width(label, size, char_space);
+        let pad_x = 8.5;
+        let pill_w = text_w + pad_x * 2.0;
+        self.draw_pill(right_x - pill_w, y_top, label, tone)
+    }
+
+    fn draw_running_header(&mut self, left_label: &str, right_label: &str) -> f64 {
+        let y = MARGIN_T - 2.0;
+        let mark_s = 16.0;
+        self.draw_falcon_mark(MARGIN_L, y, mark_s);
+        let left_trunc = truncate_to_width(left_label, Font::Bold, 7.2, CONTENT_W * 0.56);
+        self.text_tracked(
+            MARGIN_L + mark_s + 7.5,
+            y + 4.8,
+            Font::Bold,
+            7.2,
+            0.55,
+            INK,
+            &left_trunc,
         );
-        self.text(MARGIN_L, line_y + 3.2, Font::Regular, 7.5, INK_SEC, &left);
-        let right = format!("Page {page_num} of {total_pages}  ·  engine {ENGINE_VERSION}");
-        self.text_right(PAGE_W - MARGIN_R, line_y + 3.2, Font::Regular, 7.5, INK_SEC, &right);
+        let right_trunc = truncate_to_width(right_label, Font::Regular, 7.0, CONTENT_W * 0.38);
+        self.text_right_tracked(
+            PAGE_W - MARGIN_R,
+            y + 4.9,
+            Font::Regular,
+            7.0,
+            0.45,
+            INK_MUTED_3,
+            &right_trunc,
+        );
+        let line_y = y + mark_s + 9.0;
+        self.line(MARGIN_L, line_y, PAGE_W - MARGIN_R, line_y, 0.75, RULE_STRONG);
+        line_y + 16.0
+    }
+
+    fn draw_footer(&mut self, album_label: &str, page_num: usize, total_pages: usize) {
+        let line_y = PAGE_H - MARGIN_B - 14.0;
+        self.line(MARGIN_L, line_y, PAGE_W - MARGIN_R, line_y, 0.75, RULE_STRONG);
+        let ty = line_y + 6.5;
+
+        let brand_lbl = "FLAC VERIFIER";
+        self.text_tracked(MARGIN_L, ty, Font::Bold, 7.0, 0.45, INK, brand_lbl);
+        let bw = approx_text_width(brand_lbl, Font::Bold, 7.0)
+            + (brand_lbl.chars().count().saturating_sub(1) as f64) * 0.45;
+        let eng_lbl = format!("  ·  ENGINE {ENGINE_VERSION}  ·  PURE RUST");
+        self.text_tracked(MARGIN_L + bw + 2.0, ty, Font::Regular, 7.0, 0.4, INK_MUTED_3, &eng_lbl);
+        let ew = approx_text_width(&eng_lbl, Font::Regular, 7.0)
+            + (eng_lbl.chars().count().saturating_sub(1) as f64) * 0.4;
+
+        let tag_x = MARGIN_L + bw + ew + 8.0;
+        self.fill_rect(tag_x, ty - 1.5, 22.0, 10.5, SURFACE_TAG);
+        self.text_center(tag_x + 11.0, ty + 0.5, Font::Bold, 6.5, INK, "PDF");
+
+        let right = format!("PAGE {page_num:02} / {total_pages:02}");
+        let right_w = approx_text_width(&right, Font::Bold, 7.0)
+            + (right.chars().count().saturating_sub(1) as f64) * 0.45;
+        let album_x = tag_x + 22.0 + 12.0;
+        let max_album_w = (PAGE_W - MARGIN_R - right_w - 14.0 - album_x).max(0.0);
+        if max_album_w > 24.0 {
+            let album_disp = truncate_to_width(album_label, Font::Regular, 7.0, max_album_w);
+            self.text(album_x, ty, Font::Regular, 7.0, INK_MUTED_3, &album_disp);
+        }
+
+        self.text_right_tracked(PAGE_W - MARGIN_R, ty, Font::Bold, 7.0, 0.45, INK, &right);
     }
 }
 
@@ -856,85 +1096,165 @@ fn sort_results_by_original_index(results: &[Value]) -> Vec<Value> {
 
 // ─── Page Builders ───────────────────────────────────────────────────────────
 
+fn fmt_track_format_compact(meta: Option<&Value>) -> String {
+    let Some(m) = meta.filter(|v| v.is_object()) else {
+        return "—".to_string();
+    };
+    let bits = m
+        .get("bits_per_sample")
+        .and_then(|v| v.as_i64())
+        .map(|b| format!("{b}-bit"))
+        .unwrap_or_else(|| "?".into());
+    let sr = m
+        .get("sample_rate")
+        .and_then(|v| v.as_f64())
+        .map(|hz| {
+            let khz = hz / 1000.0;
+            if (khz - khz.round()).abs() < 0.05 {
+                format!("{:.0} kHz", khz)
+            } else {
+                format!("{khz:.1} kHz")
+            }
+        })
+        .unwrap_or_else(|| "?".into());
+    format!("{bits} / {sr}")
+}
+
+fn modal_album_format_line(results: &[Value]) -> String {
+    let mut freq: HashMap<String, usize> = HashMap::new();
+    for r in results {
+        let Some(m) = r.get("meta").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let ch_lbl = match m.get("canales").and_then(|v| v.as_i64()) {
+            Some(1) => "Mono PCM",
+            Some(2) => "Stereo PCM",
+            Some(c) if c > 2 => "Multichannel PCM",
+            _ => "PCM",
+        };
+        let key = format!("{} {ch_lbl}", fmt_track_format_compact(Some(m)));
+        *freq.entry(key).or_insert(0) += 1;
+    }
+    if let Some((best, _)) = freq.into_iter().max_by_key(|(_, n)| *n) {
+        format!("{best}  ·  FLAC Authenticity Verification")
+    } else {
+        "FLAC Authenticity & Lossless Verification".to_string()
+    }
+}
+
 fn build_cover_page(
     target_label: &str,
     is_single_track: bool,
     results: &[Value],
 ) -> PageBuilder {
     let mut page = PageBuilder::new();
+    let date_utc = format_utc_datetime();
+    let right_x = PAGE_W - MARGIN_R;
+    let footer_limit = PAGE_H - MARGIN_B - 24.0;
+
     let mut y = MARGIN_T;
 
-    page.text(MARGIN_L, y, Font::Bold, 12.0, ACCENT, "FLAC VERIFIER");
-    y += 15.0;
-    page.text(
-        MARGIN_L,
-        y,
+    // 1. Quiet Editorial Header: Falcon 360° + Geometric Vector FLAC VERIFIER lockup | Document Stamp.
+    let mark_size = 38.0;
+    page.draw_falcon_mark(MARGIN_L, y, mark_size);
+    let wx = MARGIN_L + mark_size + 11.0;
+    page.draw_flac_wordmark(wx, y + 1.5, 15.0, INK);
+    page.text_tracked(wx + 0.5, y + 19.5, Font::Bold, 6.6, 3.65, INK, "VERIFIER");
+    page.text_tracked(
+        wx + 0.5,
+        y + 29.5,
         Font::Regular,
-        9.5,
-        INK_SEC,
-        "Authenticity and lossless verification",
+        5.5,
+        1.4,
+        INK_MUTED_2,
+        "ANALYZE. VERIFY. TRUST.",
     );
-    y += 18.0;
-    page.line(MARGIN_L, y, PAGE_W - MARGIN_R, y, 0.9, ACCENT);
+
+    page.text_right(
+        right_x,
+        y + 5.0,
+        Font::Bold,
+        10.5,
+        INK,
+        "Forensic Audio Verification Report",
+    );
+    page.text_right_tracked(
+        right_x,
+        y + 20.5,
+        Font::Regular,
+        7.0,
+        0.55,
+        INK_MUTED_3,
+        &format!("ENGINE {ENGINE_VERSION}  ·  PURE RUST"),
+    );
+
+    y += mark_size + 14.0;
+    page.line(MARGIN_L, y, right_x, y, 0.75, RULE_STRONG);
+    y += 22.0;
+
+    // 2. Cover Title Block (generous whitespace, single surgical orange dot beside kicker).
+    let dossier_kicker = if is_single_track {
+        "TRACK AUDIT DOSSIER"
+    } else {
+        "ALBUM AUDIT DOSSIER"
+    };
+    page.fill_circle(MARGIN_L + 3.0, y + 3.4, 2.8, ACCENT);
+    page.text_tracked(MARGIN_L + 10.5, y, Font::Regular, 7.2, 0.85, INK_MUTED_3, dossier_kicker);
+    y += 14.0;
+
+    let title_size = if target_label.chars().count() > 48 { 14.0 } else { 22.0 };
+    let title_lead = if title_size < 18.0 { 17.5 } else { 26.0 };
+    let max_title_lines = if title_size < 18.0 { 4 } else { 3 };
+    let mut title_lines = wrap_text(target_label, Font::Bold, title_size, CONTENT_W);
+    if title_lines.len() > max_title_lines {
+        title_lines.truncate(max_title_lines);
+        if let Some(last) = title_lines.last_mut() {
+            *last = truncate_to_width(&format!("{last}..."), Font::Bold, title_size, CONTENT_W);
+        }
+    }
+    for line in &title_lines {
+        page.text(MARGIN_L, y, Font::Bold, title_size, INK, line);
+        y += title_lead;
+    }
+    y += 2.0;
+    let format_sub = modal_album_format_line(results);
+    page.text(MARGIN_L, y, Font::Regular, 10.5, INK_MUTED_1, &format_sub);
+    y += 24.0;
+    page.line(MARGIN_L, y, right_x, y, 0.5, RULE_SOFT);
     y += 16.0;
 
-    page.text(MARGIN_L, y, Font::Bold, 21.0, INK, "FLAC verification report");
-    y += 28.0;
-    for line in wrap_text(
-        "Forensic lossless audit: lossy transcodes, Hi-Res upscales, bit-depth inflation, and AI/neural bandwidth extension.",
-        Font::Regular,
-        9.5,
-        CONTENT_W,
-    ) {
-        page.text(MARGIN_L, y, Font::Regular, 9.5, INK_SEC, &line);
-        y += 13.0;
-    }
-    y += 12.0;
-
-    // Metadata block (cap long paths cleanly at 4 lines so cover never collides with footer)
+    // 3. 4-Column Open Metadata Ledger (pure white, crisp black rule below).
+    let total = results.len();
     let target_key = if is_single_track {
         "Track analyzed:"
     } else {
         "Album analyzed:"
     };
-    let meta_rows = [
-        (target_key, target_label),
-        ("Analysis date:", &format_utc_datetime()),
-        ("Engine version:", ENGINE_VERSION),
+    let meta_cols = [
+        ("ANALYSIS DATE", date_utc.as_str()),
+        ("ENGINE BUILD", &format!("{ENGINE_VERSION} (Pure Rust)")),
+        (
+            "FILES ANALYZED",
+            &format!("{total} FLAC {}", if total == 1 { "Track" } else { "Tracks" }),
+        ),
+        ("EXECUTION MODE", "Offline Local Audit"),
     ];
-    for (k, v) in meta_rows {
-        page.text(MARGIN_L, y, Font::Bold, 9.5, INK, k);
-        let val_x = MARGIN_L + 88.0;
-        let max_val_w = CONTENT_W - 88.0;
-        let mut wrapped = wrap_text(v, Font::Regular, 9.5, max_val_w);
-        if wrapped.len() > 4 {
-            wrapped.truncate(4);
-            if let Some(last) = wrapped.last_mut() {
-                *last = truncate_to_width(&format!("{last}..."), Font::Regular, 9.5, max_val_w);
-            }
-        }
-        for (i, line) in wrapped.iter().enumerate() {
-            page.text(val_x, y + (i as f64) * 12.5, Font::Regular, 9.5, INK, line);
-        }
-        y += (wrapped.len().max(1) as f64) * 12.5 + 3.0;
+    let col_step = CONTENT_W / 4.0;
+    for (i, (k, v)) in meta_cols.iter().enumerate() {
+        let cx = MARGIN_L + (i as f64) * col_step;
+        page.text_tracked(cx, y, Font::Regular, 6.8, 0.45, INK_MUTED_3, k);
+        let val_disp = truncate_to_width(v, Font::Bold, 8.8, col_step - 10.0);
+        page.text(cx, y + 12.5, Font::Bold, 8.8, INK, &val_disp);
     }
-    page.text(MARGIN_L, y, Font::Bold, 9.5, INK, "Files analyzed:");
-    page.text(
-        MARGIN_L + 88.0,
-        y,
-        Font::Regular,
-        9.5,
-        INK,
-        &results.len().to_string(),
-    );
-    y += 24.0;
+    y += 34.0;
+    page.line(MARGIN_L, y, right_x, y, 0.75, RULE_STRONG);
+    y += 20.0;
 
-    // Executive summary table
-    page.text(MARGIN_L, y, Font::Bold, 12.0, INK, "Executive summary");
-    y += 18.0;
-
+    // 4. Two-Column Executive Summary (Left: Quiet Verdict Ledger | Right: Editorial Conclusion).
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
     let mut errors = 0usize;
+    let mut md5_matches = 0usize;
+    let mut md5_mismatches = 0usize;
     for r in results {
         if has_error_message(r) || r.get("veredicto").is_none() {
             errors += 1;
@@ -942,121 +1262,310 @@ fn build_cover_page(
             let tone = verdict_tone(r);
             *counts.entry(tone.label).or_insert(0) += 1;
         }
-    }
-
-    let col_w = [76.0 * MM, 32.0 * MM, 32.0 * MM];
-    let table_w = col_w[0] + col_w[1] + col_w[2];
-    let row_h = 19.0;
-
-    // Header row
-    page.fill_rect(MARGIN_L, y, table_w, row_h, RAISED);
-    page.stroke_rect(MARGIN_L, y, table_w, row_h, 0.35, RULE);
-    page.text(MARGIN_L + 6.0, y + 5.5, Font::Bold, 8.0, INK_SEC, "VERDICT");
-    page.text_center(MARGIN_L + col_w[0] + col_w[1] * 0.5, y + 5.5, Font::Bold, 8.0, INK_SEC, "FILES");
-    page.text_center(
-        MARGIN_L + col_w[0] + col_w[1] + col_w[2] * 0.5,
-        y + 5.5,
-        Font::Bold,
-        8.0,
-        INK_SEC,
-        "PERCENTAGE",
-    );
-    y += row_h;
-
-    let total = results.len();
-    let ordered_tones = [TONE_OK, TONE_PROB, TONE_WARN, TONE_BAD, TONE_UNK];
-    for tone in ordered_tones {
-        let count = counts.get(tone.label).copied().unwrap_or(0);
-        if count == 0 {
-            continue;
+        match r.get("md5").and_then(|m| m.get("estado")).and_then(|v| v.as_str()) {
+            Some("match") => md5_matches += 1,
+            Some("mismatch") => md5_mismatches += 1,
+            _ => {}
         }
-        let pct = if total > 0 {
-            format!("{:.0} %", (count as f64) * 100.0 / (total as f64))
-        } else {
-            "0 %".to_string()
-        };
-        page.fill_rect(MARGIN_L, y, table_w, row_h, tone.bg);
-        page.stroke_rect(MARGIN_L, y, table_w, row_h, 0.35, RULE);
-        page.text(MARGIN_L + 6.0, y + 5.0, Font::Bold, 8.5, tone.text, tone.label);
-        page.text_center(
-            MARGIN_L + col_w[0] + col_w[1] * 0.5,
-            y + 5.0,
-            Font::Bold,
-            8.5,
-            tone.text,
-            &count.to_string(),
-        );
-        page.text_center(
-            MARGIN_L + col_w[0] + col_w[1] + col_w[2] * 0.5,
-            y + 5.0,
-            Font::Regular,
-            8.5,
-            tone.text,
-            &pct,
-        );
-        y += row_h;
+    }
+    let ok_n = counts.get(TONE_OK.label).copied().unwrap_or(0);
+    let prob_n = counts.get(TONE_PROB.label).copied().unwrap_or(0);
+    let pass_n = ok_n + prob_n;
+    let warn_n = counts.get(TONE_WARN.label).copied().unwrap_or(0);
+    let bad_n = counts.get(TONE_BAD.label).copied().unwrap_or(0);
+    let unk_n = counts.get(TONE_UNK.label).copied().unwrap_or(0);
+
+    let left_w = CONTENT_W * 0.42;
+    let gutter = 24.0;
+    let right_col_x = MARGIN_L + left_w + gutter;
+    let right_col_w = CONTENT_W - left_w - gutter;
+
+    page.text_tracked(MARGIN_L, y, Font::Regular, 7.0, 0.7, INK_MUTED_3, "EXECUTIVE SUMMARY VERDICTS");
+    page.text_tracked(right_col_x, y, Font::Regular, 7.0, 0.7, INK_MUTED_3, "AUDIT CONCLUSION");
+    y += 16.0;
+
+    let mut ly = y;
+    let ordered_tones = [TONE_OK, TONE_PROB, TONE_WARN, TONE_BAD, TONE_UNK];
+    let mut rows_drawn = 0usize;
+    let mut active_buckets: Vec<(VerdictTone, usize)> = Vec::new();
+    for tone in ordered_tones {
+        let c = counts.get(tone.label).copied().unwrap_or(0);
+        if c > 0 {
+            active_buckets.push((tone, c));
+        }
     }
     if errors > 0 {
-        let pct = if total > 0 {
-            format!("{:.0} %", (errors as f64) * 100.0 / (total as f64))
-        } else {
-            "0 %".to_string()
-        };
-        page.fill_rect(MARGIN_L, y, table_w, row_h, TONE_ERR.bg);
-        page.stroke_rect(MARGIN_L, y, table_w, row_h, 0.35, RULE);
-        page.text(MARGIN_L + 6.0, y + 5.0, Font::Bold, 8.5, TONE_ERR.text, TONE_ERR.label);
-        page.text_center(
-            MARGIN_L + col_w[0] + col_w[1] * 0.5,
-            y + 5.0,
-            Font::Bold,
-            8.5,
-            TONE_ERR.text,
-            &errors.to_string(),
-        );
-        page.text_center(
-            MARGIN_L + col_w[0] + col_w[1] + col_w[2] * 0.5,
-            y + 5.0,
-            Font::Regular,
-            8.5,
-            TONE_ERR.text,
-            &pct,
-        );
-        y += row_h;
+        active_buckets.push((TONE_ERR, errors));
     }
 
-    // TOTAL row
-    page.fill_rect(MARGIN_L, y, table_w, row_h, RAISED);
-    page.stroke_rect(MARGIN_L, y, table_w, row_h, 0.35, RULE);
-    page.text(MARGIN_L + 6.0, y + 5.0, Font::Bold, 8.5, INK, "TOTAL");
-    page.text_center(
-        MARGIN_L + col_w[0] + col_w[1] * 0.5,
-        y + 5.0,
-        Font::Bold,
-        8.5,
-        INK,
-        &total.to_string(),
-    );
-    page.text_center(
-        MARGIN_L + col_w[0] + col_w[1] + col_w[2] * 0.5,
-        y + 5.0,
-        Font::Bold,
-        8.5,
-        INK,
-        "100 %",
-    );
-    y += row_h + 16.0;
-
-    let footer_limit = PAGE_H - MARGIN_B - 14.0;
-    let methodology = "Each verdict combines deterministic forensic checks: STREAMINFO MD5 stream integrity, lapped-transform codec lattice inversion (MDCT/PQMF/CELT/WMA and HE-AAC SBR), AI/neural vocoder and spectral-folding detection, Hi-Res/DSD ultrasonic morphology, and 24/32-bit algebraic LSB audits. Offline AccurateRip CRCs are reported separately for CDDA tracks and do not affect the verdict. A track with a confirmed blocking defect never receives the top verdict.";
-    for line in wrap_text(methodology, Font::Regular, 9.0, CONTENT_W) {
-        if y + 12.5 > footer_limit {
-            break;
+    for (idx, (tone, count)) in active_buckets.iter().enumerate() {
+        page.draw_pill(MARGIN_L, ly, tone.label, *tone);
+        let denom = format!("/ {total:02} {}", if total == 1 { "file" } else { "files" });
+        let denom_w = approx_text_width(&denom, Font::Regular, 7.8);
+        page.text_right(MARGIN_L + left_w, ly + 4.0, Font::Regular, 7.8, INK_MUTED_3, &denom);
+        page.text_right(
+            MARGIN_L + left_w - denom_w - 4.0,
+            ly + 3.4,
+            Font::Bold,
+            9.2,
+            INK,
+            &format!("{count:02}"),
+        );
+        ly += 21.0;
+        if idx + 1 < active_buckets.len() {
+            page.line(MARGIN_L, ly - 3.5, MARGIN_L + left_w, ly - 3.5, 0.45, RULE_SOFT);
         }
-        page.text(MARGIN_L, y, Font::Regular, 9.0, INK_SEC, &line);
-        y += 12.5;
+        rows_drawn += 1;
+    }
+    if rows_drawn == 0 {
+        page.text(MARGIN_L, ly + 2.0, Font::Regular, 8.8, INK_MUTED_1, "No evaluated verdicts.");
+        ly += 20.0;
+    }
+
+    // Right column: Calm editorial Audit Conclusion prose
+    let mut ry = y;
+    let lead_para = if errors == 0 && bad_n == 0 && warn_n == 0 && pass_n == total && total > 0 {
+        if total == 1 {
+            "The submitted track passes complete bit-exact and spectral provenance verification with zero lossy codec artifacts detected.".to_string()
+        } else {
+            format!("All {total} submitted tracks pass complete bit-exact and spectral provenance verification with zero lossy codec artifacts detected.")
+        }
+    } else if unk_n == total && total > 0 {
+        "Submitted audio does not contain sufficient active signal to issue a definitive lossless or lossy provenance verdict.".to_string()
+    } else {
+        format!(
+            "{pass_n} of {total} submitted {} pass lossless provenance verification. {warn_n} flagged suspicious and {} flagged as probable upscale or decode error.",
+            if total == 1 { "track" } else { "tracks" },
+            bad_n + errors,
+        )
+    };
+    for line in wrap_text(&lead_para, Font::Regular, 9.6, right_col_w) {
+        page.text(right_col_x, ry, Font::Regular, 9.6, INK, &line);
+        ry += 14.2;
+    }
+    ry += 6.0;
+    let detail_para = if md5_mismatches > 0 {
+        format!(
+            "STREAMINFO MD5 verification detected {md5_mismatches} stream corruption mismatch(es). Re-acquisition from verified archival source media is strongly recommended."
+        )
+    } else if md5_matches == total && total > 0 {
+        "All embedded STREAMINFO MD5 signatures match decoded PCM streams with zero frame corruption. Detailed per-track telemetry and Magma spectrograms follow.".to_string()
+    } else {
+        "Each track was audited deterministically across STREAMINFO MD5 integrity, codec transform lattices, ultrasonic morphology, and bit-depth LSB utilization.".to_string()
+    };
+    for line in wrap_text(&detail_para, Font::Regular, 8.6, right_col_w) {
+        page.text(right_col_x, ry, Font::Regular, 8.6, INK_MUTED_1, &line);
+        ry += 12.8;
+    }
+
+    y = ly.max(ry) + 16.0;
+    page.line(MARGIN_L, y, right_x, y, 0.5, RULE_SOFT);
+    y += 18.0;
+
+    // 5. Three-Column Methodology Note (Column 1 carries the single surgical Signal Orange accent rule).
+    page.text_tracked(MARGIN_L, y, Font::Regular, 7.0, 0.7, INK_MUTED_3, "METHODOLOGY NOTE");
+    y += 14.0;
+
+    let m_gap = 18.0;
+    let m_w = (CONTENT_W - m_gap * 2.0) / 3.0;
+    let method_cols = [
+        (
+            true,
+            "STREAMINFO MD5",
+            "Full RFC 9639 PCM decoding verifies every uncompressed audio stream against its embedded 128-bit STREAMINFO MD5 digest and 24/32-bit algebraic LSB audits.",
+        ),
+        (
+            false,
+            "Codec Lattice Inversion",
+            "Deterministic checks invert lapped-transform codec lattices (MDCT, PQMF, CELT, WMA, HE-AAC SBR), AI/neural vocoders, and Hi-Res/DSD morphology. A track with a confirmed blocking defect never receives the top verdict.",
+        ),
+        (
+            false,
+            "Offline AccurateRip CRCs",
+            "Offline AccurateRip CRCs are reported separately for CDDA tracks and do not affect the verdict. All analysis executes locally with zero network transmission.",
+        ),
+    ];
+    let mut m_bottom = y;
+    for (i, (is_orange, title, desc)) in method_cols.iter().enumerate() {
+        let mx = MARGIN_L + (i as f64) * (m_w + m_gap);
+        if *is_orange {
+            page.line(mx, y, mx + m_w, y, 1.6, ACCENT);
+        } else {
+            page.line(mx, y, mx + m_w, y, 0.75, RULE_MID);
+        }
+        page.text(mx, y + 9.0, Font::Bold, 9.0, INK, title);
+        let mut cy = y + 23.0;
+        for line in wrap_text(desc, Font::Regular, 7.8, m_w) {
+            if cy + 10.8 > footer_limit {
+                break;
+            }
+            page.text(mx, cy, Font::Regular, 7.8, INK_MUTED_1, &line);
+            cy += 10.8;
+        }
+        if cy > m_bottom {
+            m_bottom = cy;
+        }
+    }
+
+    y = m_bottom + 14.0;
+
+    // 6. Plain-Language Verdict Guide on Cover (zero track-count confusion for any album size).
+    let min_guide_h = 96.0;
+    if y + min_guide_h <= footer_limit {
+        page.line(MARGIN_L, y, right_x, y, 0.5, RULE_SOFT);
+        y += 16.0;
+        page.text_tracked(MARGIN_L, y, Font::Regular, 7.0, 0.7, INK_MUTED_3, "VERDICT GUIDE");
+        y += 14.0;
+
+        let c_meaning = MARGIN_L + 124.0;
+        page.text_tracked(MARGIN_L, y, Font::Regular, 6.6, 0.5, INK_MUTED_3, "VERDICT");
+        page.text_tracked(c_meaning, y, Font::Regular, 6.6, 0.5, INK_MUTED_3, "WHAT IT MEANS");
+        y += 12.0;
+        page.line(MARGIN_L, y, right_x, y, 0.75, RULE_STRONG);
+        y += 5.0;
+
+        let guide_rows = [
+            (
+                TONE_OK,
+                "Confirmed authentic lossless audio with intact spectrum and no lossy transcode markers.",
+            ),
+            (
+                TONE_PROB,
+                "Consistent with a lossless master; minor acoustic or mastering traits noted without lossy proof.",
+            ),
+            (
+                TONE_WARN,
+                "Anomalies detected (such as an unexplained frequency cut-off or codec traces) needing review.",
+            ),
+            (
+                TONE_BAD,
+                "Strong evidence of a lossy transcode (MP3, AAC, Opus), padded bit depth, or upsampling.",
+            ),
+        ];
+        let row_h = 22.0;
+        for (tone, desc) in &guide_rows {
+            if y + row_h > footer_limit - 14.0 {
+                break;
+            }
+            page.draw_pill(MARGIN_L, y + 2.0, tone.label, *tone);
+            page.text(
+                c_meaning,
+                y + 5.2,
+                Font::Regular,
+                8.0,
+                INK_MUTED_1,
+                &truncate_to_width(desc, Font::Regular, 8.0, right_x - c_meaning),
+            );
+            y += row_h;
+            page.line(MARGIN_L, y - 1.5, right_x, y - 1.5, 0.45, RULE_SOFT);
+        }
+
+        let nav_hint = if total > 1 {
+            format!(
+                "Per-track spectrograms start on Page 02 · Complete {total}-track summary on the final page."
+            )
+        } else {
+            "Detailed spectrogram and forensic telemetry follow on Page 02.".to_string()
+        };
+        if y + 12.0 <= footer_limit {
+            page.text(MARGIN_L, y + 6.0, Font::Regular, 7.4, INK_MUTED_3, &nav_hint);
+            let target_caption = truncate_to_width(
+                &format!("{target_key} {target_label}"),
+                Font::Regular,
+                7.4,
+                CONTENT_W * 0.36,
+            );
+            page.text_right(right_x, y + 6.0, Font::Regular, 7.4, INK_MUTED_3, &target_caption);
+        } else {
+            let target_caption = truncate_to_width(
+                &format!("{target_key} {target_label}"),
+                Font::Regular,
+                7.4,
+                CONTENT_W,
+            );
+            page.text(MARGIN_L, footer_limit - 10.0, Font::Regular, 7.4, INK_MUTED_3, &target_caption);
+        }
+    } else {
+        let target_caption = truncate_to_width(
+            &format!("{target_key} {target_label}"),
+            Font::Regular,
+            7.4,
+            CONTENT_W,
+        );
+        page.text(MARGIN_L, y + 4.0, Font::Regular, 7.4, INK_MUTED_3, &target_caption);
     }
 
     page
+}
+
+/// Strip `.flac` extension and common leading disc/track numbering prefixes
+/// (`01-01 `, `1-02 - `, `01. `, `01 - `, `01_`, zero-padded `01 `) for clean
+/// display titles while preserving numeric song titles (`1989`, `7 Rings`, `24K Magic`, `2-Step`).
+fn clean_track_display_title(filename: &str) -> &str {
+    let stem = filename
+        .strip_suffix(".flac")
+        .or_else(|| filename.strip_suffix(".FLAC"))
+        .unwrap_or(filename);
+    let trimmed = stem.trim_start();
+    let d1_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+
+    // 1. Disc-track prefix: `01-01 Song`, `1-02 - Song`, `02.07. Song`, `01-03_Song`.
+    if (1..=2).contains(&d1_len) {
+        let after_d1 = trimmed[d1_len..].trim_start();
+        if let Some(sep1) = after_d1.chars().next().filter(|c| matches!(c, '-' | '.')) {
+            let after_sep1 = after_d1[sep1.len_utf8()..].trim_start();
+            let d2_len = after_sep1.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if (1..=3).contains(&d2_len) {
+                let after_d2 = &after_sep1[d2_len..];
+                if let Some(next_ch) = after_d2.chars().next() {
+                    if next_ch.is_whitespace() || matches!(next_ch, '-' | '.' | '_' | ')' | '–' | '—') {
+                        let cleaned = after_d2.trim_start_matches(|c: char| {
+                            c.is_whitespace() || matches!(c, '-' | '.' | '_' | ')' | '–' | '—')
+                        });
+                        if !cleaned.is_empty() && !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+                            return cleaned;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Track number with explicit separator: `01 - Song`, `01. Song`, `01_Song`, `1) Song`.
+    if (1..=3).contains(&d1_len) {
+        let raw_after_d1 = &trimmed[d1_len..];
+        let had_ws_before = raw_after_d1.starts_with(char::is_whitespace);
+        let after_d1 = raw_after_d1.trim_start();
+        if let Some(sep) = after_d1
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '-' | '.' | '_' | ')' | '–' | '—'))
+        {
+            let rest_after_sep = &after_d1[sep.len_utf8()..];
+            let had_ws_after = rest_after_sep.starts_with(char::is_whitespace);
+            let is_hyphen_compound =
+                sep == '-' && d1_len == 1 && !had_ws_before && !had_ws_after;
+            if !is_hyphen_compound {
+                let cleaned = rest_after_sep.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '-' | '.' | '_' | '–' | '—')
+                });
+                if !cleaned.is_empty() && !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+                    return cleaned;
+                }
+            }
+        }
+        // 3. Zero-padded track number + space: `01 Song` (preserves `7 Rings`, `21 Guns`, `1989`).
+        if d1_len == 2 && trimmed.starts_with('0') {
+            if let Some(rest) = trimmed[2..].strip_prefix(' ') {
+                let cleaned = rest.trim_start();
+                if !cleaned.is_empty() && !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+                    return cleaned;
+                }
+            }
+        }
+    }
+
+    stem
 }
 
 fn build_track_pages(
@@ -1067,71 +1576,143 @@ fn build_track_pages(
 ) -> Vec<PageBuilder> {
     let mut pages: Vec<PageBuilder> = Vec::new();
     let mut page = PageBuilder::new();
-    let mut y = MARGIN_T;
-    let footer_limit = PAGE_H - MARGIN_B - 14.0;
+    let footer_limit = PAGE_H - MARGIN_B - 24.0;
+    let right_x = PAGE_W - MARGIN_R;
+    let date_utc = format_utc_datetime();
 
     let filename = res
         .get("archivo")
         .and_then(|v| v.as_str())
         .unwrap_or("?");
-    let heading = truncate_to_width(
-        &format!("{index} of {total_tracks}  ·  {filename}"),
-        Font::Bold,
-        12.0,
-        CONTENT_W,
-    );
+    let track_title = clean_track_display_title(filename);
     let cont_heading = truncate_to_width(
-        &format!("{index} of {total_tracks}  ·  {filename} (continued)"),
+        &format!("TRACK {index:02} OF {total_tracks:02}  ·  {track_title} (continued)"),
         Font::Bold,
-        11.0,
+        9.5,
         CONTENT_W,
     );
-    page.text(MARGIN_L, y, Font::Bold, 12.0, INK, &heading);
-    y += 18.0;
 
-    // Verdict badge
-    let tone = verdict_tone(res);
-    let badge_h = 22.0;
-    page.fill_rect(MARGIN_L, y, CONTENT_W, badge_h, tone.bg);
-    page.stroke_rect(MARGIN_L, y, CONTENT_W, badge_h, 0.7, tone.border);
-    let badge_text = if has_error_message(res) {
-        tone.label.to_string()
-    } else if is_indeterminate_verdict(res) {
-        format!("{}  ·  score —", tone.label)
-    } else {
-        format!("{}  ·  score {}", tone.label, fmt_pct(res.get("score")))
-    };
-    page.text_center(
-        MARGIN_L + CONTENT_W * 0.5,
-        y + 5.8,
-        Font::Bold,
-        10.5,
-        tone.text,
-        &badge_text,
+    // 1. Minimal Running Header matching Juice Sheet 02.
+    let mut y = page.draw_running_header(
+        &format!("FLAC VERIFIER  ·  TRACK {index:02} — FORENSIC TELEMETRY"),
+        &format!("ENGINE {ENGINE_VERSION}  ·  {date_utc}"),
     );
-    y += badge_h + 10.0;
 
-    if let Some(err_str) = res.get("error").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-        let mut err_lines = wrap_text(&format!("Could not analyze: {err_str}"), Font::Regular, 9.0, CONTENT_W);
-        if err_lines.len() > 6 {
-            err_lines.truncate(6);
-            if let Some(last) = err_lines.last_mut() {
-                *last = truncate_to_width(&format!("{last}..."), Font::Regular, 9.0, CONTENT_W);
-            }
-        }
-        for line in err_lines {
-            page.text(MARGIN_L, y, Font::Regular, 9.0, TONE_ERR.text, &line);
-            y += 12.0;
-        }
-        y += 6.0;
-    }
-
-    // 4-column technical table (label, value, label, value)
+    // 2. Quiet Editorial Track Header (Left: kicker + title + filename | Right: VERDICT + muted pastel pill + score).
+    let tone = verdict_tone(res);
     let meta = res.get("meta");
     let esp = res.get("esp");
     let bdi = res.get("bdi");
     let md5 = res.get("md5");
     let clip = res.get("clip");
+    let md5_state = md5.and_then(|m| m.get("estado")).and_then(|v| v.as_str());
+
+    page.text_tracked(
+        MARGIN_L,
+        y,
+        Font::Regular,
+        7.2,
+        0.75,
+        INK_MUTED_3,
+        &format!("TRACK {index:02} OF {total_tracks:02}"),
+    );
+    page.text_right_tracked(right_x, y, Font::Regular, 7.0, 0.7, INK_MUTED_3, "VERDICT");
+    y += 13.0;
+
+    let title_disp = truncate_to_width(track_title, Font::Bold, 16.5, CONTENT_W - 145.0);
+    page.text(MARGIN_L, y, Font::Bold, 16.5, INK, &title_disp);
+    page.draw_pill_right(right_x, y + 1.5, tone.label, tone);
+    y += 22.0;
+
+    let track_sub = if let Some(m) = meta.filter(|v| v.is_object()) {
+        let ch_lbl = match m.get("canales").and_then(|v| v.as_i64()) {
+            Some(1) => "Mono",
+            Some(2) => "Stereo",
+            Some(n) if n > 2 => "Multi-channel",
+            _ => "PCM",
+        };
+        format!("{} {ch_lbl}  ·  FLAC", fmt_track_format_compact(Some(m)))
+    } else {
+        "FLAC Audio Stream".to_string()
+    };
+    let sub_disp = truncate_to_width(&track_sub, Font::Regular, 8.2, CONTENT_W - 135.0);
+    page.text(MARGIN_L, y, Font::Regular, 8.2, INK_MUTED_2, &sub_disp);
+    if !has_error_message(res) && !is_indeterminate_verdict(res) {
+        let score_lbl = format!("FORENSIC SCORE {}", fmt_pct(res.get("score")));
+        page.text_right_tracked(right_x, y + 0.5, Font::Regular, 7.0, 0.5, INK_MUTED_2, &score_lbl);
+    } else if is_indeterminate_verdict(res) {
+        page.text_right_tracked(right_x, y + 0.5, Font::Regular, 7.0, 0.5, INK_MUTED_2, "SCORE —");
+    }
+    y += 16.0;
+    page.line(MARGIN_L, y, right_x, y, 0.5, RULE_SOFT);
+    y += 14.0;
+
+    if let Some(err_str) = res.get("error").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        let mut err_lines = wrap_text(&format!("Could not analyze: {err_str}"), Font::Regular, 8.8, CONTENT_W);
+        if err_lines.len() > 5 {
+            err_lines.truncate(5);
+            if let Some(last) = err_lines.last_mut() {
+                *last = truncate_to_width(&format!("{last}..."), Font::Regular, 8.8, CONTENT_W);
+            }
+        }
+        for line in err_lines {
+            page.text(MARGIN_L, y, Font::Regular, 8.8, TONE_ERR.text, &line);
+            y += 11.8;
+        }
+        y += 8.0;
+    }
+
+    // 3. Quiet Framed Magma Spectrogram positioned near top (matching Juice Sheet 02 hierarchy).
+    if let Some((img_obj_id, px_w, px_h)) = spec_image {
+        let nyq_str = fmt_num(esp.and_then(|e| e.get("nyquist")), " HZ", 0);
+        page.text_tracked(
+            MARGIN_L,
+            y,
+            Font::Regular,
+            7.0,
+            0.6,
+            INK_MUTED_3,
+            "MAGMA STFT SPECTROGRAM",
+        );
+        page.text_right_tracked(
+            right_x,
+            y,
+            Font::Regular,
+            7.0,
+            0.55,
+            INK_MUTED_3,
+            &format!("NYQUIST {nyq_str}"),
+        );
+        y += 12.0;
+
+        let max_w = CONTENT_W - 2.0;
+        let max_h = 96.0 * MM;
+        let aspect = (px_w as f64) / (px_h.max(1) as f64);
+        let mut draw_w = max_w;
+        let mut draw_h = draw_w / aspect;
+        if draw_h > max_h {
+            draw_h = max_h;
+            draw_w = draw_h * aspect;
+        }
+        let img_x = MARGIN_L + (CONTENT_W - draw_w) * 0.5;
+        page.stroke_rect(img_x - 0.5, y - 0.5, draw_w + 1.0, draw_h + 1.0, 0.5, RULE_SOFT);
+        page.draw_image("ImSpec", img_obj_id, img_x, y, draw_w, draw_h);
+        y += draw_h + 16.0;
+    }
+
+    // 4. Open Two-Column Forensic Telemetry Parameters (zero shaded boxes, pure Swiss hairlines).
+    page.text_tracked(
+        MARGIN_L,
+        y,
+        Font::Regular,
+        7.0,
+        0.7,
+        INK_MUTED_3,
+        "FORENSIC TELEMETRY PARAMETERS",
+    );
+    y += 12.0;
+    page.line(MARGIN_L, y, right_x, y, 0.75, RULE_STRONG);
+    y += 2.0;
 
     let mut pairs: Vec<(&'static str, String)> = Vec::with_capacity(14);
     let fmt_str = if let Some(m) = meta.filter(|v| v.is_object()) {
@@ -1144,8 +1725,8 @@ fn build_track_pages(
     } else {
         "—".to_string()
     };
-    pairs.push(("Format", fmt_str));
-    pairs.push(("Duration", fmt_num(meta.and_then(|m| m.get("duracion")), " s", 1)));
+    pairs.push(("FORMAT", fmt_str));
+    pairs.push(("DURATION", fmt_num(meta.and_then(|m| m.get("duracion")), " s", 1)));
 
     let size_str = res
         .get("ruta")
@@ -1153,16 +1734,16 @@ fn build_track_pages(
         .and_then(|p| fs::metadata(normalize_path_fs(Path::new(p))).ok())
         .map(|m| format!("{:.1} MB", (m.len() as f64) / (1024.0 * 1024.0)))
         .unwrap_or_else(|| "—".to_string());
-    pairs.push(("Size", size_str));
+    pairs.push(("SIZE", size_str));
 
-    let md5_str = match md5.and_then(|m| m.get("estado")).and_then(|v| v.as_str()) {
+    let md5_str = match md5_state {
         Some("match") => "verified (match)",
         Some("mismatch") => "MISMATCH — file corrupt",
         Some("absent") => "no MD5 recorded",
         Some("unverifiable") => "not verifiable at bit depth",
         _ => "—",
     };
-    pairs.push(("MD5 integrity", md5_str.to_string()));
+    pairs.push(("MD5 INTEGRITY", md5_str.to_string()));
 
     let clip_str = if let Some(c) = clip.filter(|v| v.is_object()) {
         if c.get("hay_clipping").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1174,8 +1755,8 @@ fn build_track_pages(
     } else {
         "—".to_string()
     };
-    pairs.push(("Clipping", clip_str));
-    pairs.push(("Dynamic range", fmt_num(res.get("dr"), " dB (est.)", 1)));
+    pairs.push(("CLIPPING", clip_str));
+    pairs.push(("DYNAMIC RANGE", fmt_num(res.get("dr"), " dB (est.)", 1)));
 
     let lsb_str = if bdi.filter(|v| v.is_object()).is_none() {
         "not evaluated".to_string()
@@ -1205,19 +1786,19 @@ fn build_track_pages(
     } else {
         "not applicable (<= 16 bits)".to_string()
     };
-    pairs.push(("LSB utilization", lsb_str));
+    pairs.push(("LSB UTILIZATION", lsb_str));
 
     if esp.filter(|v| v.is_object()).is_none() {
-        pairs.push(("Spectrum", "not evaluated".to_string()));
+        pairs.push(("SPECTRUM", "not evaluated".to_string()));
     } else if let Some(err) = esp
         .and_then(|e| e.get("error"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
     {
-        pairs.push(("Spectrum", format!("not analyzed ({err})")));
+        pairs.push(("SPECTRUM", format!("not analyzed ({err})")));
     } else {
         pairs.push((
-            "Spectral ceiling",
+            "SPECTRAL CEILING",
             format!(
                 "{} ({} Nyq)",
                 fmt_num(esp.and_then(|e| e.get("techo_hz")), " Hz", 0),
@@ -1233,64 +1814,52 @@ fn build_track_pages(
         } else {
             "no cut-off detected".to_string()
         };
-        pairs.push(("Spectral cut-off", cut_str));
+        pairs.push(("SPECTRAL CUT-OFF", cut_str));
         let ratio_str = if esp.and_then(|e| e.get("ratio_aplica")).and_then(|v| v.as_bool()).unwrap_or(false) {
             fmt_num(esp.and_then(|e| e.get("ratio")), "", 5)
         } else {
             "not applicable".to_string()
         };
-        pairs.push(("High/mid ratio", ratio_str));
-        pairs.push(("High-band var.", fmt_num(esp.and_then(|e| e.get("var_alta_db")), " dB²", 1)));
-        pairs.push(("L-R separation", fmt_num(esp.and_then(|e| e.get("separacion_stereo")), "", 4)));
-        pairs.push(("Nyquist", fmt_num(esp.and_then(|e| e.get("nyquist")), " Hz", 0)));
+        pairs.push(("HIGH / MID RATIO", ratio_str));
+        pairs.push(("HIGH-BAND VAR.", fmt_num(esp.and_then(|e| e.get("var_alta_db")), " dB²", 1)));
+        pairs.push(("L-R SEPARATION", fmt_num(esp.and_then(|e| e.get("separacion_stereo")), "", 4)));
+        pairs.push(("NYQUIST", fmt_num(esp.and_then(|e| e.get("nyquist")), " Hz", 0)));
     }
 
-    let lbl_w = 32.0 * MM;
-    let val_w = 53.0 * MM;
-    let row_h = 16.5;
+    let col_gap = 22.0;
+    let col_w = (CONTENT_W - col_gap) * 0.5;
+    let row_h = 19.0;
     for chunk in pairs.chunks(2) {
-        let (l1, v1) = &chunk[0];
-        let (l2, v2) = if chunk.len() > 1 {
-            (chunk[1].0, chunk[1].1.as_str())
-        } else {
-            ("", "")
+        let left_x = MARGIN_L;
+        let right_col_x = MARGIN_L + col_w + col_gap;
+
+        let draw_cell = |page: &mut PageBuilder, cx: f64, k: &str, v: &str, y_row: f64| {
+            page.text_tracked(cx, y_row + 5.5, Font::Regular, 6.8, 0.4, INK_MUTED_3, k);
+            let k_w = approx_text_width(k, Font::Regular, 6.8)
+                + (k.chars().count().saturating_sub(1) as f64) * 0.4;
+            let max_vw = (col_w - k_w - 10.0).max(40.0);
+            let v_col = if k == "MD5 INTEGRITY" && md5_state == Some("match") {
+                TONE_OK.text
+            } else if k == "MD5 INTEGRITY" && md5_state == Some("mismatch") {
+                TONE_WARN.text
+            } else {
+                INK
+            };
+            let v_font = if v_col == INK { Font::Regular } else { Font::Bold };
+            let v_disp = truncate_to_width(v, v_font, 8.0, max_vw);
+            page.text_right(cx + col_w, y_row + 5.0, v_font, 8.0, v_col, &v_disp);
+            page.line(cx, y_row + row_h, cx + col_w, y_row + row_h, 0.45, RULE_SOFT);
         };
-        let x0 = MARGIN_L;
-        let x1 = x0 + lbl_w;
-        let x2 = x1 + val_w;
-        let x3 = x2 + lbl_w;
 
-        page.fill_rect(x0, y, lbl_w, row_h, RAISED);
-        page.fill_rect(x2, y, lbl_w, row_h, RAISED);
-        page.stroke_rect(x0, y, lbl_w, row_h, 0.3, RULE);
-        page.stroke_rect(x1, y, val_w, row_h, 0.3, RULE);
-        page.stroke_rect(x2, y, lbl_w, row_h, 0.3, RULE);
-        page.stroke_rect(x3, y, val_w, row_h, 0.3, RULE);
-
-        page.text(x0 + 4.0, y + 4.2, Font::Regular, 8.0, INK_SEC, l1);
-        page.text(
-            x1 + 4.0,
-            y + 4.2,
-            Font::Regular,
-            8.0,
-            INK,
-            &truncate_to_width(v1, Font::Regular, 8.0, val_w - 8.0),
-        );
-        if !l2.is_empty() {
-            page.text(x2 + 4.0, y + 4.2, Font::Regular, 8.0, INK_SEC, l2);
-            page.text(
-                x3 + 4.0,
-                y + 4.2,
-                Font::Regular,
-                8.0,
-                INK,
-                &truncate_to_width(v2, Font::Regular, 8.0, val_w - 8.0),
-            );
+        draw_cell(&mut page, left_x, chunk[0].0, &chunk[0].1, y);
+        if chunk.len() > 1 {
+            draw_cell(&mut page, right_col_x, chunk[1].0, &chunk[1].1, y);
         }
         y += row_h;
     }
-    y += 12.0;
+    y += 14.0;
 
+    // 5. Technical Notes / Detected Issues Block with the ONE surgical Signal Orange top rule.
     let problems: Vec<String> = res
         .get("problemas")
         .and_then(|v| v.as_array())
@@ -1312,115 +1881,139 @@ fn build_track_pages(
         })
         .unwrap_or_default();
 
-    // Helper that flows long bullet lists cleanly across continuation pages without ever
-    // truncating issues or colliding with the page footer.
     let start_continuation = |pages: &mut Vec<PageBuilder>, page: &mut PageBuilder, y: &mut f64| {
         let finished = std::mem::replace(page, PageBuilder::new());
         pages.push(finished);
-        *y = MARGIN_T;
-        page.text(MARGIN_L, *y, Font::Bold, 11.0, INK_SEC, &cont_heading);
-        *y += 18.0;
+        *y = page.draw_running_header(
+            &format!("FLAC VERIFIER  ·  TRACK {index:02} — CONTINUED"),
+            &format!("ENGINE {ENGINE_VERSION}  ·  {date_utc}"),
+        );
+        page.text(MARGIN_L, *y, Font::Bold, 9.5, INK_MUTED_1, &cont_heading);
+        *y += 16.0;
     };
 
-    let draw_bullets = |pages: &mut Vec<PageBuilder>,
-                        page: &mut PageBuilder,
-                        y: &mut f64,
-                        heading_lbl: &str,
-                        items: &[String]| {
-        if *y + 30.0 > footer_limit {
+    let notes_label_w = 108.0;
+    let notes_body_x = MARGIN_L + notes_label_w + 16.0;
+    let notes_body_w = CONTENT_W - notes_label_w - 16.0;
+
+    let draw_editorial_notes = |pages: &mut Vec<PageBuilder>,
+                                page: &mut PageBuilder,
+                                y: &mut f64,
+                                draw_orange_rule: bool,
+                                heading_lbl: &str,
+                                items: &[String]| {
+        if *y + 34.0 > footer_limit {
             start_continuation(pages, page, y);
         }
-        page.text(MARGIN_L, *y, Font::Bold, 11.0, INK, heading_lbl);
-        *y += 16.0;
-        for item in items {
-            let lines = wrap_text(item, Font::Regular, 8.8, CONTENT_W - 14.0);
-            let item_h = (lines.len().max(1) as f64) * 11.8 + 1.5;
-            if *y + item_h > footer_limit {
+        if draw_orange_rule {
+            page.line(MARGIN_L, *y, right_x, *y, 1.5, ACCENT);
+        } else {
+            page.line(MARGIN_L, *y, right_x, *y, 0.5, RULE_SOFT);
+        }
+        *y += 11.0;
+
+        page.text_tracked(
+            MARGIN_L,
+            *y,
+            Font::Bold,
+            7.2,
+            0.55,
+            INK,
+            &heading_lbl.to_ascii_uppercase(),
+        );
+        page.text_tracked(
+            MARGIN_L,
+            *y + 11.0,
+            Font::Regular,
+            6.6,
+            0.45,
+            INK_MUTED_3,
+            &format!("ENGINE {ENGINE_VERSION} AUDIT"),
+        );
+
+        let mut ny = *y;
+        let item_wrap_w = if items.len() > 1 {
+            notes_body_w - 13.0
+        } else {
+            notes_body_w
+        };
+        for (item_idx, item) in items.iter().enumerate() {
+            let color = if item_idx == 0 { INK } else { INK_MUTED_1 };
+            let lines = wrap_text(item, Font::Regular, 8.6, item_wrap_w);
+            let item_h = (lines.len().max(1) as f64) * 12.2 + 3.0;
+            if ny + item_h > footer_limit {
                 start_continuation(pages, page, y);
-                page.text(
+                page.text_tracked(
                     MARGIN_L,
                     *y,
                     Font::Bold,
-                    10.5,
-                    INK,
-                    &format!("{heading_lbl} (continued)"),
+                    7.2,
+                    0.55,
+                    INK_MUTED_1,
+                    &format!("{} (CONTINUED)", heading_lbl.to_ascii_uppercase()),
                 );
-                *y += 15.0;
+                ny = *y;
             }
             for (li, line) in lines.iter().enumerate() {
-                if *y + 11.8 > footer_limit {
+                if ny + 12.2 > footer_limit {
                     start_continuation(pages, page, y);
+                    ny = *y;
                 }
-                if li == 0 {
-                    page.text(MARGIN_L + 4.0, *y, Font::Bold, 8.8, INK_SEC, "•");
+                if li == 0 && items.len() > 1 {
+                    page.text(notes_body_x, ny, Font::Regular, 8.6, INK_MUTED_3, "—");
+                    page.text(notes_body_x + 13.0, ny, Font::Regular, 8.6, color, line);
+                } else if items.len() > 1 {
+                    page.text(notes_body_x + 13.0, ny, Font::Regular, 8.6, color, line);
+                } else {
+                    page.text(notes_body_x, ny, Font::Regular, 8.6, color, line);
                 }
-                page.text(MARGIN_L + 12.0, *y, Font::Regular, 8.8, INK, line);
-                *y += 11.8;
+                ny += 12.2;
             }
-            *y += 1.5;
+            ny += 3.0;
         }
-        *y += 6.0;
+        *y = ny.max(*y + 24.0) + 6.0;
     };
 
     if !problems.is_empty() {
-        draw_bullets(&mut pages, &mut page, &mut y, "Detected issues", &problems);
+        draw_editorial_notes(&mut pages, &mut page, &mut y, true, "Detected issues", &problems);
         if !notes.is_empty() {
-            draw_bullets(&mut pages, &mut page, &mut y, "Technical notes", &notes);
+            draw_editorial_notes(&mut pages, &mut page, &mut y, false, "Technical notes", &notes);
         }
     } else if has_error_message(res) {
-        if y + 36.0 > footer_limit {
-            start_continuation(&mut pages, &mut page, &mut y);
-        }
-        page.text(MARGIN_L, y, Font::Bold, 11.0, INK, "Detected issues");
-        y += 16.0;
-        page.text(MARGIN_L, y, Font::Regular, 9.0, INK, "Not analyzed: no issues were evaluated.");
-        y += 18.0;
+        draw_editorial_notes(
+            &mut pages,
+            &mut page,
+            &mut y,
+            true,
+            "Detected issues",
+            &["Not analyzed: no issues were evaluated.".to_string()],
+        );
     } else if !notes.is_empty() {
-        draw_bullets(&mut pages, &mut page, &mut y, "Technical notes", &notes);
+        draw_editorial_notes(&mut pages, &mut page, &mut y, true, "Technical notes", &notes);
     } else {
-        if y + 36.0 > footer_limit {
-            start_continuation(&mut pages, &mut page, &mut y);
-        }
-        page.text(MARGIN_L, y, Font::Bold, 11.0, INK, "Technical notes");
-        y += 16.0;
         let empty_msg = if is_indeterminate_verdict(res) {
             "Indeterminate: insufficient analyzable audio to issue a verdict."
         } else {
             "No issues detected."
         };
-        page.text(MARGIN_L, y, Font::Regular, 9.0, INK, empty_msg);
-        y += 18.0;
+        draw_editorial_notes(
+            &mut pages,
+            &mut page,
+            &mut y,
+            true,
+            "Technical notes",
+            &[empty_msg.to_string()],
+        );
     }
 
-    // Spectrogram section: flows to a continuation page when space below bullets is tight,
-    // so the spectrogram is never omitted or clipped into the footer.
-    let min_spec_block_h = if spec_image.is_some() { 16.0 + 36.0 * MM + 8.0 } else { 32.0 };
-    if y + min_spec_block_h > footer_limit {
-        start_continuation(&mut pages, &mut page, &mut y);
-    }
-    page.text(MARGIN_L, y, Font::Bold, 11.0, INK, "Spectrogram");
-    y += 16.0;
-    let max_avail_h = (footer_limit - y - 8.0).max(0.0);
-    if let Some((img_obj_id, px_w, px_h)) = spec_image {
-        let avail_h = max_avail_h.min(72.0 * MM);
-        let max_w = CONTENT_W - 6.0;
-        let aspect = (px_w as f64) / (px_h.max(1) as f64);
-        let mut draw_w = max_w;
-        let mut draw_h = draw_w / aspect;
-        if draw_h > avail_h {
-            draw_h = avail_h;
-            draw_w = draw_h * aspect;
-        }
-        page.stroke_rect(MARGIN_L, y, draw_w + 6.0, draw_h + 6.0, 0.6, RULE);
-        page.draw_image("ImSpec", img_obj_id, MARGIN_L + 3.0, y + 3.0, draw_w, draw_h);
-    } else {
+    if spec_image.is_none() && y + 18.0 <= footer_limit {
         page.text(
-            MARGIN_L,
+            notes_body_x,
             y,
             Font::Regular,
-            8.8,
-            INK_SEC,
-            "(no image: spectrogram unavailable for this track)",
+            7.8,
+            INK_MUTED_3,
+            "(Spectrogram image unavailable for this track)",
         );
     }
 
@@ -1429,10 +2022,10 @@ fn build_track_pages(
 }
 
 fn build_final_summary_pages(results: &[Value]) -> Vec<PageBuilder> {
-    let col_w = [10.0 * MM, 64.0 * MM, 54.0 * MM, 20.0 * MM, 22.0 * MM];
-    let table_w: f64 = col_w.iter().sum();
-    let row_h = 17.5;
-    let footer_limit = PAGE_H - MARGIN_B - 14.0;
+    let right_x = PAGE_W - MARGIN_R;
+    let row_h = 20.5;
+    let footer_limit = PAGE_H - MARGIN_B - 24.0;
+    let date_utc = format_utc_datetime();
 
     let mut pages = Vec::new();
     let mut cur_idx = 0usize;
@@ -1440,34 +2033,39 @@ fn build_final_summary_pages(results: &[Value]) -> Vec<PageBuilder> {
 
     while cur_idx < results.len() || pages.is_empty() {
         let mut page = PageBuilder::new();
-        let mut y = MARGIN_T;
-        let title = if page_offset == 0 {
-            "Overall summary"
-        } else {
-            "Overall summary (continued)"
-        };
-        page.text(MARGIN_L, y, Font::Bold, 12.0, INK, title);
-        y += 18.0;
+        let mut y = page.draw_running_header(
+            "FLAC VERIFIER  ·  OVERALL VERIFICATION INDEX",
+            &format!("ENGINE {ENGINE_VERSION}  ·  {date_utc}"),
+        );
 
-        // Table header
-        page.fill_rect(MARGIN_L, y, table_w, row_h, RAISED);
-        let headers = ["#", "FILE", "VERDICT", "SCORE", "ISSUES"];
-        let mut x = MARGIN_L;
-        for (i, h_lbl) in headers.iter().enumerate() {
-            page.stroke_rect(x, y, col_w[i], row_h, 0.3, RULE);
-            if matches!(i, 0 | 3 | 4) {
-                page.text_center(x + col_w[i] * 0.5, y + 4.8, Font::Bold, 8.0, INK_SEC, h_lbl);
-            } else {
-                page.text(x + 4.0, y + 4.8, Font::Bold, 8.0, INK_SEC, h_lbl);
-            }
-            x += col_w[i];
-        }
-        y += row_h;
+        let title = if page_offset == 0 {
+            "Overall Summary"
+        } else {
+            "Overall Summary (continued)"
+        };
+        page.text(MARGIN_L, y, Font::Bold, 16.0, INK, title);
+        y += 24.0;
+
+        // Clean editorial manifest table (no dark header fill; crisp #111111 header rule).
+        let c_no = MARGIN_L;
+        let c_file = MARGIN_L + 26.0;
+        let c_score = MARGIN_L + CONTENT_W * 0.56;
+        let c_issues = MARGIN_L + CONTENT_W * 0.67;
+
+        page.text_tracked(c_no, y, Font::Regular, 6.8, 0.5, INK_MUTED_3, "NO.");
+        page.text_tracked(c_file, y, Font::Regular, 6.8, 0.5, INK_MUTED_3, "TRACK");
+        page.text_tracked(c_score, y, Font::Regular, 6.8, 0.5, INK_MUTED_3, "SCORE");
+        page.text_tracked(c_issues, y, Font::Regular, 6.8, 0.5, INK_MUTED_3, "ISSUES");
+        page.text_right_tracked(right_x, y, Font::Regular, 6.8, 0.5, INK_MUTED_3, "VERDICT");
+        y += 12.0;
+        page.line(MARGIN_L, y, right_x, y, 0.75, RULE_STRONG);
+        y += 4.0;
 
         while cur_idx < results.len() && y + row_h <= footer_limit {
             let res = &results[cur_idx];
             let tone = verdict_tone(res);
             let fname = res.get("archivo").and_then(|v| v.as_str()).unwrap_or("?");
+            let display_title = clean_track_display_title(fname);
             let score = if has_error_message(res) || is_indeterminate_verdict(res) {
                 "—".to_string()
             } else {
@@ -1482,40 +2080,28 @@ fn build_final_summary_pages(results: &[Value]) -> Vec<PageBuilder> {
                     .unwrap_or_else(|| "0".to_string())
             };
 
-            let x0 = MARGIN_L;
-            let x1 = x0 + col_w[0];
-            let x2 = x1 + col_w[1];
-            let x3 = x2 + col_w[2];
-            let x4 = x3 + col_w[3];
-
-            page.fill_rect(x2, y, col_w[2], row_h, tone.bg);
-            page.stroke_rect(x0, y, col_w[0], row_h, 0.3, RULE);
-            page.stroke_rect(x1, y, col_w[1], row_h, 0.3, RULE);
-            page.stroke_rect(x2, y, col_w[2], row_h, 0.3, RULE);
-            page.stroke_rect(x3, y, col_w[3], row_h, 0.3, RULE);
-            page.stroke_rect(x4, y, col_w[4], row_h, 0.3, RULE);
-
-            page.text_center(x0 + col_w[0] * 0.5, y + 4.5, Font::Regular, 8.0, INK, &(cur_idx + 1).to_string());
+            page.text(c_no, y + 4.8, Font::Regular, 8.0, INK_MUTED_2, &format!("{:02}", cur_idx + 1));
             page.text(
-                x1 + 4.0,
+                c_file,
+                y + 4.5,
+                Font::Regular,
+                8.4,
+                INK,
+                &truncate_to_width(display_title, Font::Regular, 8.4, c_score - c_file - 12.0),
+            );
+            page.text(c_score, y + 4.5, Font::Bold, 8.0, INK, &score);
+            page.text(
+                c_issues,
                 y + 4.5,
                 Font::Regular,
                 8.0,
-                INK,
-                &truncate_to_width(fname, Font::Regular, 8.0, col_w[1] - 8.0),
+                if issues != "0" && issues != "—" { TONE_WARN.text } else { INK_MUTED_1 },
+                &issues,
             );
-            page.text(
-                x2 + 4.0,
-                y + 4.5,
-                Font::Bold,
-                7.8,
-                tone.text,
-                &truncate_to_width(tone.label, Font::Bold, 7.8, col_w[2] - 8.0),
-            );
-            page.text_center(x3 + col_w[3] * 0.5, y + 4.5, Font::Regular, 8.0, INK, &score);
-            page.text_center(x4 + col_w[4] * 0.5, y + 4.5, Font::Regular, 8.0, INK, &issues);
+            page.draw_pill_right(right_x, y + 1.8, tone.label, tone);
 
             y += row_h;
+            page.line(MARGIN_L, y - 1.5, right_x, y - 1.5, 0.45, RULE_SOFT);
             cur_idx += 1;
         }
 
@@ -2095,6 +2681,56 @@ mod tests {
 
         let _ = fs::remove_dir_all(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target_test_pdf_names"),
+        );
+    }
+
+    #[test]
+    fn clean_track_display_title_strips_disc_track_prefixes_and_preserves_numeric_titles() {
+        assert_eq!(clean_track_display_title("01-01 Actin' Up Again.flac"), "Actin' Up Again");
+        assert_eq!(clean_track_display_title("1-02 Back To This Bar.flac"), "Back To This Bar");
+        assert_eq!(clean_track_display_title("01-03 - Sweetheart.flac"), "Sweetheart");
+        assert_eq!(clean_track_display_title("02.07. Track Seven.flac"), "Track Seven");
+        assert_eq!(clean_track_display_title("01. Rebirth (intro).flac"), "Rebirth (intro)");
+        assert_eq!(
+            clean_track_display_title("01 - Reference Master (Lossless).flac"),
+            "Reference Master (Lossless)"
+        );
+        assert_eq!(clean_track_display_title("01 Give Life Back to Music.flac"), "Give Life Back to Music");
+        assert_eq!(clean_track_display_title("7 Rings.flac"), "7 Rings");
+        assert_eq!(clean_track_display_title("21 Guns.flac"), "21 Guns");
+        assert_eq!(clean_track_display_title("1989.flac"), "1989");
+        assert_eq!(clean_track_display_title("24K Magic.flac"), "24K Magic");
+        assert_eq!(clean_track_display_title("2-Step.flac"), "2-Step");
+        assert_eq!(clean_track_display_title("10-4.flac"), "10-4");
+        assert_eq!(clean_track_display_title("01-01.flac"), "01-01");
+    }
+
+    #[test]
+    fn single_file_pdf_target_labels_strip_disc_track_prefix_and_extension() {
+        let track_path = Path::new(r"C:\Music\OST\01-12 The Battle.flac");
+        let default_priv = PathPrivacyOptions::default();
+        assert_eq!(
+            format_pdf_target_labels(track_path, &[], default_priv),
+            ("The Battle".to_string(), "The Battle".to_string())
+        );
+        let no_folders = PathPrivacyOptions {
+            include_drive_path: false,
+            include_folder_names: false,
+        };
+        assert_eq!(
+            format_pdf_target_labels(track_path, &[], no_folders),
+            ("The Battle".to_string(), "The Battle".to_string())
+        );
+        let full_path = PathPrivacyOptions {
+            include_drive_path: true,
+            include_folder_names: true,
+        };
+        assert_eq!(
+            format_pdf_target_labels(track_path, &[], full_path),
+            (
+                r"C:\Music\OST\01-12 The Battle.flac".to_string(),
+                "The Battle".to_string()
+            )
         );
     }
 }

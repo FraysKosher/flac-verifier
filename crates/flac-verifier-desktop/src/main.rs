@@ -96,8 +96,8 @@ fn apply_dwm_titlebar(window: &tauri::WebviewWindow, dark: bool) {
     };
     let hwnd_val = hwnd.0 as isize;
     let flag: i32 = if dark { 1 } else { 0 };
-    // COLORREF is 0x00BBGGRR: dark `#0d0f11` -> 0x00110f0d, light `#ffffff` -> 0x00ffffff
-    let caption: u32 = if dark { 0x0011_0f0d } else { 0x00ff_ffff };
+    // COLORREF is 0x00BBGGRR: dark `#101113` -> 0x00131110, light `#ffffff` -> 0x00ffffff
+    let caption: u32 = if dark { 0x0013_1110 } else { 0x00ff_ffff };
     unsafe {
         let hr = DwmSetWindowAttribute(
             hwnd_val,
