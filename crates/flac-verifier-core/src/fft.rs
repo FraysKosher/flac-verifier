@@ -1298,7 +1298,7 @@ impl RealFftPlan {
                 scratch.buf.len() >= half,
                 "RealFftPlan::process scratch buffer too small"
             );
-            for (dst, pair) in scratch.buf[..half].iter_mut().zip(input.chunks_exact(2)) {
+            for (dst, pair) in scratch.buf[..half].iter_mut().zip(input.as_chunks::<2>().0.iter()) {
                 *dst = Complex32::new(pair[0], pair[1]);
             }
             self.kernel
@@ -1381,7 +1381,7 @@ impl RealFftPlan {
             self.kernel
                 .process_in_place(&mut scratch.buf[..half], &mut scratch.aux, true);
             let inv_half = 1.0_f32 / (half as f32);
-            for (dst, &z) in output.chunks_exact_mut(2).zip(scratch.buf[..half].iter()) {
+            for (dst, &z) in output.as_chunks_mut::<2>().0.iter_mut().zip(scratch.buf[..half].iter()) {
                 dst[0] = z.re * inv_half;
                 dst[1] = z.im * inv_half;
             }

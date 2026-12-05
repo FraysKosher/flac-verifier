@@ -105,7 +105,7 @@ impl Md5Accumulator {
             2 => {
                 for chunk in samples.chunks(CHUNK_SAMPLES) {
                     let out = &mut buf[..chunk.len() * 2];
-                    for (dst, &s) in out.chunks_exact_mut(2).zip(chunk.iter()) {
+                    for (dst, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(chunk.iter()) {
                         let b = (s as i16).to_le_bytes();
                         dst[0] = b[0];
                         dst[1] = b[1];
@@ -116,7 +116,7 @@ impl Md5Accumulator {
             3 => {
                 for chunk in samples.chunks(CHUNK_SAMPLES) {
                     let out = &mut buf[..chunk.len() * 3];
-                    for (dst, &s) in out.chunks_exact_mut(3).zip(chunk.iter()) {
+                    for (dst, &s) in out.as_chunks_mut::<3>().0.iter_mut().zip(chunk.iter()) {
                         let b = s.to_le_bytes();
                         dst[0] = b[0];
                         dst[1] = b[1];
@@ -128,7 +128,7 @@ impl Md5Accumulator {
             4 => {
                 for chunk in samples.chunks(CHUNK_SAMPLES) {
                     let out = &mut buf[..chunk.len() * 4];
-                    for (dst, &s) in out.chunks_exact_mut(4).zip(chunk.iter()) {
+                    for (dst, &s) in out.as_chunks_mut::<4>().0.iter_mut().zip(chunk.iter()) {
                         let b = s.to_le_bytes();
                         dst[0] = b[0];
                         dst[1] = b[1];
