@@ -105,17 +105,23 @@ fn encode_cover_bytes(raw_bytes: &[u8], dest_path: &Path) -> bool {
     let cropped = img.crop_imm(x0, y0, side, side);
     let resized = cropped.resize_exact(COVER_SIZE, COVER_SIZE, FilterType::Lanczos3);
 
-    // Composite alpha onto dark neutral backdrop `#15191d` so transparent PNGs render cleanly.
-    let rgba = resized.to_rgba8();
-    let mut rgb_out = RgbImage::new(COVER_SIZE, COVER_SIZE);
-    for (x, y, px) in rgba.enumerate_pixels() {
-        let a = px[3] as u32;
-        let inv = 255 - a;
-        let r = ((px[0] as u32 * a + ALPHA_BACKDROP_RGB[0] as u32 * inv + 127) / 255) as u8;
-        let g = ((px[1] as u32 * a + ALPHA_BACKDROP_RGB[1] as u32 * inv + 127) / 255) as u8;
-        let b = ((px[2] as u32 * a + ALPHA_BACKDROP_RGB[2] as u32 * inv + 127) / 255) as u8;
-        rgb_out.put_pixel(x, y, Rgb([r, g, b]));
-    }
+    // Fast path for opaque RGB/JPEG covers: skip RGBA8 allocation and 102,400-pixel alpha-blend loop.
+    let rgb_out: RgbImage = if !resized.color().has_alpha() {
+        resized.into_rgb8()
+    } else {
+        // Composite alpha onto dark neutral backdrop `#15191d` so transparent PNGs render cleanly.
+        let rgba = resized.to_rgba8();
+        let mut out = RgbImage::new(COVER_SIZE, COVER_SIZE);
+        for (x, y, px) in rgba.enumerate_pixels() {
+            let a = px[3] as u32;
+            let inv = 255 - a;
+            let r = ((px[0] as u32 * a + ALPHA_BACKDROP_RGB[0] as u32 * inv + 127) / 255) as u8;
+            let g = ((px[1] as u32 * a + ALPHA_BACKDROP_RGB[1] as u32 * inv + 127) / 255) as u8;
+            let b = ((px[2] as u32 * a + ALPHA_BACKDROP_RGB[2] as u32 * inv + 127) / 255) as u8;
+            out.put_pixel(x, y, Rgb([r, g, b]));
+        }
+        out
+    };
 
     // Encode as compact 320x320 lossy JPEG (Q=85, ~14-22 KB vs ~200 KB lossless VP8L
     // from pure-Rust `image-webp`), keeping 100% pure-Rust zero-C dependencies.
@@ -139,7 +145,7 @@ fn encode_cover_bytes(raw_bytes: &[u8], dest_path: &Path) -> bool {
     let tmp = folder.join(format!(".cover-{}-{id}.jpg", std::process::id()));
     let write_ok = File::create(&tmp).and_then(|mut f| {
         f.write_all(&encoded_bytes)?;
-        f.sync_all()
+        f.flush()
     });
     if write_ok.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -363,6 +369,19 @@ mod tests {
         let meta = fs::metadata(&p).unwrap();
         assert!(meta.len() > 256 && meta.len() < 30_000, "compact JPEG expected, got {} B", meta.len());
 
+        // Exercise the opaque fast path (!has_alpha()) with an RGB JPEG input.
+        let mut jpg_bytes = Vec::new();
+        let rgb_img = RgbImage::from_fn(400, 300, |x, y| {
+            Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        });
+        image::DynamicImage::ImageRgb8(rgb_img)
+            .write_to(&mut Cursor::new(&mut jpg_bytes), image::ImageFormat::Jpeg)
+            .unwrap();
+        let h_jpg = cache_cover_bytes(&jpg_bytes, Some(&dir_s)).expect("encode opaque jpeg");
+        let p_jpg = cover_file_path(&h_jpg, Some(&dir_s)).expect("cached opaque jpeg exists");
+        let decoded_jpg = ImageReader::open(&p_jpg).unwrap().decode().unwrap();
+        assert_eq!((decoded_jpg.width(), decoded_jpg.height()), (COVER_SIZE, COVER_SIZE));
+
         // Legacy Python v3.0.x `.webp` file must also resolve via `cover_file_path` and prune.
         let legacy_hash = "0123456789abcdef";
         let legacy_path = dir.join(format!("{legacy_hash}.webp"));
@@ -370,7 +389,7 @@ mod tests {
         assert_eq!(cover_file_path(legacy_hash, Some(&dir_s)), Some(legacy_path));
 
         let pruned = prune_unused_covers(&HashSet::new(), Some(&dir_s));
-        assert_eq!(pruned, 2);
+        assert_eq!(pruned, 3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -13,6 +13,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
@@ -149,38 +150,186 @@ pub fn decim_fir_f32(factor: usize) -> Vec<f32> {
     h.into_iter().map(|v| v as f32).collect()
 }
 
-/// Pure-Rust FFT-convolved integer-factor decimation (`_decimate_int_f32`).
+struct PolyphaseDecimBank {
+    half: usize,
+    /// `phases[p]` contains `h_rev[q * factor + p]` for `q = 0..`.
+    phases: Vec<Vec<f32>>,
+}
+
+impl PolyphaseDecimBank {
+    fn new(factor: usize) -> Self {
+        let h = decim_fir_f32(factor);
+        let n_taps = h.len();
+        let half = n_taps / 2;
+        let mut phases = vec![Vec::new(); factor];
+        // `h` is symmetric (`h[t] == h[n_taps - 1 - t]`), so indexing `h[n_taps - 1 - u]`
+        // matches exact linear convolution `y[half + m*factor] = sum_u h_rev[u] * x_pad[m*factor + u]`.
+        for u in 0..n_taps {
+            phases[u % factor].push(h[n_taps - 1 - u]);
+        }
+        Self { half, phases }
+    }
+}
+
+fn cached_decim_bank(factor: usize) -> Option<&'static PolyphaseDecimBank> {
+    static BANK_2: OnceLock<PolyphaseDecimBank> = OnceLock::new();
+    static BANK_4: OnceLock<PolyphaseDecimBank> = OnceLock::new();
+    match factor {
+        2 => Some(BANK_2.get_or_init(|| PolyphaseDecimBank::new(2))),
+        4 => Some(BANK_4.get_or_init(|| PolyphaseDecimBank::new(4))),
+        _ => None,
+    }
+}
+
+/// Accumulates `y[m] += sum_q taps[q] * lane[m + q]` using runtime AVX2+FMA (32 outputs per inner block).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn fir_phase_accum_avx2(lane: &[f32], taps: &[f32], y: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n_out = y.len();
+    if n_out == 0 || taps.is_empty() {
+        return;
+    }
+    assert!(
+        lane.len() >= n_out + taps.len() - 1,
+        "fir_phase_accum_avx2 lane buffer too small"
+    );
+    let l_ptr = lane.as_ptr();
+    let y_ptr = y.as_mut_ptr();
+
+    let mut m = 0usize;
+    while m + 32 <= n_out {
+        let mut a0 = _mm256_loadu_ps(y_ptr.add(m));
+        let mut a1 = _mm256_loadu_ps(y_ptr.add(m + 8));
+        let mut a2 = _mm256_loadu_ps(y_ptr.add(m + 16));
+        let mut a3 = _mm256_loadu_ps(y_ptr.add(m + 24));
+        for (q, &tap) in taps.iter().enumerate() {
+            let tv = _mm256_set1_ps(tap);
+            let base = m + q;
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(l_ptr.add(base)), tv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(l_ptr.add(base + 8)), tv, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(l_ptr.add(base + 16)), tv, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(l_ptr.add(base + 24)), tv, a3);
+        }
+        _mm256_storeu_ps(y_ptr.add(m), a0);
+        _mm256_storeu_ps(y_ptr.add(m + 8), a1);
+        _mm256_storeu_ps(y_ptr.add(m + 16), a2);
+        _mm256_storeu_ps(y_ptr.add(m + 24), a3);
+        m += 32;
+    }
+    while m + 8 <= n_out {
+        let mut a0 = _mm256_loadu_ps(y_ptr.add(m));
+        for (q, &tap) in taps.iter().enumerate() {
+            let tv = _mm256_set1_ps(tap);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(l_ptr.add(m + q)), tv, a0);
+        }
+        _mm256_storeu_ps(y_ptr.add(m), a0);
+        m += 8;
+    }
+    for i in m..n_out {
+        let mut acc = y[i];
+        for (q, &tap) in taps.iter().enumerate() {
+            acc += lane[i + q] * tap;
+        }
+        y[i] = acc;
+    }
+}
+
+/// Portable 8-wide tiled phase accumulator (auto-vectorizes cleanly on NEON and WASM SIMD128).
+fn fir_phase_accum_scalar(lane: &[f32], taps: &[f32], y: &mut [f32]) {
+    let n_out = y.len();
+    let chunks8 = n_out / 8;
+    for c in 0..chunks8 {
+        let m = c * 8;
+        let mut acc = [
+            y[m], y[m + 1], y[m + 2], y[m + 3],
+            y[m + 4], y[m + 5], y[m + 6], y[m + 7],
+        ];
+        for (q, &tap) in taps.iter().enumerate() {
+            let src = &lane[m + q..m + q + 8];
+            acc[0] += src[0] * tap;
+            acc[1] += src[1] * tap;
+            acc[2] += src[2] * tap;
+            acc[3] += src[3] * tap;
+            acc[4] += src[4] * tap;
+            acc[5] += src[5] * tap;
+            acc[6] += src[6] * tap;
+            acc[7] += src[7] * tap;
+        }
+        y[m..m + 8].copy_from_slice(&acc);
+    }
+    for i in (chunks8 * 8)..n_out {
+        let mut acc = y[i];
+        for (q, &tap) in taps.iter().enumerate() {
+            acc += lane[i + q] * tap;
+        }
+        y[i] = acc;
+    }
+}
+
+/// Pure-Rust polyphase FIR integer-factor decimation (`_decimate_int_f32`).
+///
+/// Computes the exact decimated Kaiser (`beta = 9.0`) low-pass FIR convolution
+/// directly on deinterleaved phase lanes, eliminating the multi-megabyte
+/// 524,288-point FFT allocations and 3x FFT/IRFFT passes while matching
+/// FFT-convolved output to floating-point precision (~1e-6 max diff).
 pub fn decimate_int_f32(x: &[f32], factor: usize, trim_edges: bool) -> Vec<f32> {
     if factor <= 1 || x.is_empty() {
         return x.to_vec();
     }
-    let h = decim_fir_f32(factor);
+    let owned_bank;
+    let bank: &PolyphaseDecimBank = match cached_decim_bank(factor) {
+        Some(b) => b,
+        None => {
+            owned_bank = PolyphaseDecimBank::new(factor);
+            &owned_bank
+        }
+    };
+
     let n = x.len();
-    let n_taps = h.len();
-    let half = n_taps / 2;
-    let n_fft = (n + n_taps - 1).max(2).next_power_of_two();
-    let n_bins = n_fft / 2 + 1;
+    let half = bank.half;
+    let n_out = n.div_ceil(factor);
+    let max_taps_per_phase = bank.phases.iter().map(Vec::len).max().unwrap_or(0);
+    let lane_len = n_out + max_taps_per_phase + 8;
 
-    let plan = RealFftPlan::new(n_fft);
-    let mut scratch = plan.make_scratch();
+    let mut y_dec = vec![0.0_f32; n_out];
+    let mut lane = vec![0.0_f32; lane_len];
 
-    let mut x_pad = vec![0.0_f32; n_fft];
-    x_pad[..n].copy_from_slice(x);
-    let mut zx = vec![Complex32::default(); n_bins];
-    plan.process(&x_pad, &mut zx, &mut scratch);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let use_avx2 = crate::fft::cpu_has_avx2_fma();
 
-    let mut h_pad = vec![0.0_f32; n_fft];
-    h_pad[..n_taps].copy_from_slice(&h);
-    let mut zh = vec![Complex32::default(); n_bins];
-    plan.process(&h_pad, &mut zh, &mut scratch);
+    // `x_pad` has `half` leading zeros followed by `x[0..n]` followed by zeros.
+    // Phase `p` reads `x_pad[j * factor + p]` for `j = 0..n_out + taps_p.len()`.
+    // Since `half = 16 * factor`, `half` is always an exact multiple of `factor`,
+    // so `j_offset = half / factor = 16` places `x[0..]` starting cleanly at `lane[j_offset]`.
+    debug_assert_eq!(half % factor, 0);
+    let j_offset = half / factor;
 
-    for k in 0..n_bins {
-        zx[k] = zx[k].mul(zh[k]);
+    for (p, taps) in bank.phases.iter().enumerate() {
+        if taps.is_empty() {
+            continue;
+        }
+        lane.fill(0.0_f32);
+        let max_src_j = if p < n { (n - 1 - p) / factor + 1 } else { 0 };
+        let fill_count = max_src_j.min(lane_len.saturating_sub(j_offset));
+        for j in 0..fill_count {
+            lane[j_offset + j] = x[j * factor + p];
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if use_avx2 {
+            // SAFETY: guarded by runtime CPU feature detection (`avx2` + `fma`).
+            unsafe {
+                fir_phase_accum_avx2(&lane, taps, &mut y_dec);
+            }
+            continue;
+        }
+        fir_phase_accum_scalar(&lane, taps, &mut y_dec);
     }
-    let mut y_full = vec![0.0_f32; n_fft];
-    plan.process_inverse(&zx, &mut y_full, &mut scratch);
 
-    let mut y_dec: Vec<f32> = (half..half + n).step_by(factor).map(|i| y_full[i]).collect();
     if trim_edges {
         let trim = 16usize.min(y_dec.len().saturating_sub(24576) / 2);
         if trim > 0 && 2 * trim < y_dec.len() {
@@ -1420,5 +1569,92 @@ mod tests {
             let expected = (2.0 * PI * 1000.0 * (i as f64) / 48000.0).sin() as f32;
             assert!((y[i] - expected).abs() < 5e-3, "i={i}: got={} exp={expected}", y[i]);
         }
+    }
+
+    #[test]
+    fn polyphase_decimate_int_matches_fft_convolution_reference() {
+        for &factor in &[2usize, 3usize, 4usize] {
+            for &n in &[1usize, 2, 3, 7, 17, 33, 65, 4099] {
+                let x: Vec<f32> = (0..n)
+                    .map(|i| {
+                        0.5 * ((i as f32) * 0.07).sin()
+                            + 0.3 * ((i as f32) * 0.43).cos()
+                            + 0.2 * ((i as f32) * 1.31).sin()
+                    })
+                    .collect();
+
+                // Reference FFT convolution identical to the original implementation.
+                let h = decim_fir_f32(factor);
+                let n_taps = h.len();
+                let half = n_taps / 2;
+                let n_fft = (n + n_taps - 1).max(2).next_power_of_two();
+                let n_bins = n_fft / 2 + 1;
+                let plan = RealFftPlan::new(n_fft);
+                let mut scratch = plan.make_scratch();
+                let mut x_pad = vec![0.0_f32; n_fft];
+                x_pad[..n].copy_from_slice(&x);
+                let mut zx = vec![Complex32::default(); n_bins];
+                plan.process(&x_pad, &mut zx, &mut scratch);
+                let mut h_pad = vec![0.0_f32; n_fft];
+                h_pad[..n_taps].copy_from_slice(&h);
+                let mut zh = vec![Complex32::default(); n_bins];
+                plan.process(&h_pad, &mut zh, &mut scratch);
+                for k in 0..n_bins {
+                    zx[k] = zx[k].mul(zh[k]);
+                }
+                let mut y_full = vec![0.0_f32; n_fft];
+                plan.process_inverse(&zx, &mut y_full, &mut scratch);
+                let y_ref: Vec<f32> = (half..half + n).step_by(factor).map(|i| y_full[i]).collect();
+
+                let y_got = decimate_int_f32(&x, factor, false);
+                assert_eq!(y_got.len(), y_ref.len());
+                for (i, (&g, &r)) in y_got.iter().zip(y_ref.iter()).enumerate() {
+                    let d = (g - r).abs();
+                    assert!(
+                        d < 5e-6,
+                        "factor={factor} n={n} i={i}: polyphase={g}, fft_ref={r}, diff={d}"
+                    );
+                }
+
+                // Explicitly exercise the portable scalar kernel too (so non-AVX2 code is tested on AVX2 CPUs).
+                let bank = PolyphaseDecimBank::new(factor);
+                let n_out = n.div_ceil(factor);
+                let max_taps = bank.phases.iter().map(Vec::len).max().unwrap_or(0);
+                let lane_len = n_out + max_taps + 8;
+                let j_offset = bank.half / factor;
+                let mut y_sc = vec![0.0_f32; n_out];
+                let mut lane = vec![0.0_f32; lane_len];
+                for (p, taps) in bank.phases.iter().enumerate() {
+                    lane.fill(0.0_f32);
+                    let max_src_j = if p < n { (n - 1 - p) / factor + 1 } else { 0 };
+                    for j in 0..max_src_j {
+                        lane[j_offset + j] = x[j * factor + p];
+                    }
+                    fir_phase_accum_scalar(&lane, taps, &mut y_sc);
+                }
+                for (i, (&g, &r)) in y_sc.iter().zip(y_ref.iter()).enumerate() {
+                    let d = (g - r).abs();
+                    assert!(
+                        d < 5e-6,
+                        "scalar factor={factor} n={n} i={i}: got={g}, ref={r}, diff={d}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn fir_phase_accum_avx2_rejects_undersized_lane_in_release() {
+        if !crate::fft::cpu_has_avx2_fma() {
+            return;
+        }
+        let taps = [0.25_f32; 8];
+        let short_lane = [0.0_f32; 16];
+        let mut y = [0.0_f32; 32];
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            fir_phase_accum_avx2(&short_lane, &taps, &mut y);
+        }));
+        assert!(res.is_err(), "expected runtime panic on undersized lane buffer");
     }
 }

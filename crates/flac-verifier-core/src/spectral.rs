@@ -298,27 +298,6 @@ pub fn needed_active_blocks(samplerate: u32, mode: SpectralMode, seconds: Option
 
 // ─── ACTIVITY SCORING ────────────────────────────────────────────────────────
 
-fn mono_diff_mean_sq(mono: &[f64], last_sample: Option<f64>) -> f64 {
-    if mono.len() <= 1 {
-        return 0.0;
-    }
-    let mut total_sq = 0.0_f64;
-    if let Some(last) = last_sample {
-        let d0 = mono[0] - last;
-        total_sq += d0 * d0;
-    }
-    for w in mono.windows(2) {
-        let d = w[1] - w[0];
-        total_sq += d * d;
-    }
-    let denom = if last_sample.is_some() {
-        mono.len() as f64
-    } else {
-        (mono.len() - 1) as f64
-    };
-    total_sq / denom
-}
-
 fn activity_score_i32(
     samples: &[i32],
     channels: usize,
@@ -331,22 +310,37 @@ fn activity_score_i32(
         return (f64::NEG_INFINITY, 0.0, 0.0);
     }
 
-    let mut mono = Vec::with_capacity(n_frames);
+    // Zero-allocation single-pass streaming computation of RMS energy and
+    // first-difference mean square (mathematically identical to materializing `mono`).
     let mut sumsq = 0.0_f64;
+    let mut diff_sumsq = 0.0_f64;
+    let mut prev = last_sample;
+    let mut last_mono = 0.0_f64;
+
     match n_ch {
         1 => {
             for &s in samples {
                 let m = (s as f64) * scale_f;
-                mono.push(m);
                 sumsq += m * m;
+                if let Some(p) = prev {
+                    let d = m - p;
+                    diff_sumsq += d * d;
+                }
+                prev = Some(m);
+                last_mono = m;
             }
         }
         2 => {
             let half = 0.5 * scale_f;
             for f in samples.as_chunks::<2>().0 {
                 let m = ((f[0] as f64) + (f[1] as f64)) * half;
-                mono.push(m);
                 sumsq += m * m;
+                if let Some(p) = prev {
+                    let d = m - p;
+                    diff_sumsq += d * d;
+                }
+                prev = Some(m);
+                last_mono = m;
             }
         }
         _ => {
@@ -354,19 +348,32 @@ fn activity_score_i32(
             for f in samples.chunks_exact(n_ch) {
                 let sum: f64 = f.iter().map(|&v| v as f64).sum();
                 let m = sum * inv;
-                mono.push(m);
                 sumsq += m * m;
+                if let Some(p) = prev {
+                    let d = m - p;
+                    diff_sumsq += d * d;
+                }
+                prev = Some(m);
+                last_mono = m;
             }
         }
     }
 
-    let last_mono = mono[n_frames - 1];
     let mut rms_db = if sumsq > 0.0 {
         10.0 * (sumsq / (n_frames as f64)).log10()
     } else {
         f64::NEG_INFINITY
     };
-    let mut e_diff = mono_diff_mean_sq(&mono, last_sample);
+    let mut e_diff = if n_frames <= 1 {
+        0.0
+    } else {
+        let denom = if last_sample.is_some() {
+            n_frames as f64
+        } else {
+            (n_frames - 1) as f64
+        };
+        diff_sumsq / denom
+    };
 
     if n_ch > 2 {
         let mut sumsq_ch = vec![0.0_f64; n_ch];
@@ -387,11 +394,21 @@ fn activity_score_i32(
         let best_sumsq = best_raw * (scale_f * scale_f);
         if best_sumsq > 0.0 {
             let ch_rms = 10.0 * (best_sumsq / (n_frames as f64)).log10();
-            let best_sig: Vec<f64> = samples
-                .chunks_exact(n_ch)
-                .map(|f| (f[best_ch] as f64) * scale_f)
-                .collect();
-            let ch_diff = mono_diff_mean_sq(&best_sig, None);
+            let ch_diff = if n_frames <= 1 {
+                0.0
+            } else {
+                let mut d_sq = 0.0_f64;
+                let mut p: Option<f64> = None;
+                for f in samples.chunks_exact(n_ch) {
+                    let v = (f[best_ch] as f64) * scale_f;
+                    if let Some(pv) = p {
+                        let d = v - pv;
+                        d_sq += d * d;
+                    }
+                    p = Some(v);
+                }
+                d_sq / ((n_frames - 1) as f64)
+            };
             if ch_rms > rms_db {
                 rms_db = ch_rms;
             }
@@ -404,16 +421,25 @@ fn activity_score_i32(
 
     if n_ch == 2 && (rms_db <= ACTIVE_RMS_THRESHOLD_DB || e_diff <= 1e-12) {
         let half = 0.5 * scale_f;
-        let mut side = Vec::with_capacity(n_frames);
         let mut side_sumsq = 0.0_f64;
+        let mut side_diff_sq = 0.0_f64;
+        let mut prev_s: Option<f64> = None;
         for f in samples.as_chunks::<2>().0 {
             let s = ((f[0] as f64) - (f[1] as f64)) * half;
-            side.push(s);
             side_sumsq += s * s;
+            if let Some(p) = prev_s {
+                let d = s - p;
+                side_diff_sq += d * d;
+            }
+            prev_s = Some(s);
         }
         if side_sumsq > sumsq && side_sumsq > 0.0 {
             let side_rms = 10.0 * (side_sumsq / (n_frames as f64)).log10();
-            let side_diff = mono_diff_mean_sq(&side, None);
+            let side_diff = if n_frames <= 1 {
+                0.0
+            } else {
+                side_diff_sq / ((n_frames - 1) as f64)
+            };
             if side_rms > rms_db {
                 rms_db = side_rms;
             }
@@ -1276,12 +1302,51 @@ pub fn spectral_metrics_3a(
 
 struct PsychoSlices {
     gain: f64,
+    band_mod_gate_lin: f64,
+    band_thr_lin: f64,
     band: (usize, usize),
     mod_sl: Option<((usize, usize), (usize, usize))>,
     sfb_sl: Option<((usize, usize), (usize, usize))>,
     ms_sl: Option<((usize, usize), (usize, usize))>,
     pres_sl: Option<((usize, usize), (usize, usize))>,
     sb_slices: Option<Vec<(usize, usize)>>,
+}
+
+/// Computes `mean(10 * log10(max(p, FLOOR_F32)))` using 8-way product grouping
+/// (`sum(log10(p_i)) == log10(prod(p_i))`), with automatic per-element fallback
+/// if any 8-element product leaves the normal `f64` range `(1e-300, 1e300)`.
+#[inline]
+fn mean_db_prod8(slice: &[f32]) -> f64 {
+    let mut sum_log10 = 0.0_f64;
+    let chunks = slice.chunks_exact(8);
+    let rem = chunks.remainder();
+    for ch in chunks {
+        let p0 = ch[0].max(FLOOR_F32) as f64;
+        let p1 = ch[1].max(FLOOR_F32) as f64;
+        let p2 = ch[2].max(FLOOR_F32) as f64;
+        let p3 = ch[3].max(FLOOR_F32) as f64;
+        let p4 = ch[4].max(FLOOR_F32) as f64;
+        let p5 = ch[5].max(FLOOR_F32) as f64;
+        let p6 = ch[6].max(FLOOR_F32) as f64;
+        let p7 = ch[7].max(FLOOR_F32) as f64;
+        let prod = ((p0 * p1) * (p2 * p3)) * ((p4 * p5) * (p6 * p7));
+        if prod > 1e-300 && prod < 1e300 {
+            sum_log10 += prod.log10();
+        } else {
+            sum_log10 += p0.log10()
+                + p1.log10()
+                + p2.log10()
+                + p3.log10()
+                + p4.log10()
+                + p5.log10()
+                + p6.log10()
+                + p7.log10();
+        }
+    }
+    for &p in rem {
+        sum_log10 += (p.max(FLOOR_F32) as f64).log10();
+    }
+    (10.0 * sum_log10) / (slice.len() as f64)
 }
 
 struct PsychoSummary {
@@ -1399,6 +1464,8 @@ impl PsychoacousticStftAccumulator {
         self.sum_power = vec![0.0_f64; freqs.len()];
         self.slices = Some(PsychoSlices {
             gain,
+            band_mod_gate_lin: 10.0_f64.powf(-78.0 / 10.0),
+            band_thr_lin: 10.0_f64.powf(Self::BAND_THRESHOLD_DBFS / 10.0),
             band,
             mod_sl,
             sfb_sl,
@@ -1428,24 +1495,16 @@ impl PsychoacousticStftAccumulator {
         // Upper-band psychoacoustic modulation (-78 dBFS gate).
         if (41000..=48000).contains(&self.sr) {
             if let Some(((a0, a1), (c0, c1))) = sl.mod_sl {
-                if band > 10.0_f64.powf(-78.0 / 10.0) {
-                    let e16: f64 = power[a0..a1]
-                        .iter()
-                        .map(|&p| 10.0 * (p.max(FLOOR_F32) as f64).log10())
-                        .sum::<f64>()
-                        / ((a1 - a0) as f64);
-                    let e20: f64 = power[c0..c1]
-                        .iter()
-                        .map(|&p| 10.0 * (p.max(FLOOR_F32) as f64).log10())
-                        .sum::<f64>()
-                        / ((c1 - c0) as f64);
+                if band > sl.band_mod_gate_lin {
+                    let e16 = mean_db_prod8(&power[a0..a1]);
+                    let e20 = mean_db_prod8(&power[c0..c1]);
                     self.e_16_195.push(e16);
                     self.e_202_218.push(e20);
                 }
             }
         }
 
-        if band <= 10.0_f64.powf(Self::BAND_THRESHOLD_DBFS / 10.0) {
+        if band <= sl.band_thr_lin {
             return;
         }
 
@@ -2186,10 +2245,11 @@ impl SpectralAccumulator {
         let mut unclip_cand: Option<(u8, f64, f64, usize)> = None;
         if self.sr >= 41000 && effective_frames >= 24576 && rms_db > -38.0 {
             let thr_clip = 0.995 / self.scale_f64.abs();
+            // Exact integer threshold matching `|s as f64| >= thr_clip`.
+            let thr_clip_u32 = thr_clip.ceil().min(u32::MAX as f64) as u32;
             let mut n_clip = 0usize;
             for &s in slice {
-                let sf = s as f64;
-                if sf >= thr_clip || sf <= -thr_clip {
+                if s.unsigned_abs() >= thr_clip_u32 {
                     n_clip += 1;
                 }
             }
@@ -2330,6 +2390,7 @@ impl SpectralAccumulator {
 
         let r2c = RealFftPlan::new(nperseg);
         let mut fft_in = vec![0.0_f32; nperseg];
+        let mut fft_in_r = vec![0.0_f32; nperseg];
         let mut fft_scratch = r2c.make_scratch();
 
         let mut sum_l = vec![0.0_f64; n_bins];
@@ -2430,17 +2491,66 @@ impl SpectralAccumulator {
                     }
                 }
             } else if effective_stereo && n_ch >= 2 {
+                let inv_nperseg = 1.0_f32 / (nperseg as f32);
                 for f_idx in 0..n_frames_blk {
                     let base = f_idx * hop;
-                    for k in 0..nperseg {
-                        fft_in[k] = blk.audio[(base + k) * n_ch] * scaled_window[k];
-                    }
-                    r2c.process(&fft_in, &mut zl, &mut fft_scratch);
+                    let mut pk = 0.0_f32;
+                    let mut sum_sq_l = 0.0_f32;
+                    let mut sum_sq_r = 0.0_f32;
 
-                    for k in 0..nperseg {
-                        fft_in[k] = blk.audio[(base + k) * n_ch + 1] * scaled_window[k];
+                    // Single contiguous pass over the interleaved frame: deinterleaves & windows
+                    // both L and R while tracking peak + RMS for Hi-Res unclipped detection.
+                    if n_ch == 2 {
+                        let frame_slice = &blk.audio[base * 2..(base + nperseg) * 2];
+                        if track_hires_unclip {
+                            for (k, pair) in frame_slice.as_chunks::<2>().0.iter().enumerate() {
+                                let sl = pair[0];
+                                let sr_s = pair[1];
+                                let w = scaled_window[k];
+                                fft_in[k] = sl * w;
+                                fft_in_r[k] = sr_s * w;
+                                let al = sl.abs();
+                                let ar = sr_s.abs();
+                                if al > pk {
+                                    pk = al;
+                                }
+                                if ar > pk {
+                                    pk = ar;
+                                }
+                                sum_sq_l += sl * sl;
+                                sum_sq_r += sr_s * sr_s;
+                            }
+                        } else {
+                            for (k, pair) in frame_slice.as_chunks::<2>().0.iter().enumerate() {
+                                let w = scaled_window[k];
+                                fft_in[k] = pair[0] * w;
+                                fft_in_r[k] = pair[1] * w;
+                            }
+                        }
+                    } else {
+                        for k in 0..nperseg {
+                            let sl = blk.audio[(base + k) * n_ch];
+                            let sr_s = blk.audio[(base + k) * n_ch + 1];
+                            let w = scaled_window[k];
+                            fft_in[k] = sl * w;
+                            fft_in_r[k] = sr_s * w;
+                            if track_hires_unclip {
+                                let al = sl.abs();
+                                let ar = sr_s.abs();
+                                if al > pk {
+                                    pk = al;
+                                }
+                                if ar > pk {
+                                    pk = ar;
+                                }
+                                sum_sq_l += sl * sl;
+                                sum_sq_r += sr_s * sr_s;
+                            }
+                        }
                     }
-                    r2c.process(&fft_in, &mut zr, &mut fft_scratch);
+
+                    r2c.process(&fft_in, &mut zl, &mut fft_scratch);
+                    r2c.process(&fft_in_r, &mut zr, &mut fft_scratch);
 
                     for b in 0..n_bins {
                         let cl = zl[b];
@@ -2467,28 +2577,10 @@ impl SpectralAccumulator {
                         p_side_buf[b] = rs_f;
                     }
                     if track_hires_unclip {
-                        let mut pk = 0.0_f32;
-                        let mut sum_sq_l = 0.0_f32;
-                        let mut sum_sq_r = 0.0_f32;
-                        for k in 0..nperseg {
-                            let sl = blk.audio[(base + k) * n_ch];
-                            let sr_s = blk.audio[(base + k) * n_ch + 1];
-                            let al = sl.abs();
-                            let ar = sr_s.abs();
-                            if al > pk {
-                                pk = al;
-                            }
-                            if ar > pk {
-                                pk = ar;
-                            }
-                            sum_sq_l += sl * sl;
-                            sum_sq_r += sr_s * sr_s;
-                        }
                         if pk >= 0.995_f32 {
                             frames_clipped += 1;
                         } else {
-                            let rms_u =
-                                0.5_f32 * ((sum_sq_l / (nperseg as f32)) + (sum_sq_r / (nperseg as f32)));
+                            let rms_u = 0.5_f32 * ((sum_sq_l * inv_nperseg) + (sum_sq_r * inv_nperseg));
                             if rms_u > 1e-4_f32 {
                                 for b in 0..n_bins {
                                     let rm = (p_total_buf[b] - p_side_buf[b]).max(FLOOR_F32);
@@ -3079,5 +3171,41 @@ mod tests {
     fn var_uses_population_ddof0() {
         let data = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0];
         assert!((var_ddof0(&data) - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mean_db_prod8_matches_elementwise_log10_within_1e11_db() {
+        // Test realistic power range, floor-clamped zeros, non-multiple-of-8 length, and extreme spikes.
+        let mut pow: Vec<f32> = (0..475)
+            .map(|i| {
+                if i % 19 == 0 {
+                    0.0_f32
+                } else {
+                    10.0_f32.powf(-14.0 + (i as f32) * 0.025)
+                }
+            })
+            .collect();
+        let ref_db = |s: &[f32]| -> f64 {
+            s.iter()
+                .map(|&p| 10.0 * (p.max(FLOOR_F32) as f64).log10())
+                .sum::<f64>()
+                / (s.len() as f64)
+        };
+        let got = mean_db_prod8(&pow);
+        let exp = ref_db(&pow);
+        assert!(
+            (got - exp).abs() < 1e-11,
+            "prod8 drift too large: got={got}, exp={exp}, diff={}",
+            (got - exp).abs()
+        );
+        // Pathological extreme values must fall back safely without NaN/Inf.
+        pow[10] = 1e35_f32;
+        pow[11] = 1e35_f32;
+        pow[12] = 1e35_f32;
+        pow[13] = 1e35_f32;
+        let got_ext = mean_db_prod8(&pow);
+        let exp_ext = ref_db(&pow);
+        assert!(got_ext.is_finite());
+        assert!((got_ext - exp_ext).abs() < 1e-11);
     }
 }

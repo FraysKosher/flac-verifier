@@ -19,13 +19,14 @@ use std::sync::OnceLock;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
-fn cpu_has_avx2_fma() -> bool {
+pub(crate) fn cpu_has_avx2_fma() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
     *FLAG.get_or_init(|| {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
     })
 }
 
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Complex32 {
     pub re: f32,
@@ -165,37 +166,417 @@ impl Radix2Plan {
     }
 
     pub fn process_in_place(&self, buf: &mut [Complex32], inverse: bool) {
-        debug_assert_eq!(buf.len(), self.n);
         let n = self.n;
+        assert_eq!(buf.len(), n, "Radix2Plan::process_in_place buffer length mismatch");
         if n <= 1 {
             return;
         }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if n >= 8 && cpu_has_avx2_fma() {
+            // SAFETY: `buf.len() == self.n` checked above and runtime CPU features (`avx2` + `fma`) verified.
+            unsafe {
+                self.process_in_place_avx2(buf, inverse);
+            }
+            return;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if n >= 8 {
+            // SAFETY: `buf.len() == self.n` checked above and compile-time `target_feature = "simd128"` active.
+            unsafe {
+                self.process_in_place_wasm_simd128(buf, inverse);
+            }
+            return;
+        }
+        self.process_in_place_scalar(buf, inverse);
+    }
+
+    fn process_in_place_scalar(&self, buf: &mut [Complex32], inverse: bool) {
+        let n = self.n;
         for i in 0..n {
             let j = self.bitrev[i];
             if i < j {
                 buf.swap(i, j);
             }
         }
+
+        // Stage len = 2 (twiddle = 1).
+        for base in (0..n).step_by(2) {
+            let u = buf[base];
+            let v = buf[base + 1];
+            buf[base] = u.add(v);
+            buf[base + 1] = u.sub(v);
+        }
+        if n == 2 {
+            return;
+        }
+
+        // Stage len = 4 (twiddles = 1, +-i).
+        if inverse {
+            for base in (0..n).step_by(4) {
+                let u0 = buf[base];
+                let v0 = buf[base + 2];
+                buf[base] = u0.add(v0);
+                buf[base + 2] = u0.sub(v0);
+
+                let u1 = buf[base + 1];
+                let v1 = buf[base + 3];
+                let rot = Complex32::new(-v1.im, v1.re);
+                buf[base + 1] = u1.add(rot);
+                buf[base + 3] = u1.sub(rot);
+            }
+        } else {
+            for base in (0..n).step_by(4) {
+                let u0 = buf[base];
+                let v0 = buf[base + 2];
+                buf[base] = u0.add(v0);
+                buf[base + 2] = u0.sub(v0);
+
+                let u1 = buf[base + 1];
+                let v1 = buf[base + 3];
+                let rot = Complex32::new(v1.im, -v1.re);
+                buf[base + 1] = u1.add(rot);
+                buf[base + 3] = u1.sub(rot);
+            }
+        }
+        if n == 4 {
+            return;
+        }
+
+        // Stages len >= 8: fuse pairs (len, 2*len) into Radix-4 butterflies.
         let tw = if inverse {
             &self.twiddles_inv
         } else {
             &self.twiddles_fwd
         };
-        let mut tw_off = 0usize;
-        let mut len = 2usize;
-        while len <= n {
-            let half = len >> 1;
-            let stage_tw = &tw[tw_off..tw_off + half];
-            for base in (0..n).step_by(len) {
-                for k in 0..half {
-                    let u = buf[base + k];
-                    let v = buf[base + k + half].mul(stage_tw[k]);
-                    buf[base + k] = u.add(v);
-                    buf[base + k + half] = u.sub(v);
+        let mut tw_off = 1usize + 2usize;
+        let mut len = 8usize;
+        while len * 2 <= n {
+            let q = len >> 1;
+            let len4 = len << 1;
+            let tw1 = &tw[tw_off..tw_off + q];
+            let tw2 = &tw[tw_off + q..tw_off + q + len];
+            for base in (0..n).step_by(len4) {
+                for k in 0..q {
+                    let i0 = base + k;
+                    let i1 = i0 + q;
+                    let i2 = i1 + q;
+                    let i3 = i2 + q;
+
+                    let w1 = tw1[k];
+                    let w2 = tw2[k];
+                    let w2_q = if inverse {
+                        Complex32::new(-w2.im, w2.re)
+                    } else {
+                        Complex32::new(w2.im, -w2.re)
+                    };
+
+                    let x0 = buf[i0];
+                    let t1 = buf[i1].mul(w1);
+                    let a0 = x0.add(t1);
+                    let a1 = x0.sub(t1);
+
+                    let x2 = buf[i2];
+                    let t3 = buf[i3].mul(w1);
+                    let a2 = x2.add(t3);
+                    let a3 = x2.sub(t3);
+
+                    let p2 = a2.mul(w2);
+                    let p3 = a3.mul(w2_q);
+
+                    buf[i0] = a0.add(p2);
+                    buf[i2] = a0.sub(p2);
+                    buf[i1] = a1.add(p3);
+                    buf[i3] = a1.sub(p3);
                 }
             }
-            tw_off += half;
-            len <<= 1;
+            tw_off += q + len;
+            len <<= 2;
+        }
+
+        if len == n {
+            let half = len >> 1;
+            let stage_tw = &tw[tw_off..tw_off + half];
+            for k in 0..half {
+                let u = buf[k];
+                let v = buf[k + half].mul(stage_tw[k]);
+                buf[k] = u.add(v);
+                buf[k + half] = u.sub(v);
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn process_in_place_avx2(&self, buf: &mut [Complex32], inverse: bool) {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        #[inline(always)]
+        unsafe fn cmul4(v: __m256, w: __m256) -> __m256 {
+            let wr = _mm256_moveldup_ps(w);
+            let wi = _mm256_movehdup_ps(w);
+            let v_swap = _mm256_permute_ps(v, 0xB1);
+            _mm256_fmaddsub_ps(v, wr, _mm256_mul_ps(v_swap, wi))
+        }
+
+        let n = self.n;
+        for i in 0..n {
+            let j = *self.bitrev.get_unchecked(i);
+            if i < j {
+                buf.swap(i, j);
+            }
+        }
+
+        // Stage len = 2 (twiddle = 1).
+        for base in (0..n).step_by(2) {
+            let u = *buf.get_unchecked(base);
+            let v = *buf.get_unchecked(base + 1);
+            *buf.get_unchecked_mut(base) = u.add(v);
+            *buf.get_unchecked_mut(base + 1) = u.sub(v);
+        }
+
+        // Stage len = 4 (twiddles = 1, +-i).
+        if inverse {
+            for base in (0..n).step_by(4) {
+                let u0 = *buf.get_unchecked(base);
+                let v0 = *buf.get_unchecked(base + 2);
+                *buf.get_unchecked_mut(base) = u0.add(v0);
+                *buf.get_unchecked_mut(base + 2) = u0.sub(v0);
+
+                let u1 = *buf.get_unchecked(base + 1);
+                let v1 = *buf.get_unchecked(base + 3);
+                let rot = Complex32::new(-v1.im, v1.re);
+                *buf.get_unchecked_mut(base + 1) = u1.add(rot);
+                *buf.get_unchecked_mut(base + 3) = u1.sub(rot);
+            }
+        } else {
+            for base in (0..n).step_by(4) {
+                let u0 = *buf.get_unchecked(base);
+                let v0 = *buf.get_unchecked(base + 2);
+                *buf.get_unchecked_mut(base) = u0.add(v0);
+                *buf.get_unchecked_mut(base + 2) = u0.sub(v0);
+
+                let u1 = *buf.get_unchecked(base + 1);
+                let v1 = *buf.get_unchecked(base + 3);
+                let rot = Complex32::new(v1.im, -v1.re);
+                *buf.get_unchecked_mut(base + 1) = u1.add(rot);
+                *buf.get_unchecked_mut(base + 3) = u1.sub(rot);
+            }
+        }
+
+        // Stages len >= 8: 4-complex-wide AVX2+FMA fused Radix-4 butterflies.
+        let tw = if inverse {
+            &self.twiddles_inv
+        } else {
+            &self.twiddles_fwd
+        };
+        let rot_sign = if inverse {
+            _mm256_setr_ps(-0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0)
+        } else {
+            _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0)
+        };
+        let buf_ptr = buf.as_mut_ptr() as *mut f32;
+        let tw_ptr = tw.as_ptr() as *const f32;
+
+        let mut tw_off = 1usize + 2usize;
+        let mut len = 8usize;
+        while len * 2 <= n {
+            let q = len >> 1; // multiple of 4 since len >= 8
+            let len4 = len << 1;
+            let tw1_base = tw_ptr.add(tw_off * 2);
+            let tw2_base = tw_ptr.add((tw_off + q) * 2);
+
+            let mut base = 0usize;
+            while base < n {
+                let mut k = 0usize;
+                while k < q {
+                    let i0 = (base + k) * 2;
+                    let i1 = i0 + q * 2;
+                    let i2 = i1 + q * 2;
+                    let i3 = i2 + q * 2;
+
+                    let w1 = _mm256_loadu_ps(tw1_base.add(k * 2));
+                    let w2 = _mm256_loadu_ps(tw2_base.add(k * 2));
+                    let w2_q = _mm256_xor_ps(_mm256_permute_ps(w2, 0xB1), rot_sign);
+
+                    let x0 = _mm256_loadu_ps(buf_ptr.add(i0));
+                    let t1 = cmul4(_mm256_loadu_ps(buf_ptr.add(i1)), w1);
+                    let a0 = _mm256_add_ps(x0, t1);
+                    let a1 = _mm256_sub_ps(x0, t1);
+
+                    let x2 = _mm256_loadu_ps(buf_ptr.add(i2));
+                    let t3 = cmul4(_mm256_loadu_ps(buf_ptr.add(i3)), w1);
+                    let a2 = _mm256_add_ps(x2, t3);
+                    let a3 = _mm256_sub_ps(x2, t3);
+
+                    let p2 = cmul4(a2, w2);
+                    let p3 = cmul4(a3, w2_q);
+
+                    _mm256_storeu_ps(buf_ptr.add(i0), _mm256_add_ps(a0, p2));
+                    _mm256_storeu_ps(buf_ptr.add(i2), _mm256_sub_ps(a0, p2));
+                    _mm256_storeu_ps(buf_ptr.add(i1), _mm256_add_ps(a1, p3));
+                    _mm256_storeu_ps(buf_ptr.add(i3), _mm256_sub_ps(a1, p3));
+
+                    k += 4;
+                }
+                base += len4;
+            }
+            tw_off += q + len;
+            len <<= 2;
+        }
+
+        // Optional final radix-2 stage when log2(n) is odd (e.g. n = 8, 32, 128, 512, 2048, 8192).
+        if len == n {
+            let half = len >> 1; // multiple of 4 since len >= 8
+            let stw_base = tw_ptr.add(tw_off * 2);
+            let mut k = 0usize;
+            while k < half {
+                let i0 = k * 2;
+                let i1 = (k + half) * 2;
+                let u = _mm256_loadu_ps(buf_ptr.add(i0));
+                let w = _mm256_loadu_ps(stw_base.add(k * 2));
+                let v = cmul4(_mm256_loadu_ps(buf_ptr.add(i1)), w);
+                _mm256_storeu_ps(buf_ptr.add(i0), _mm256_add_ps(u, v));
+                _mm256_storeu_ps(buf_ptr.add(i1), _mm256_sub_ps(u, v));
+                k += 4;
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe fn process_in_place_wasm_simd128(&self, buf: &mut [Complex32], inverse: bool) {
+        use core::arch::wasm32::*;
+
+        #[inline(always)]
+        unsafe fn cmul2(v: v128, w: v128, neg_even: v128) -> v128 {
+            let wr = i32x4_shuffle::<0, 0, 2, 2>(w, w);
+            let wi = i32x4_shuffle::<1, 1, 3, 3>(w, w);
+            let v_swap = i32x4_shuffle::<1, 0, 3, 2>(v, v);
+            let p1 = f32x4_mul(v, wr);
+            let p2 = v128_xor(f32x4_mul(v_swap, wi), neg_even);
+            f32x4_add(p1, p2)
+        }
+
+        let n = self.n;
+        for i in 0..n {
+            let j = *self.bitrev.get_unchecked(i);
+            if i < j {
+                buf.swap(i, j);
+            }
+        }
+
+        for base in (0..n).step_by(2) {
+            let u = *buf.get_unchecked(base);
+            let v = *buf.get_unchecked(base + 1);
+            *buf.get_unchecked_mut(base) = u.add(v);
+            *buf.get_unchecked_mut(base + 1) = u.sub(v);
+        }
+
+        if inverse {
+            for base in (0..n).step_by(4) {
+                let u0 = *buf.get_unchecked(base);
+                let v0 = *buf.get_unchecked(base + 2);
+                *buf.get_unchecked_mut(base) = u0.add(v0);
+                *buf.get_unchecked_mut(base + 2) = u0.sub(v0);
+
+                let u1 = *buf.get_unchecked(base + 1);
+                let v1 = *buf.get_unchecked(base + 3);
+                let rot = Complex32::new(-v1.im, v1.re);
+                *buf.get_unchecked_mut(base + 1) = u1.add(rot);
+                *buf.get_unchecked_mut(base + 3) = u1.sub(rot);
+            }
+        } else {
+            for base in (0..n).step_by(4) {
+                let u0 = *buf.get_unchecked(base);
+                let v0 = *buf.get_unchecked(base + 2);
+                *buf.get_unchecked_mut(base) = u0.add(v0);
+                *buf.get_unchecked_mut(base + 2) = u0.sub(v0);
+
+                let u1 = *buf.get_unchecked(base + 1);
+                let v1 = *buf.get_unchecked(base + 3);
+                let rot = Complex32::new(v1.im, -v1.re);
+                *buf.get_unchecked_mut(base + 1) = u1.add(rot);
+                *buf.get_unchecked_mut(base + 3) = u1.sub(rot);
+            }
+        }
+
+        let tw = if inverse {
+            &self.twiddles_inv
+        } else {
+            &self.twiddles_fwd
+        };
+        let neg_even = f32x4(-0.0, 0.0, -0.0, 0.0);
+        let rot_sign = if inverse {
+            f32x4(-0.0, 0.0, -0.0, 0.0)
+        } else {
+            f32x4(0.0, -0.0, 0.0, -0.0)
+        };
+        let buf_ptr = buf.as_mut_ptr() as *mut v128;
+        let tw_cptr = tw.as_ptr();
+
+        let mut tw_off = 1usize + 2usize;
+        let mut len = 8usize;
+        while len * 2 <= n {
+            let q = len >> 1; // multiple of 4 (so multiple of 2 complex pairs)
+            let q2 = q >> 1;
+            let len4 = len << 1;
+            let tw1_base = tw_cptr.add(tw_off) as *const v128;
+            let tw2_base = tw_cptr.add(tw_off + q) as *const v128;
+
+            let mut base = 0usize;
+            while base < n {
+                let b2 = base >> 1;
+                let mut k2 = 0usize;
+                while k2 < q2 {
+                    let i0 = b2 + k2;
+                    let i1 = i0 + q2;
+                    let i2 = i1 + q2;
+                    let i3 = i2 + q2;
+
+                    let w1 = v128_load(tw1_base.add(k2));
+                    let w2 = v128_load(tw2_base.add(k2));
+                    let w2_q = v128_xor(i32x4_shuffle::<1, 0, 3, 2>(w2, w2), rot_sign);
+
+                    let x0 = v128_load(buf_ptr.add(i0));
+                    let t1 = cmul2(v128_load(buf_ptr.add(i1)), w1, neg_even);
+                    let a0 = f32x4_add(x0, t1);
+                    let a1 = f32x4_sub(x0, t1);
+
+                    let x2 = v128_load(buf_ptr.add(i2));
+                    let t3 = cmul2(v128_load(buf_ptr.add(i3)), w1, neg_even);
+                    let a2 = f32x4_add(x2, t3);
+                    let a3 = f32x4_sub(x2, t3);
+
+                    let p2 = cmul2(a2, w2, neg_even);
+                    let p3 = cmul2(a3, w2_q, neg_even);
+
+                    v128_store(buf_ptr.add(i0), f32x4_add(a0, p2));
+                    v128_store(buf_ptr.add(i2), f32x4_sub(a0, p2));
+                    v128_store(buf_ptr.add(i1), f32x4_add(a1, p3));
+                    v128_store(buf_ptr.add(i3), f32x4_sub(a1, p3));
+
+                    k2 += 1;
+                }
+                base += len4;
+            }
+            tw_off += q + len;
+            len <<= 2;
+        }
+
+        if len == n {
+            let half2 = len >> 2;
+            let stw_base = tw_cptr.add(tw_off) as *const v128;
+            let mut k2 = 0usize;
+            while k2 < half2 {
+                let u = v128_load(buf_ptr.add(k2));
+                let w = v128_load(stw_base.add(k2));
+                let v = cmul2(v128_load(buf_ptr.add(k2 + half2)), w, neg_even);
+                v128_store(buf_ptr.add(k2), f32x4_add(u, v));
+                v128_store(buf_ptr.add(k2 + half2), f32x4_sub(u, v));
+                k2 += 1;
+            }
         }
     }
 
@@ -799,23 +1180,140 @@ impl RealFftPlan {
         }
     }
 
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn unpack_even_fwd_avx2(&self, buf: &[Complex32], output: &mut [Complex32]) {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        let half = self.n / 2;
+        assert!(
+            half >= 4 && buf.len() >= half && output.len() > half && self.unpack_tw.len() >= half,
+            "RealFftPlan::unpack_even_fwd_avx2 buffer invariant violated"
+        );
+        let buf_ptr = buf.as_ptr() as *const f32;
+        let tw_ptr = self.unpack_tw.as_ptr() as *const f32;
+        let out_ptr = output.as_mut_ptr() as *mut f32;
+
+        let half_v = _mm256_set1_ps(0.5_f32);
+        let conj_mask = _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0);
+
+        let mut k = 1usize;
+        while k + 4 <= half {
+            let zk = _mm256_loadu_ps(buf_ptr.add(k * 2));
+            // Load [c(h-k-3), c(h-k-2), c(h-k-1), c(h-k)] and reverse complex pair order.
+            let raw_rev = _mm256_loadu_ps(buf_ptr.add((half - k - 3) * 2));
+            let h_swap = _mm256_permute2f128_ps(raw_rev, raw_rev, 0x01);
+            let rev = _mm256_permute_ps(h_swap, 0x4E);
+            let zmk_conj = _mm256_xor_ps(rev, conj_mask);
+
+            let even = _mm256_mul_ps(half_v, _mm256_add_ps(zk, zmk_conj));
+            let diff = _mm256_mul_ps(half_v, _mm256_sub_ps(zk, zmk_conj));
+            let odd = _mm256_xor_ps(_mm256_permute_ps(diff, 0xB1), conj_mask);
+
+            let w = _mm256_loadu_ps(tw_ptr.add(k * 2));
+            let wr = _mm256_moveldup_ps(w);
+            let wi = _mm256_movehdup_ps(w);
+            let odd_swap = _mm256_permute_ps(odd, 0xB1);
+            let tw_odd = _mm256_fmaddsub_ps(odd, wr, _mm256_mul_ps(odd_swap, wi));
+
+            _mm256_storeu_ps(out_ptr.add(k * 2), _mm256_add_ps(even, tw_odd));
+            k += 4;
+        }
+        while k < half {
+            let zk = *buf.get_unchecked(k);
+            let zmk_conj = buf.get_unchecked(half - k).conj();
+            let even = Complex32::new(0.5 * (zk.re + zmk_conj.re), 0.5 * (zk.im + zmk_conj.im));
+            let odd = Complex32::new(0.5 * (zk.im - zmk_conj.im), -0.5 * (zk.re - zmk_conj.re));
+            let tw_odd = odd.mul(*self.unpack_tw.get_unchecked(k));
+            *output.get_unchecked_mut(k) = even.add(tw_odd);
+            k += 1;
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn pack_even_inv_avx2(&self, input: &[Complex32], buf: &mut [Complex32]) {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        let half = self.n / 2;
+        assert!(
+            half >= 4 && input.len() > half && buf.len() >= half && self.unpack_tw.len() >= half,
+            "RealFftPlan::pack_even_inv_avx2 buffer invariant violated"
+        );
+        let in_ptr = input.as_ptr() as *const f32;
+        let tw_ptr = self.unpack_tw.as_ptr() as *const f32;
+        let buf_ptr = buf.as_mut_ptr() as *mut f32;
+
+        let half_v = _mm256_set1_ps(0.5_f32);
+        let conj_mask = _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0);
+        let i_rot_mask = _mm256_setr_ps(-0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0);
+
+        let mut k = 0usize;
+        while k + 4 <= half {
+            let zk = _mm256_loadu_ps(in_ptr.add(k * 2));
+            let raw_rev = _mm256_loadu_ps(in_ptr.add((half - k - 3) * 2));
+            let h_swap = _mm256_permute2f128_ps(raw_rev, raw_rev, 0x01);
+            let rev = _mm256_permute_ps(h_swap, 0x4E);
+            let zmk_conj = _mm256_xor_ps(rev, conj_mask);
+
+            let even = _mm256_mul_ps(half_v, _mm256_add_ps(zk, zmk_conj));
+            let diff = _mm256_mul_ps(half_v, _mm256_sub_ps(zk, zmk_conj));
+            let w_conj = _mm256_xor_ps(_mm256_loadu_ps(tw_ptr.add(k * 2)), conj_mask);
+            let wr = _mm256_moveldup_ps(w_conj);
+            let wi = _mm256_movehdup_ps(w_conj);
+            let diff_swap = _mm256_permute_ps(diff, 0xB1);
+            let rot = _mm256_fmaddsub_ps(diff, wr, _mm256_mul_ps(diff_swap, wi));
+            // even + i * rot = (even.re - rot.im, even.im + rot.re)
+            let i_rot = _mm256_xor_ps(_mm256_permute_ps(rot, 0xB1), i_rot_mask);
+            _mm256_storeu_ps(buf_ptr.add(k * 2), _mm256_add_ps(even, i_rot));
+            k += 4;
+        }
+        while k < half {
+            let zk = *input.get_unchecked(k);
+            let zmk_conj = input.get_unchecked(half - k).conj();
+            let even = Complex32::new(0.5 * (zk.re + zmk_conj.re), 0.5 * (zk.im + zmk_conj.im));
+            let diff = Complex32::new(0.5 * (zk.re - zmk_conj.re), 0.5 * (zk.im - zmk_conj.im));
+            let rot = diff.mul(self.unpack_tw.get_unchecked(k).conj());
+            *buf.get_unchecked_mut(k) = Complex32::new(even.re - rot.im, even.im + rot.re);
+            k += 1;
+        }
+    }
+
     /// Computes forward unnormalized real-to-complex FFT (`output.len() == N/2 + 1`).
     pub fn process(&self, input: &[f32], output: &mut [Complex32], scratch: &mut RealFftScratch) {
         let n = self.n;
         let n_bins = n / 2 + 1;
-        debug_assert_eq!(input.len(), n);
-        debug_assert_eq!(output.len(), n_bins);
+        assert_eq!(input.len(), n, "RealFftPlan::process input length mismatch");
+        assert_eq!(output.len(), n_bins, "RealFftPlan::process output length mismatch");
 
         if self.even_half_pack {
             let half = n / 2;
-            for k in 0..half {
-                scratch.buf[k] = Complex32::new(input[2 * k], input[2 * k + 1]);
+            assert!(
+                scratch.buf.len() >= half,
+                "RealFftPlan::process scratch buffer too small"
+            );
+            for (dst, pair) in scratch.buf[..half].iter_mut().zip(input.chunks_exact(2)) {
+                *dst = Complex32::new(pair[0], pair[1]);
             }
             self.kernel
-                .process_in_place(&mut scratch.buf, &mut scratch.aux, false);
+                .process_in_place(&mut scratch.buf[..half], &mut scratch.aux, false);
             let z0 = scratch.buf[0];
             output[0] = Complex32::new(z0.re + z0.im, 0.0);
             output[half] = Complex32::new(z0.re - z0.im, 0.0);
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if half >= 8 && cpu_has_avx2_fma() {
+                // SAFETY: `scratch.buf.len() >= half`, `output.len() == half + 1`, and runtime `avx2` + `fma` verified.
+                unsafe {
+                    self.unpack_even_fwd_avx2(&scratch.buf[..half], output);
+                }
+                return;
+            }
             for k in 1..half {
                 let zk = scratch.buf[k];
                 let zmk_conj = scratch.buf[half - k].conj();
@@ -825,11 +1323,15 @@ impl RealFftPlan {
                 output[k] = even.add(tw_odd);
             }
         } else {
+            assert!(
+                scratch.buf.len() >= n,
+                "RealFftPlan::process scratch buffer too small"
+            );
             for k in 0..n {
                 scratch.buf[k] = Complex32::new(input[k], 0.0);
             }
             self.kernel
-                .process_in_place(&mut scratch.buf, &mut scratch.aux, false);
+                .process_in_place(&mut scratch.buf[..n], &mut scratch.aux, false);
             output.copy_from_slice(&scratch.buf[..n_bins]);
         }
     }
@@ -844,34 +1346,57 @@ impl RealFftPlan {
     ) {
         let n = self.n;
         let n_bins = n / 2 + 1;
-        debug_assert_eq!(input.len(), n_bins);
-        debug_assert_eq!(output.len(), n);
+        assert_eq!(input.len(), n_bins, "RealFftPlan::process_inverse input length mismatch");
+        assert_eq!(output.len(), n, "RealFftPlan::process_inverse output length mismatch");
 
         if self.even_half_pack {
             let half = n / 2;
-            for k in 0..half {
-                let zk = input[k];
-                let zmk_conj = input[half - k].conj();
-                let even = Complex32::new(0.5 * (zk.re + zmk_conj.re), 0.5 * (zk.im + zmk_conj.im));
-                let diff = Complex32::new(0.5 * (zk.re - zmk_conj.re), 0.5 * (zk.im - zmk_conj.im));
-                let rot = diff.mul(self.unpack_tw[k].conj());
-                scratch.buf[k] = Complex32::new(even.re - rot.im, even.im + rot.re);
+            assert!(
+                scratch.buf.len() >= half,
+                "RealFftPlan::process_inverse scratch buffer too small"
+            );
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            let used_avx2 = if half >= 4 && cpu_has_avx2_fma() {
+                // SAFETY: `input.len() == half + 1`, `scratch.buf.len() >= half`, and runtime `avx2` + `fma` verified.
+                unsafe {
+                    self.pack_even_inv_avx2(input, &mut scratch.buf[..half]);
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            let used_avx2 = false;
+
+            if !used_avx2 {
+                for k in 0..half {
+                    let zk = input[k];
+                    let zmk_conj = input[half - k].conj();
+                    let even = Complex32::new(0.5 * (zk.re + zmk_conj.re), 0.5 * (zk.im + zmk_conj.im));
+                    let diff = Complex32::new(0.5 * (zk.re - zmk_conj.re), 0.5 * (zk.im - zmk_conj.im));
+                    let rot = diff.mul(self.unpack_tw[k].conj());
+                    scratch.buf[k] = Complex32::new(even.re - rot.im, even.im + rot.re);
+                }
             }
             self.kernel
-                .process_in_place(&mut scratch.buf, &mut scratch.aux, true);
+                .process_in_place(&mut scratch.buf[..half], &mut scratch.aux, true);
             let inv_half = 1.0_f32 / (half as f32);
-            for k in 0..half {
-                output[2 * k] = scratch.buf[k].re * inv_half;
-                output[2 * k + 1] = scratch.buf[k].im * inv_half;
+            for (dst, &z) in output.chunks_exact_mut(2).zip(scratch.buf[..half].iter()) {
+                dst[0] = z.re * inv_half;
+                dst[1] = z.im * inv_half;
             }
         } else {
+            assert!(
+                scratch.buf.len() >= n,
+                "RealFftPlan::process_inverse scratch buffer too small"
+            );
             scratch.buf[0] = Complex32::new(input[0].re, 0.0);
             for k in 1..n_bins {
                 scratch.buf[k] = input[k];
                 scratch.buf[n - k] = input[k].conj();
             }
             self.kernel
-                .process_in_place(&mut scratch.buf, &mut scratch.aux, true);
+                .process_in_place(&mut scratch.buf[..n], &mut scratch.aux, true);
             let inv_n = 1.0_f32 / (n as f32);
             for k in 0..n {
                 output[k] = scratch.buf[k].re * inv_n;
@@ -1278,5 +1803,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn radix2_avx2_matches_scalar_for_even_and_odd_log2_sizes() {
+        for &n in &[8usize, 16, 32, 64, 128, 512, 1024, 2048, 4096] {
+            let plan = Radix2Plan::new(n);
+            let base: Vec<Complex32> = (0..n)
+                .map(|i| {
+                    Complex32::new(
+                        ((i as f32) * 0.17).sin() + 0.3 * ((i as f32) * 0.73).cos(),
+                        ((i as f32) * 0.29).cos() - 0.4 * ((i as f32) * 0.53).sin(),
+                    )
+                })
+                .collect();
+            for &inv in &[false, true] {
+                let mut sc = base.clone();
+                plan.process_in_place_scalar(&mut sc, inv);
+                let mut got = base.clone();
+                plan.process_in_place(&mut got, inv);
+                for (k, (g, s)) in got.iter().zip(sc.iter()).enumerate() {
+                    let err = ((g.re - s.re).powi(2) + (g.im - s.im).powi(2)).sqrt();
+                    assert!(
+                        err < 2e-3,
+                        "radix2 n={n} inv={inv} k={k}: got=({}, {}), scalar=({}, {}), err={err}",
+                        g.re, g.im, s.re, s.im
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn real_fft_even_unpack_pack_roundtrip_and_avx2_parity() {
+        for &n in &[8usize, 12, 16, 20, 24, 30, 100, 192, 480, 960, 4096] {
+            let plan = RealFftPlan::new(n);
+            let mut scratch = plan.make_scratch();
+            let input: Vec<f32> = (0..n)
+                .map(|i| ((i as f32) * 0.13).sin() - 0.45 * ((i as f32) * 0.61).cos())
+                .collect();
+            let mut spec = vec![Complex32::default(); n / 2 + 1];
+            plan.process(&input, &mut spec, &mut scratch);
+
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if cpu_has_avx2_fma() {
+                let half = n / 2;
+                let mut packed_fwd = vec![Complex32::default(); half];
+                for k in 0..half {
+                    packed_fwd[k] = Complex32::new(input[2 * k], input[2 * k + 1]);
+                }
+                plan.kernel
+                    .process_in_place(&mut packed_fwd, &mut scratch.aux, false);
+                let mut scalar_spec = vec![Complex32::default(); n / 2 + 1];
+                let z0 = packed_fwd[0];
+                scalar_spec[0] = Complex32::new(z0.re + z0.im, 0.0);
+                scalar_spec[half] = Complex32::new(z0.re - z0.im, 0.0);
+                for k in 1..half {
+                    let zk = packed_fwd[k];
+                    let zmk_conj = packed_fwd[half - k].conj();
+                    let even = Complex32::new(0.5 * (zk.re + zmk_conj.re), 0.5 * (zk.im + zmk_conj.im));
+                    let odd = Complex32::new(0.5 * (zk.im - zmk_conj.im), -0.5 * (zk.re - zmk_conj.re));
+                    let tw_odd = odd.mul(plan.unpack_tw[k]);
+                    scalar_spec[k] = even.add(tw_odd);
+                }
+                for (k, (g, s)) in spec.iter().zip(scalar_spec.iter()).enumerate() {
+                    let err = ((g.re - s.re).powi(2) + (g.im - s.im).powi(2)).sqrt();
+                    assert!(err < 1e-4, "rfft unpack n={n} k={k}: err={err}");
+                }
+
+                let mut avx_packed = vec![Complex32::default(); half];
+                unsafe {
+                    plan.pack_even_inv_avx2(&spec, &mut avx_packed);
+                }
+                for k in 0..half {
+                    let zk = spec[k];
+                    let zmk_conj = spec[half - k].conj();
+                    let even = Complex32::new(0.5 * (zk.re + zmk_conj.re), 0.5 * (zk.im + zmk_conj.im));
+                    let diff = Complex32::new(0.5 * (zk.re - zmk_conj.re), 0.5 * (zk.im - zmk_conj.im));
+                    let rot = diff.mul(plan.unpack_tw[k].conj());
+                    let sc = Complex32::new(even.re - rot.im, even.im + rot.re);
+                    let err = ((avx_packed[k].re - sc.re).powi(2)
+                        + (avx_packed[k].im - sc.im).powi(2))
+                    .sqrt();
+                    assert!(err < 1e-4, "irfft pack n={n} k={k}: err={err}");
+                }
+            }
+
+            let mut recon = vec![0.0_f32; n];
+            plan.process_inverse(&spec, &mut recon, &mut scratch);
+            for (i, (&got, &exp)) in recon.iter().zip(input.iter()).enumerate() {
+                assert!(
+                    (got - exp).abs() < 2e-4,
+                    "rfft roundtrip n={n} i={i}: got={got}, exp={exp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "buffer length mismatch")]
+    fn radix2_process_in_place_panics_safely_on_short_buffer() {
+        let plan = Radix2Plan::new(16);
+        let mut short = vec![Complex32::default(); 4];
+        plan.process_in_place(&mut short, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "scratch buffer too small")]
+    fn real_fft_inverse_panics_safely_on_undersized_scratch() {
+        let plan = RealFftPlan::new(64);
+        let small = RealFftPlan::new(8);
+        let mut small_scratch = small.make_scratch();
+        let spec = vec![Complex32::default(); 33];
+        let mut out = vec![0.0_f32; 64];
+        plan.process_inverse(&spec, &mut out, &mut small_scratch);
     }
 }

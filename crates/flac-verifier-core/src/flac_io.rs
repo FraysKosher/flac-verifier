@@ -371,33 +371,65 @@ pub fn verify_metadata(path: &Path) -> FlacMetadata {
 
 // ─── NATIVE RFC 9639 32-BIT FLAC STREAMING DECODER ───────────────────────────
 
-/// MSB-first buffered bit reader over any `Read` stream (supports up to 56-bit reads).
+const fn build_crc8_table() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u8;
+        let mut b = 0;
+        while b < 8 {
+            crc = if (crc & 0x80) != 0 {
+                (crc << 1) ^ 0x07
+            } else {
+                crc << 1
+            };
+            b += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const fn build_crc16_table() -> [u16; 256] {
+    let mut table = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u16) << 8;
+        let mut b = 0;
+        while b < 8 {
+            crc = if (crc & 0x8000) != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
+            b += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC8_TABLE: [u8; 256] = build_crc8_table();
+const CRC16_TABLE: [u16; 256] = build_crc16_table();
+
+/// Table-driven FLAC CRC-8 (polynomial 0x07).
+#[inline]
 fn crc8_flac(data: &[u8]) -> u8 {
     let mut crc = 0u8;
     for &b in data {
-        crc ^= b;
-        for _ in 0..8 {
-            if (crc & 0x80) != 0 {
-                crc = (crc << 1) ^ 0x07;
-            } else {
-                crc <<= 1;
-            }
-        }
+        crc = CRC8_TABLE[(crc ^ b) as usize];
     }
     crc
 }
 
+/// Table-driven FLAC CRC-16 (polynomial 0x8005).
+#[inline]
 fn crc16_flac(data: &[u8]) -> u16 {
     let mut crc = 0u16;
     for &b in data {
-        crc ^= (b as u16) << 8;
-        for _ in 0..8 {
-            if (crc & 0x8000) != 0 {
-                crc = (crc << 1) ^ 0x8005;
-            } else {
-                crc <<= 1;
-            }
-        }
+        crc = (crc << 8) ^ CRC16_TABLE[((crc >> 8) as u8 ^ b) as usize];
     }
     crc
 }
@@ -407,6 +439,7 @@ struct FlacBitReader<R: Read> {
     buf: Vec<u8>,
     pos: usize,
     len: usize,
+    crc_buf_start: usize,
     bit_buf: u64,
     bits_in_buf: u32,
     eof: bool,
@@ -420,11 +453,27 @@ impl<R: Read> FlacBitReader<R> {
             buf: vec![0u8; 65536],
             pos: 0,
             len: 0,
+            crc_buf_start: 0,
             bit_buf: 0,
             bits_in_buf: 0,
             eof: false,
             frame_bytes: Vec::with_capacity(65536),
         }
+    }
+
+    fn flush_crc_slice(&mut self) -> Result<(), FlacIoError> {
+        let pending = self.pos - self.crc_buf_start;
+        if pending > 0 {
+            if self.frame_bytes.len().saturating_add(pending) > Self::MAX_FLAC_FRAME_BYTES {
+                return Err(FlacIoError::Decode(
+                    "FLAC frame exceeds maximum allowed byte size".into(),
+                ));
+            }
+            self.frame_bytes
+                .extend_from_slice(&self.buf[self.crc_buf_start..self.pos]);
+            self.crc_buf_start = self.pos;
+        }
+        Ok(())
     }
 
     fn start_frame_crc(&mut self) {
@@ -434,12 +483,14 @@ impl<R: Read> FlacBitReader<R> {
             let b = ((self.bit_buf >> (i * 8)) & 0xFF) as u8;
             self.frame_bytes.push(b);
         }
+        self.crc_buf_start = self.pos;
     }
 
-    fn consumed_frame_bytes(&self) -> &[u8] {
+    fn consumed_frame_bytes(&mut self) -> Result<&[u8], FlacIoError> {
+        self.flush_crc_slice()?;
         let unread_bytes = (self.bits_in_buf / 8) as usize;
         let end = self.frame_bytes.len().saturating_sub(unread_bytes);
-        &self.frame_bytes[..end]
+        Ok(&self.frame_bytes[..end])
     }
 
     #[inline]
@@ -447,17 +498,20 @@ impl<R: Read> FlacBitReader<R> {
         if self.pos < self.len {
             return Ok(());
         }
+        self.flush_crc_slice()?;
         loop {
             match self.reader.read(&mut self.buf) {
                 Ok(0) => {
                     self.eof = true;
                     self.pos = 0;
                     self.len = 0;
+                    self.crc_buf_start = 0;
                     return Ok(());
                 }
                 Ok(n) => {
                     self.pos = 0;
                     self.len = n;
+                    self.crc_buf_start = 0;
                     return Ok(());
                 }
                 Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -481,19 +535,58 @@ impl<R: Read> FlacBitReader<R> {
                 return Ok(None);
             }
         }
-        if self.frame_bytes.len() >= Self::MAX_FLAC_FRAME_BYTES {
+        if self.frame_bytes.len() + (self.pos - self.crc_buf_start) >= Self::MAX_FLAC_FRAME_BYTES {
             return Err(FlacIoError::Decode(
                 "FLAC frame exceeds maximum allowed byte size".into(),
             ));
         }
         let b = self.buf[self.pos];
         self.pos += 1;
-        self.frame_bytes.push(b);
         Ok(Some(b))
     }
 
-    #[inline]
+    /// Bulk-refills `bit_buf` to 57..=64 bits in one unaligned load when >= 8 bytes remain in `buf`.
+    #[inline(always)]
+    fn refill_fast(&mut self) {
+        if self.bits_in_buf <= 56 && self.pos + 8 <= self.len {
+            let take = ((64 - self.bits_in_buf) >> 3) as usize;
+            let raw = u64::from_be_bytes([
+                self.buf[self.pos],
+                self.buf[self.pos + 1],
+                self.buf[self.pos + 2],
+                self.buf[self.pos + 3],
+                self.buf[self.pos + 4],
+                self.buf[self.pos + 5],
+                self.buf[self.pos + 6],
+                self.buf[self.pos + 7],
+            ]);
+            if take == 8 {
+                self.bit_buf = raw;
+                self.bits_in_buf = 64;
+                self.pos += 8;
+            } else {
+                let shift = (take as u32) << 3;
+                self.bit_buf = (self.bit_buf << shift) | (raw >> (64 - shift));
+                self.bits_in_buf += shift;
+                self.pos += take;
+            }
+        }
+    }
+
+    #[inline(always)]
     fn ensure_bits(&mut self, n: u32) -> Result<bool, FlacIoError> {
+        if self.bits_in_buf >= n {
+            return Ok(true);
+        }
+        if self.pos + 8 <= self.len
+            && self.frame_bytes.len() + (self.pos - self.crc_buf_start) + 8
+                <= Self::MAX_FLAC_FRAME_BYTES
+        {
+            self.refill_fast();
+            if self.bits_in_buf >= n {
+                return Ok(true);
+            }
+        }
         while self.bits_in_buf < n {
             let Some(b) = self.next_byte()? else {
                 return Ok(false);
@@ -559,9 +652,10 @@ impl<R: Read> FlacBitReader<R> {
         let mut count = 0u64;
         loop {
             if self.bits_in_buf == 0
-                && !self.ensure_bits(8)? {
-                    return Err(FlacIoError::Decode("unexpected EOF in unary code".into()));
-                }
+                && !self.ensure_bits(8)?
+            {
+                return Err(FlacIoError::Decode("unexpected EOF in unary code".into()));
+            }
             let avail = self.bits_in_buf;
             let mask = if avail == 64 { !0u64 } else { (1u64 << avail) - 1 };
             let window = (self.bit_buf & mask) << (64 - avail);
@@ -669,16 +763,44 @@ fn decode_residual_i64<R: Read>(
             idx += count;
         } else {
             let k = param as u32;
-            for slot in &mut out[idx..idx + count] {
-                let q = br.read_unary_zeros()?;
-                let r = br.read_bits(k)?;
-                let u = (q << k) | r;
-                let signed = if (u & 1) == 0 {
-                    (u >> 1) as i64
-                } else {
-                    -((u >> 1) as i64) - 1
-                };
-                *slot = signed;
+            if k == 0 {
+                for slot in &mut out[idx..idx + count] {
+                    let u = br.read_unary_zeros()?;
+                    *slot = ((u >> 1) as i64) ^ -((u & 1) as i64);
+                }
+            } else {
+                let r_mask = (1u64 << k) - 1;
+                let need_fast = k + 1;
+                for slot in &mut out[idx..idx + count] {
+                    if br.bits_in_buf < 32
+                        && br.pos + 8 <= br.len
+                        && br.frame_bytes.len() + (br.pos - br.crc_buf_start) + 8
+                            <= FlacBitReader::<R>::MAX_FLAC_FRAME_BYTES
+                    {
+                        br.refill_fast();
+                    }
+                    let avail = br.bits_in_buf;
+                    let q = if avail > need_fast {
+                        let mask = if avail == 64 { !0u64 } else { (1u64 << avail) - 1 };
+                        let lz = ((br.bit_buf & mask) << (64 - avail)).leading_zeros();
+                        if lz + need_fast <= avail {
+                            br.bits_in_buf = avail - lz - 1;
+                            lz as u64
+                        } else {
+                            br.read_unary_zeros()?
+                        }
+                    } else {
+                        br.read_unary_zeros()?
+                    };
+                    let r = if br.bits_in_buf >= k {
+                        br.bits_in_buf -= k;
+                        (br.bit_buf >> br.bits_in_buf) & r_mask
+                    } else {
+                        br.read_bits(k)?
+                    };
+                    let u = (q << k) | r;
+                    *slot = ((u >> 1) as i64) ^ -((u & 1) as i64);
+                }
             }
             idx += count;
         }
@@ -784,12 +906,79 @@ fn decode_subframe_i64<R: Read>(
             *coeff = br.read_signed_bits(qlp_prec)?;
         }
         decode_residual_i64(br, block_size, order, out)?;
-        for i in order..block_size {
-            let mut sum = 0i64;
-            for j in 0..order {
-                sum = sum.wrapping_add(coeffs[j].wrapping_mul(out[i - 1 - j]));
+        match order {
+            8 => {
+                let [c0, c1, c2, c3, c4, c5, c6, c7] = [
+                    coeffs[0], coeffs[1], coeffs[2], coeffs[3],
+                    coeffs[4], coeffs[5], coeffs[6], coeffs[7],
+                ];
+                let mut s7 = out[0];
+                let mut s6 = out[1];
+                let mut s5 = out[2];
+                let mut s4 = out[3];
+                let mut s3 = out[4];
+                let mut s2 = out[5];
+                let mut s1 = out[6];
+                let mut s0 = out[7];
+                for slot in &mut out[8..block_size] {
+                    let sum = c0.wrapping_mul(s0)
+                        .wrapping_add(c1.wrapping_mul(s1))
+                        .wrapping_add(c2.wrapping_mul(s2))
+                        .wrapping_add(c3.wrapping_mul(s3))
+                        .wrapping_add(c4.wrapping_mul(s4))
+                        .wrapping_add(c5.wrapping_mul(s5))
+                        .wrapping_add(c6.wrapping_mul(s6))
+                        .wrapping_add(c7.wrapping_mul(s7));
+                    let v = slot.wrapping_add(sum >> shift);
+                    *slot = v;
+                    s7 = s6;
+                    s6 = s5;
+                    s5 = s4;
+                    s4 = s3;
+                    s3 = s2;
+                    s2 = s1;
+                    s1 = s0;
+                    s0 = v;
+                }
             }
-            out[i] = out[i].wrapping_add(sum >> shift);
+            12 => {
+                let [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11] = [
+                    coeffs[0], coeffs[1], coeffs[2], coeffs[3],
+                    coeffs[4], coeffs[5], coeffs[6], coeffs[7],
+                    coeffs[8], coeffs[9], coeffs[10], coeffs[11],
+                ];
+                for i in 12..block_size {
+                    let w = &out[i - 12..i];
+                    let sum = c0.wrapping_mul(w[11])
+                        .wrapping_add(c1.wrapping_mul(w[10]))
+                        .wrapping_add(c2.wrapping_mul(w[9]))
+                        .wrapping_add(c3.wrapping_mul(w[8]))
+                        .wrapping_add(c4.wrapping_mul(w[7]))
+                        .wrapping_add(c5.wrapping_mul(w[6]))
+                        .wrapping_add(c6.wrapping_mul(w[5]))
+                        .wrapping_add(c7.wrapping_mul(w[4]))
+                        .wrapping_add(c8.wrapping_mul(w[3]))
+                        .wrapping_add(c9.wrapping_mul(w[2]))
+                        .wrapping_add(c10.wrapping_mul(w[1]))
+                        .wrapping_add(c11.wrapping_mul(w[0]));
+                    out[i] = out[i].wrapping_add(sum >> shift);
+                }
+            }
+            _ => {
+                let mut c_rev = [0i64; 32];
+                for j in 0..order {
+                    c_rev[j] = coeffs[order - 1 - j];
+                }
+                let c_slice = &c_rev[..order];
+                for i in order..block_size {
+                    let w = &out[i - order..i];
+                    let mut sum = 0i64;
+                    for j in 0..order {
+                        sum = sum.wrapping_add(c_slice[j].wrapping_mul(w[j]));
+                    }
+                    out[i] = out[i].wrapping_add(sum >> shift);
+                }
+            }
         }
     } else {
         return Err(FlacIoError::Decode(format!(
@@ -869,7 +1058,7 @@ where
             _ => {}
         }
 
-        let expected_crc8 = crc8_flac(br.consumed_frame_bytes());
+        let expected_crc8 = crc8_flac(br.consumed_frame_bytes()?);
         let crc8 = br.read_bits(8)? as u8;
         if crc8 != expected_crc8 {
             return Err(FlacIoError::Decode(format!(
@@ -914,7 +1103,7 @@ where
         }
 
         br.align_to_byte();
-        let expected_crc16 = crc16_flac(br.consumed_frame_bytes());
+        let expected_crc16 = crc16_flac(br.consumed_frame_bytes()?);
         let crc16 = br.read_bits(16)? as u16;
         if crc16 != expected_crc16 {
             return Err(FlacIoError::Decode(format!(
@@ -960,16 +1149,21 @@ where
             let take = (block_size - frame_idx).min(room);
 
             if expected_channels == 2 {
-                let c0 = &ch_bufs[0];
-                let c1 = &ch_bufs[1];
-                for i in frame_idx..frame_idx + take {
-                    slab.push(c0[i] as i32);
-                    slab.push(c1[i] as i32);
+                let c0 = &ch_bufs[0][frame_idx..frame_idx + take];
+                let c1 = &ch_bufs[1][frame_idx..frame_idx + take];
+                let old_len = slab.len();
+                slab.resize(old_len + take * 2, 0);
+                let dst = &mut slab[old_len..];
+                for ((&l, &r), out_pair) in c0.iter().zip(c1.iter()).zip(dst.chunks_exact_mut(2)) {
+                    out_pair[0] = l as i32;
+                    out_pair[1] = r as i32;
                 }
             } else if expected_channels == 1 {
-                let c0 = &ch_bufs[0];
-                for i in frame_idx..frame_idx + take {
-                    slab.push(c0[i] as i32);
+                let c0 = &ch_bufs[0][frame_idx..frame_idx + take];
+                let old_len = slab.len();
+                slab.resize(old_len + take, 0);
+                for (dst, &s) in slab[old_len..].iter_mut().zip(c0.iter()) {
+                    *dst = s as i32;
                 }
             } else {
                 for i in frame_idx..frame_idx + take {
@@ -1070,11 +1264,16 @@ where
                     let take = (n_frames - frame_idx).min(room);
 
                     if channels == 2 {
-                        let ch0 = block.channel(0);
-                        let ch1 = block.channel(1);
-                        for i in frame_idx..frame_idx + take {
-                            slab.push(ch0[i]);
-                            slab.push(ch1[i]);
+                        let ch0 = &block.channel(0)[frame_idx..frame_idx + take];
+                        let ch1 = &block.channel(1)[frame_idx..frame_idx + take];
+                        let old_len = slab.len();
+                        slab.resize(old_len + take * 2, 0);
+                        let dst = &mut slab[old_len..];
+                        for ((&l, &r), out_pair) in
+                            ch0.iter().zip(ch1.iter()).zip(dst.chunks_exact_mut(2))
+                        {
+                            out_pair[0] = l;
+                            out_pair[1] = r;
                         }
                     } else if channels == 1 {
                         let ch0 = block.channel(0);
@@ -1130,7 +1329,8 @@ where
 {
     let norm = normalize_path_fs(path);
     let file = retry_io(|| File::open(&norm))?;
-    stream_flac_blocks_reader(file, header, on_block)
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    stream_flac_blocks_reader(reader, header, on_block)
 }
 
 /// Vorbis comment tags extracted from FLAC `METADATA_BLOCK_VORBIS_COMMENT`.
@@ -1501,6 +1701,305 @@ mod tests {
         assert!(
             val.get("error").and_then(|v| v.as_str()).is_some(),
             "crafted 32-bit zero-flood FLAC must return a clean error: {val}"
+        );
+    }
+
+    #[test]
+    fn crc_tables_and_rfc9639_lpc_and_rice_fast_paths_roundtrip_and_reject_corrupt_crc() {
+        // 1. Verify table-driven CRC-8 and CRC-16 against bit-by-bit reference.
+        fn crc8_ref(data: &[u8]) -> u8 {
+            let mut crc = 0u8;
+            for &b in data {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if (crc & 0x80) != 0 { (crc << 1) ^ 0x07 } else { crc << 1 };
+                }
+            }
+            crc
+        }
+        fn crc16_ref(data: &[u8]) -> u16 {
+            let mut crc = 0u16;
+            for &b in data {
+                crc ^= (b as u16) << 8;
+                for _ in 0..8 {
+                    crc = if (crc & 0x8000) != 0 { (crc << 1) ^ 0x8005 } else { crc << 1 };
+                }
+            }
+            crc
+        }
+        let mut payload = Vec::with_capacity(4099);
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..4099 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            payload.push((x & 0xFF) as u8);
+        }
+        for &len in &[0usize, 1, 2, 7, 8, 9, 63, 257, 4099] {
+            assert_eq!(crc8_flac(&payload[..len]), crc8_ref(&payload[..len]));
+            assert_eq!(crc16_flac(&payload[..len]), crc16_ref(&payload[..len]));
+        }
+
+        // Minimal MSB-first bit writer for building valid RFC 9639 32-bit LPC+Rice frames.
+        struct TestBitWriter {
+            out: Vec<u8>,
+            acc: u64,
+            bits: u32,
+        }
+        impl TestBitWriter {
+            fn new() -> Self {
+                Self { out: Vec::new(), acc: 0, bits: 0 }
+            }
+            fn write_bits(&mut self, val: u64, n: u32) {
+                if n == 0 {
+                    return;
+                }
+                if n > 32 {
+                    self.write_bits(val >> 32, n - 32);
+                    self.write_bits(val & 0xFFFF_FFFF, 32);
+                    return;
+                }
+                let mask = if n == 32 { 0xFFFF_FFFF } else { (1u64 << n) - 1 };
+                self.acc = (self.acc << n) | (val & mask);
+                self.bits += n;
+                while self.bits >= 8 {
+                    self.bits -= 8;
+                    self.out.push(((self.acc >> self.bits) & 0xFF) as u8);
+                }
+            }
+            fn write_signed(&mut self, val: i64, n: u32) {
+                let mask = if n == 64 { !0u64 } else { (1u64 << n) - 1 };
+                self.write_bits((val as u64) & mask, n);
+            }
+            fn write_unary_zeros(&mut self, mut zeros: u64) {
+                while zeros >= 32 {
+                    self.write_bits(0, 32);
+                    zeros -= 32;
+                }
+                if zeros > 0 {
+                    self.write_bits(0, zeros as u32);
+                }
+                self.write_bits(1, 1);
+            }
+            fn write_rice(&mut self, signed: i64, k: u32) {
+                let u: u64 = if signed >= 0 {
+                    (signed as u64) << 1
+                } else {
+                    (((-signed - 1) as u64) << 1) | 1
+                };
+                self.write_unary_zeros(u >> k);
+                if k > 0 {
+                    self.write_bits(u & ((1u64 << k) - 1), k);
+                }
+            }
+            fn align_zero(&mut self) {
+                if self.bits > 0 {
+                    let pad = 8 - self.bits;
+                    self.write_bits(0, pad);
+                }
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum RiceSpec {
+            Rice0(u32),       // method 0, param k (0..14)
+            Rice1(u32),       // method 1, param k (0..30)
+            EscapeZero,       // escape raw_bits = 0
+            EscapeRaw(u32),   // escape raw_bits = b
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn encode_lpc_frame(
+            frame_num: u64,
+            order: usize,
+            coeffs: &[i64],
+            shift: u32,
+            rice: RiceSpec,
+            samples: &[i32],
+        ) -> Vec<u8> {
+            let bs = samples.len();
+            let mut bw = TestBitWriter::new();
+            bw.write_bits(0x3FFE, 14); // sync
+            bw.write_bits(0, 1);       // reserved
+            bw.write_bits(0, 1);       // fixed blocksize strategy
+            bw.write_bits(7, 4);       // 16-bit explicit blocksize - 1
+            bw.write_bits(10, 4);      // 48 kHz
+            bw.write_bits(0, 4);       // mono (1 ch)
+            bw.write_bits(0, 3);       // sample size from STREAMINFO (32-bit)
+            bw.write_bits(0, 1);       // reserved
+            // UTF-8 coded frame number (< 128)
+            bw.write_bits(frame_num, 8);
+            bw.write_bits((bs - 1) as u64, 16);
+            let hdr_crc = crc8_flac(&bw.out);
+            bw.write_bits(hdr_crc as u64, 8);
+
+            // Subframe header: 0 pad, stype = 32 + (order - 1), 0 wasted
+            bw.write_bits(0, 1);
+            bw.write_bits((32 + order - 1) as u64, 6);
+            bw.write_bits(0, 1);
+
+            // Warmup samples (32-bit signed)
+            for &s in &samples[..order] {
+                bw.write_signed(s as i64, 32);
+            }
+            // LPC precision = 12 bits (encoded as 11), 5-bit shift, coefficients
+            bw.write_bits(11, 4);
+            bw.write_signed(shift as i64, 5);
+            for &c in &coeffs[..order] {
+                bw.write_signed(c, 12);
+            }
+
+            // Compute exact residuals matching `out[i] = residual + (sum >> shift)`
+            let mut residuals = Vec::with_capacity(bs - order);
+            for i in order..bs {
+                let mut sum = 0i64;
+                for j in 0..order {
+                    sum = sum.wrapping_add(coeffs[j].wrapping_mul(samples[i - 1 - j] as i64));
+                }
+                residuals.push((samples[i] as i64).wrapping_sub(sum >> shift));
+            }
+
+            // Write single-partition residual (partition_order = 0)
+            match rice {
+                RiceSpec::Rice0(k) => {
+                    bw.write_bits(0, 2); // method 0
+                    bw.write_bits(0, 4); // partition order 0
+                    bw.write_bits(k as u64, 4);
+                    for &r in &residuals {
+                        bw.write_rice(r, k);
+                    }
+                }
+                RiceSpec::Rice1(k) => {
+                    bw.write_bits(1, 2); // method 1
+                    bw.write_bits(0, 4);
+                    bw.write_bits(k as u64, 5);
+                    for &r in &residuals {
+                        bw.write_rice(r, k);
+                    }
+                }
+                RiceSpec::EscapeZero => {
+                    bw.write_bits(0, 2);
+                    bw.write_bits(0, 4);
+                    bw.write_bits(15, 4); // escape
+                    bw.write_bits(0, 5);  // raw_bits = 0
+                }
+                RiceSpec::EscapeRaw(raw_bits) => {
+                    bw.write_bits(0, 2);
+                    bw.write_bits(0, 4);
+                    bw.write_bits(15, 4);
+                    bw.write_bits(raw_bits as u64, 5);
+                    for &r in &residuals {
+                        bw.write_signed(r, raw_bits);
+                    }
+                }
+            }
+
+            bw.align_zero();
+            let crc16 = crc16_flac(&bw.out);
+            bw.out.push((crc16 >> 8) as u8);
+            bw.out.push((crc16 & 0xFF) as u8);
+            bw.out
+        }
+
+        // Build 7 frames covering LPC-8, LPC-12, LPC-4, LPC-16, block_size==order, Rice k=0/3/14/18,
+        // long unary > 64 zeros crossing refill_fast, and escape codes (raw_bits=0 & raw_bits=16).
+        let gen_samples = |n: usize, seed: i64| -> Vec<i32> {
+            (0..n)
+                .map(|i| {
+                    let t = (i as i64 + seed).wrapping_mul(17);
+                    ((t % 1200) - 600) as i32
+                })
+                .collect()
+        };
+        let mut f0_samples = gen_samples(96, 1);
+        // Force a large residual on f0 to trigger a >64 unary zero run in Rice k=0.
+        f0_samples[20] += 40;
+        let f1_samples = gen_samples(128, 13);
+        let f2_samples = gen_samples(64, 29);
+        let f3_samples = gen_samples(80, 47);
+        let f4_samples = gen_samples(8, 71);   // block_size == order (8)
+        let f5_samples = gen_samples(12, 83);  // block_size == order (12)
+        // Frame 6: exact predicted sequence so all residuals == 0 (EscapeZero).
+        let mut f6_samples = vec![100i32, 120, 140, 160, 180, 200, 220, 240];
+        let c8 = [64i64, -32, 16, -8, 4, -2, 1, 0];
+        for i in 8..40 {
+            let mut sum = 0i64;
+            for j in 0..8 {
+                sum = sum.wrapping_add(c8[j].wrapping_mul(f6_samples[i - 1 - j] as i64));
+            }
+            f6_samples.push((sum >> 6) as i32);
+        }
+
+        let c12 = [32i64, -16, 12, -8, 6, -4, 3, -2, 2, -1, 1, -1];
+        let c4 = [48i64, -24, 12, -6];
+        let c16 = [24i64, -12, 8, -6, 5, -4, 3, -2, 2, -2, 1, -1, 1, -1, 1, 0];
+
+        struct LpcFrameSpec<'a> {
+            order: usize,
+            coeffs: &'a [i64],
+            shift: u32,
+            rice: RiceSpec,
+            samples: &'a [i32],
+        }
+        let mut expected_all = Vec::new();
+        let mut frames_bytes = Vec::new();
+        let specs = [
+            LpcFrameSpec { order: 8, coeffs: &c8, shift: 6, rice: RiceSpec::Rice0(0), samples: &f0_samples },
+            LpcFrameSpec { order: 12, coeffs: &c12, shift: 5, rice: RiceSpec::Rice0(3), samples: &f1_samples },
+            LpcFrameSpec { order: 4, coeffs: &c4, shift: 6, rice: RiceSpec::Rice0(14), samples: &f2_samples },
+            LpcFrameSpec { order: 16, coeffs: &c16, shift: 5, rice: RiceSpec::Rice1(18), samples: &f3_samples },
+            LpcFrameSpec { order: 8, coeffs: &c8, shift: 6, rice: RiceSpec::EscapeRaw(16), samples: &f4_samples },
+            LpcFrameSpec { order: 12, coeffs: &c12, shift: 5, rice: RiceSpec::Rice0(5), samples: &f5_samples },
+            LpcFrameSpec { order: 8, coeffs: &c8, shift: 6, rice: RiceSpec::EscapeZero, samples: &f6_samples },
+        ];
+        for (idx, sp) in specs.iter().enumerate() {
+            frames_bytes.extend_from_slice(&encode_lpc_frame(
+                idx as u64, sp.order, sp.coeffs, sp.shift, sp.rice, sp.samples,
+            ));
+            expected_all.extend_from_slice(sp.samples);
+        }
+
+        let total_samples = expected_all.len() as u64;
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        flac.extend_from_slice(&[0x80, 0x00, 0x00, 34]); // last metadata block, STREAMINFO
+        flac.extend_from_slice(&[0x00, 0x08, 0x00, 0x80]); // min=8, max=128
+        flac.extend_from_slice(&[0u8; 6]);
+        let packed: u64 = (48000u64 << 44) | (31u64 << 36) | total_samples; // 1ch, 32-bit
+        flac.extend_from_slice(&packed.to_be_bytes());
+        flac.extend_from_slice(&[0u8; 16]);
+        let frame_start_offset = flac.len();
+        flac.extend_from_slice(&frames_bytes);
+
+        let mut cursor = std::io::Cursor::new(&flac);
+        let header = parse_flac_header_reader(&mut cursor).expect("parse header");
+        let mut decoded = Vec::new();
+        let n_dec = stream_flac_blocks_reader(std::io::Cursor::new(&flac), &header, |slab, _, _| {
+            decoded.extend_from_slice(slab);
+        })
+        .expect("decode multi-frame 32-bit LPC+Rice FLAC");
+        assert_eq!(n_dec, total_samples);
+        assert_eq!(decoded, expected_all);
+
+        // 2. Corrupt frame-0 header CRC-8 -> must fail with CRC-8 mismatch.
+        let mut bad_crc8 = flac.clone();
+        bad_crc8[frame_start_offset + 7] ^= 0xFF;
+        let err8 = stream_flac_blocks_reader(std::io::Cursor::new(&bad_crc8), &header, |_, _, _| {})
+            .unwrap_err();
+        assert!(
+            matches!(err8, FlacIoError::Decode(ref m) if m.contains("CRC-8")),
+            "expected CRC-8 mismatch, got: {err8:?}"
+        );
+
+        // 3. Corrupt final frame CRC-16 -> must fail with CRC-16 mismatch.
+        let mut bad_crc16 = flac.clone();
+        let last = bad_crc16.len() - 1;
+        bad_crc16[last] ^= 0x01;
+        let err16 = stream_flac_blocks_reader(std::io::Cursor::new(&bad_crc16), &header, |_, _, _| {})
+            .unwrap_err();
+        assert!(
+            matches!(err16, FlacIoError::Decode(ref m) if m.contains("CRC-16")),
+            "expected CRC-16 mismatch, got: {err16:?}"
         );
     }
 }

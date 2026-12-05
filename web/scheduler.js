@@ -150,14 +150,22 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
 
   async function processAlbum(run, album, opts) {
     const order = await sorted(run, album.tracks.map((t) => basename(t.vpath)));
+    const orderIndex = new Map(order.map((name, idx) => [name, idx]));
     const byName = new Map(album.tracks.map((t) => [basename(t.vpath), t]));
+    // Longest-Processing-Time (LPT) dispatch: largest files start first so
+    // tail workers stay busy, while ties and emitted album order stay natural.
+    const dispatchOrder = [...order].sort((a, b) => {
+      const sa = Number(byName.get(a)?.file?.size) || 0;
+      const sb = Number(byName.get(b)?.file?.size) || 0;
+      return sb - sa;
+    });
     const held = [];
     const ok = [];
     const emitTrack = (r, result, extra = {}) => run.emit({
       type: 'track', album: album.key, relPath: r.track.relPath,
       result, png: r.png, spec: r.spec ?? null, fromCache: r.fromCache, ...extra,
     });
-    await Promise.all(order.map(async (name) => {
+    await Promise.all(dispatchOrder.map(async (name) => {
       const r = await analyzeTrack(run, byName.get(name), opts);
       if (r.error) { emitTrack(r, r.error); return; }
       ok.push(r);
@@ -165,6 +173,7 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
       else held.push(r);
     }));
     if (held.length) {
+      ok.sort((a, b) => orderIndex.get(basename(a.track.vpath)) - orderIndex.get(basename(b.track.vpath)));
       const results = ok.map((r) => JSON.parse(r.json));
       const coherent = new Map();
       let failed = true;
@@ -177,7 +186,7 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
           if (err.fatal) throw err;
         }
       }
-      held.sort((a, b) => order.indexOf(basename(a.track.vpath)) - order.indexOf(basename(b.track.vpath)));
+      held.sort((a, b) => orderIndex.get(basename(a.track.vpath)) - orderIndex.get(basename(b.track.vpath)));
       for (const r of held) {
         emitTrack(r, coherent.get(r.track.vpath) ?? JSON.parse(r.json), failed ? { coherence_failed: true } : {});
       }

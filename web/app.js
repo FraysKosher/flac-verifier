@@ -142,7 +142,7 @@ function setupWorkers() {
   const sel = $('workers');
   const hw = navigator.hardwareConcurrency || 2;
   for (const n of [1, 2, 3, 4, 6, 8]) sel.add(new Option(String(n), String(n)));
-  sel.value = hw <= 2 ? '1' : '2';
+  sel.value = hw <= 2 ? '1' : hw <= 3 ? '2' : hw <= 4 ? '3' : '4';
 }
 
 async function analyze() {

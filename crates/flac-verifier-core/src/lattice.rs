@@ -76,6 +76,11 @@ fn dct4_plan_960() -> &'static Dct4Plan {
     P.get_or_init(|| Dct4Plan::new(960))
 }
 
+fn rfft_plan_32768() -> &'static RealFftPlan {
+    static P: OnceLock<RealFftPlan> = OnceLock::new();
+    P.get_or_init(|| RealFftPlan::new(32_768))
+}
+
 fn vorbis_2048() -> &'static [f32] {
     static W: OnceLock<Vec<f32>> = OnceLock::new();
     W.get_or_init(|| {
@@ -736,6 +741,7 @@ impl LatticeResult {
 }
 
 #[inline]
+#[cfg(test)]
 fn sparsity_of_slice(abs_coeffs: &[f32]) -> f32 {
     let n = abs_coeffs.len();
     if n == 0 {
@@ -910,34 +916,51 @@ fn score_mdct1024_slice_ref(
     (z_peak, z_pair_trig)
 }
 
-/// Scores a PQMF-576 coefficients tensor stored as flat `[phase][s][f][sub_off][k]`.
-fn score_pqmf_576_coeffs(
-    coeffs: &[f32],
-    n_sb_total: usize,
+/// Scores per-subband PQMF-576 coefficient slices where each `sb_coeffs[s]`
+/// has flat layout `[phase][f][sub_off][k]` of length `32 * m_frames * 18 * 18`.
+/// Computes the exact same sparsity directly over the 18-float subband slices
+/// with zero temporary buffer copies.
+fn score_pqmf_576_subbands(
+    sb_coeffs: &[&[f32]],
     active_sbs: &[usize],
     m_frames: usize,
 ) -> (f64, f64, f64, f64) {
     let n_sb_cur = active_sbs.len();
     let n_elems = n_sb_cur * 18;
+    if n_elems == 0 || m_frames == 0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
     let sb_stride = m_frames * 18 * 18;
-    let phase_stride = n_sb_total * sb_stride;
     let inv_mf = 1.0_f32 / (m_frames as f32);
+    let n_elems_f = n_elems as f32;
 
-    let mut scores_cur = vec![0.0_f64; 576];
-    let mut buf = vec![0.0_f32; n_elems];
+    let mut scores_cur = [0.0_f64; 576];
 
     for phase in 0..32 {
-        let p_base = phase * phase_stride;
+        let p_off = phase * sb_stride;
         for sub_off in 0..18 {
             let mut sum_sp = 0.0_f32;
             for f in 0..m_frames {
-                let mut pos = 0usize;
+                let frame_off = p_off + (f * 18 + sub_off) * 18;
+                let mut sum_sq = 0.0_f32;
                 for &s in active_sbs {
-                    let off = p_base + s * sb_stride + (f * 18 + sub_off) * 18;
-                    buf[pos..pos + 18].copy_from_slice(&coeffs[off..off + 18]);
-                    pos += 18;
+                    for &c in &sb_coeffs[s][frame_off..frame_off + 18] {
+                        sum_sq += c * c;
+                    }
                 }
-                sum_sp += sparsity_of_slice(&buf);
+                let rms = (sum_sq / n_elems_f).sqrt() + 1e-12_f32;
+                if rms > 1e-6_f32 {
+                    let thr = rms * 0.05_f32;
+                    let mut cnt = 0usize;
+                    for &s in active_sbs {
+                        for &c in &sb_coeffs[s][frame_off..frame_off + 18] {
+                            if c < thr {
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    sum_sp += (cnt as f32) / n_elems_f;
+                }
             }
             scores_cur[phase * 18 + sub_off] = (sum_sp * inv_mf) as f64;
         }
@@ -966,13 +989,180 @@ fn score_pqmf_576_coeffs(
     (z_int, z_tr, med_cur, mx_cur)
 }
 
-/// Computes `coeffs[phase][s][f][sub_off][k]` = `|MDCT36(dec_all)|` for `n_sb = 8`.
-fn compute_pqmf_576_coeffs(
-    sb_mp3: &[Vec<f32>],
-    mp3_sbs: &[usize],
-    m_sub_total: usize,
-) -> Option<(Vec<f32>, usize)> {
-    let n_sb = sb_mp3.len();
+/// Runtime-dispatched AVX2+FMA kernel for one `(phase, subband)` line of `|MDCT36(dec_line)|`.
+/// Processes 8 consecutive sliding windows (`idx_m..idx_m+8`) in parallel across 9 output rows
+/// per pass, reusing each `dec_line[idx_m + r .. idx_m + r + 8]` vector load 9 times.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn pqmf_mdct36_line_avx2(
+    dec_line: &[f32],
+    basis_t: &[[f32; 36]; 18],
+    out_slice: &mut [f32],
+    n_avail: usize,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    if n_avail == 0 {
+        return;
+    }
+    assert!(
+        dec_line.len() >= n_avail + 35,
+        "pqmf_mdct36_line_avx2 dec_line buffer too small"
+    );
+    assert!(
+        out_slice.len() >= n_avail * 18,
+        "pqmf_mdct36_line_avx2 output slice too small"
+    );
+
+    let dec_ptr = dec_line.as_ptr();
+    let neg_zero = _mm256_set1_ps(-0.0_f32);
+    let chunks8 = n_avail / 8;
+
+    for c in 0..chunks8 {
+        let idx_m = c * 8;
+        let mut tmp = [[0.0_f32; 8]; 18];
+
+        // Pass 1: output rows k = 0..9
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let mut a3 = _mm256_setzero_ps();
+        let mut a4 = _mm256_setzero_ps();
+        let mut a5 = _mm256_setzero_ps();
+        let mut a6 = _mm256_setzero_ps();
+        let mut a7 = _mm256_setzero_ps();
+        let mut a8 = _mm256_setzero_ps();
+        for r in 0..36 {
+            let x = _mm256_loadu_ps(dec_ptr.add(idx_m + r));
+            a0 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[0][r]), a0);
+            a1 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[1][r]), a1);
+            a2 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[2][r]), a2);
+            a3 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[3][r]), a3);
+            a4 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[4][r]), a4);
+            a5 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[5][r]), a5);
+            a6 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[6][r]), a6);
+            a7 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[7][r]), a7);
+            a8 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[8][r]), a8);
+        }
+        _mm256_storeu_ps(tmp[0].as_mut_ptr(), _mm256_andnot_ps(neg_zero, a0));
+        _mm256_storeu_ps(tmp[1].as_mut_ptr(), _mm256_andnot_ps(neg_zero, a1));
+        _mm256_storeu_ps(tmp[2].as_mut_ptr(), _mm256_andnot_ps(neg_zero, a2));
+        _mm256_storeu_ps(tmp[3].as_mut_ptr(), _mm256_andnot_ps(neg_zero, a3));
+        _mm256_storeu_ps(tmp[4].as_mut_ptr(), _mm256_andnot_ps(neg_zero, a4));
+        _mm256_storeu_ps(tmp[5].as_mut_ptr(), _mm256_andnot_ps(neg_zero, a5));
+        _mm256_storeu_ps(tmp[6].as_mut_ptr(), _mm256_andnot_ps(neg_zero, a6));
+        _mm256_storeu_ps(tmp[7].as_mut_ptr(), _mm256_andnot_ps(neg_zero, a7));
+        _mm256_storeu_ps(tmp[8].as_mut_ptr(), _mm256_andnot_ps(neg_zero, a8));
+
+        // Pass 2: output rows k = 9..18
+        let mut b0 = _mm256_setzero_ps();
+        let mut b1 = _mm256_setzero_ps();
+        let mut b2 = _mm256_setzero_ps();
+        let mut b3 = _mm256_setzero_ps();
+        let mut b4 = _mm256_setzero_ps();
+        let mut b5 = _mm256_setzero_ps();
+        let mut b6 = _mm256_setzero_ps();
+        let mut b7 = _mm256_setzero_ps();
+        let mut b8 = _mm256_setzero_ps();
+        for r in 0..36 {
+            let x = _mm256_loadu_ps(dec_ptr.add(idx_m + r));
+            b0 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[9][r]), b0);
+            b1 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[10][r]), b1);
+            b2 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[11][r]), b2);
+            b3 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[12][r]), b3);
+            b4 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[13][r]), b4);
+            b5 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[14][r]), b5);
+            b6 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[15][r]), b6);
+            b7 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[16][r]), b7);
+            b8 = _mm256_fmadd_ps(x, _mm256_set1_ps(basis_t[17][r]), b8);
+        }
+        _mm256_storeu_ps(tmp[9].as_mut_ptr(), _mm256_andnot_ps(neg_zero, b0));
+        _mm256_storeu_ps(tmp[10].as_mut_ptr(), _mm256_andnot_ps(neg_zero, b1));
+        _mm256_storeu_ps(tmp[11].as_mut_ptr(), _mm256_andnot_ps(neg_zero, b2));
+        _mm256_storeu_ps(tmp[12].as_mut_ptr(), _mm256_andnot_ps(neg_zero, b3));
+        _mm256_storeu_ps(tmp[13].as_mut_ptr(), _mm256_andnot_ps(neg_zero, b4));
+        _mm256_storeu_ps(tmp[14].as_mut_ptr(), _mm256_andnot_ps(neg_zero, b5));
+        _mm256_storeu_ps(tmp[15].as_mut_ptr(), _mm256_andnot_ps(neg_zero, b6));
+        _mm256_storeu_ps(tmp[16].as_mut_ptr(), _mm256_andnot_ps(neg_zero, b7));
+        _mm256_storeu_ps(tmp[17].as_mut_ptr(), _mm256_andnot_ps(neg_zero, b8));
+
+        for lane in 0..8 {
+            let dst = &mut out_slice[(idx_m + lane) * 18..(idx_m + lane + 1) * 18];
+            for k in 0..18 {
+                dst[k] = tmp[k][lane];
+            }
+        }
+    }
+
+    for idx_m in (chunks8 * 8)..n_avail {
+        let w36 = &dec_line[idx_m..idx_m + 36];
+        let dst = &mut out_slice[idx_m * 18..(idx_m + 1) * 18];
+        for k in 0..18 {
+            let b_row = &basis_t[k];
+            let mut acc = 0.0_f32;
+            for r in 0..36 {
+                acc += w36[r] * b_row[r];
+            }
+            dst[k] = acc.abs();
+        }
+    }
+}
+
+/// Portable 4-wide tiled fallback for non-AVX2 x86, Apple Silicon (aarch64), and WASM SIMD128.
+fn pqmf_mdct36_line_scalar(
+    dec_line: &[f32],
+    basis_t: &[[f32; 36]; 18],
+    out_slice: &mut [f32],
+    n_avail: usize,
+) {
+    let chunks4 = n_avail / 4;
+    for c in 0..chunks4 {
+        let idx_m = c * 4;
+        let mut tmp = [[0.0_f32; 4]; 18];
+        for k_base in (0..18).step_by(6) {
+            let mut acc = [[0.0_f32; 4]; 6];
+            for r in 0..36 {
+                let x = &dec_line[idx_m + r..idx_m + r + 4];
+                for j in 0..6 {
+                    let b = basis_t[k_base + j][r];
+                    acc[j][0] += x[0] * b;
+                    acc[j][1] += x[1] * b;
+                    acc[j][2] += x[2] * b;
+                    acc[j][3] += x[3] * b;
+                }
+            }
+            for j in 0..6 {
+                for l in 0..4 {
+                    tmp[k_base + j][l] = acc[j][l].abs();
+                }
+            }
+        }
+        for lane in 0..4 {
+            let dst = &mut out_slice[(idx_m + lane) * 18..(idx_m + lane + 1) * 18];
+            for k in 0..18 {
+                dst[k] = tmp[k][lane];
+            }
+        }
+    }
+    for idx_m in (chunks4 * 4)..n_avail {
+        let w36 = &dec_line[idx_m..idx_m + 36];
+        let dst = &mut out_slice[idx_m * 18..(idx_m + 1) * 18];
+        for k in 0..18 {
+            let b_row = &basis_t[k];
+            let mut acc = 0.0_f32;
+            for r in 0..36 {
+                acc += w36[r] * b_row[r];
+            }
+            dst[k] = acc.abs();
+        }
+    }
+}
+
+/// Returns `m_frames` for PQMF-576 MDCT-36 if `m_sub_total` is long enough.
+fn pqmf_576_m_frames(m_sub_total: usize) -> Option<usize> {
     if m_sub_total < 36 {
         return None;
     }
@@ -981,42 +1171,73 @@ fn compute_pqmf_576_coeffs(
     if n_avail < 18 * 10 {
         return None;
     }
-    let m_frames = n_avail / 18;
+    Some(n_avail / 18)
+}
+
+/// Computes one subband's `|MDCT36(dec_all)|` stored as flat `[phase][f][sub_off][k]`
+/// (`32 * m_frames * 18 * 18` floats).
+fn compute_pqmf_576_subband(
+    sb_row: &[f32],
+    sb_idx: usize,
+    m_sub_total: usize,
+    m_frames: usize,
+    dec_line: &mut [f32],
+) -> Vec<f32> {
+    let n_avail = m_frames * 18;
+    let sb_stride = n_avail * 18;
     let basis_t = mdct36_basis_t();
+    let flip_odd = (sb_idx & 1) != 0;
+    let mut out = vec![0.0_f32; 32 * sb_stride];
 
-    let sb_stride = m_frames * 18 * 18;
-    let phase_stride = n_sb * sb_stride;
-    let mut coeffs = vec![0.0_f32; 32 * phase_stride];
-    let mut dec_line = vec![0.0_f32; m_sub_total];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let use_avx2 = crate::fft::cpu_has_avx2_fma();
 
-    for s in 0..n_sb {
-        let sb_row = &sb_mp3[s];
-        let flip_odd = mp3_sbs[s] % 2 == 1;
-        for phase in 0..32 {
+    for phase in 0..32 {
+        if flip_odd {
             for m in 0..m_sub_total {
-                let mut v = sb_row[m * 32 + phase];
-                if flip_odd && (m % 2 == 1) {
-                    v = -v;
-                }
-                dec_line[m] = v;
+                let v = sb_row[m * 32 + phase];
+                dec_line[m] = if (m & 1) != 0 { -v } else { v };
             }
-            let out_base = phase * phase_stride + s * sb_stride;
-            for idx_m in 0..n_avail {
-                let w36 = &dec_line[idx_m..idx_m + 36];
-                let dst = &mut coeffs[out_base + idx_m * 18..out_base + (idx_m + 1) * 18];
-                for k in 0..18 {
-                    let b_row = &basis_t[k];
-                    let mut acc = 0.0_f32;
-                    for r in 0..36 {
-                        acc += w36[r] * b_row[r];
-                    }
-                    dst[k] = acc.abs();
-                }
+        } else {
+            for m in 0..m_sub_total {
+                dec_line[m] = sb_row[m * 32 + phase];
             }
         }
+        let out_base = phase * sb_stride;
+        let out_slice = &mut out[out_base..out_base + sb_stride];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if use_avx2 {
+            // SAFETY: guarded by runtime CPU feature detection (`avx2` + `fma`).
+            unsafe {
+                pqmf_mdct36_line_avx2(dec_line, basis_t, out_slice, n_avail);
+            }
+            continue;
+        }
+        pqmf_mdct36_line_scalar(dec_line, basis_t, out_slice, n_avail);
     }
 
-    Some((coeffs, m_frames))
+    out
+}
+
+/// Computes per-subband `|MDCT36(dec_all)|` buffers for a non-cached subband slice.
+fn compute_pqmf_576_coeffs_per_subband(
+    sb_mp3: &[Vec<f32>],
+    mp3_sbs: &[usize],
+    m_sub_total: usize,
+) -> Option<(Vec<Vec<f32>>, usize)> {
+    let m_frames = pqmf_576_m_frames(m_sub_total)?;
+    let mut dec_line = vec![0.0_f32; m_sub_total];
+    let mut out = Vec::with_capacity(sb_mp3.len());
+    for (sb_row, &sb_idx) in sb_mp3.iter().zip(mp3_sbs.iter()) {
+        out.push(compute_pqmf_576_subband(
+            sb_row,
+            sb_idx,
+            m_sub_total,
+            m_frames,
+            &mut dec_line,
+        ));
+    }
+    Some((out, m_frames))
 }
 
 // ─── CORE SINGLE-MODE EVALUATOR ──────────────────────────────────────────────
@@ -1216,7 +1437,13 @@ fn eval_lapped_codec_grid(
     if mono.len() >= needed_576 {
         let seg = select_continuous_subwindow(mono, needed_576);
         let n_fft = (needed_576 + 512).next_power_of_two();
-        let plan_576 = RealFftPlan::new(n_fft);
+        let owned_plan_576;
+        let plan_576: &RealFftPlan = if n_fft == 32_768 {
+            rfft_plan_32768()
+        } else {
+            owned_plan_576 = RealFftPlan::new(n_fft);
+            &owned_plan_576
+        };
         let mut scratch_576 = plan_576.make_scratch();
         let n_bins_576 = n_fft / 2 + 1;
         let mut seg_pad = vec![0.0_f32; n_fft];
@@ -1248,33 +1475,55 @@ fn eval_lapped_codec_grid(
 
         let mut prod_buf = vec![Complex32::default(); n_bins_576];
         let mut conv_buf = vec![0.0_f32; n_fft];
+        let sb_len = needed_576 - 511;
+        let m_sub_total = sb_len / 32;
+        let m_frames_opt = pqmf_576_m_frames(m_sub_total);
+        let mut dec_line_buf = vec![0.0_f32; m_sub_total];
+        // Per-subband caches avoid repeating identical 32K IFFTs (8/8 at 48 kHz)
+        // and MDCT-36 passes (5/8 at 48 kHz) across overlapping `pqmf_sets`.
+        let mut sb_arr_cache: [Option<Vec<f32>>; 32] = std::array::from_fn(|_| None);
+        let mut sb_mdct_cache: [Option<Vec<f32>>; 32] = std::array::from_fn(|_| None);
 
         for sb_set in &pqmf_sets {
             let bank_fft = pqmf_bank_fft(n_fft, sb_set);
-            let mut sb_arr_all: Vec<Vec<f32>> = Vec::with_capacity(sb_set.len());
-            for b in 0..sb_set.len() {
-                for k in 0..n_bins_576 {
-                    prod_buf[k] = seg_fft[k].mul(bank_fft[b][k]);
+            for (b, &sb_id) in sb_set.iter().enumerate() {
+                if sb_arr_cache[sb_id].is_none() {
+                    for k in 0..n_bins_576 {
+                        prod_buf[k] = seg_fft[k].mul(bank_fft[b][k]);
+                    }
+                    plan_576.process_inverse(&prod_buf, &mut conv_buf, &mut scratch_576);
+                    sb_arr_cache[sb_id] = Some(conv_buf[511..needed_576].to_vec());
                 }
-                plan_576.process_inverse(&prod_buf, &mut conv_buf, &mut scratch_576);
-                sb_arr_all.push(conv_buf[511..needed_576].to_vec());
             }
-            let sb_len = needed_576 - 511;
-            let m_sub_total = sb_len / 32;
 
-            let (sb_mp3_slice, mp3_sbs, bank_fft_mp3_slice): (&[Vec<f32>], &[usize], &[Vec<Complex32>]) =
+            let (mp3_sbs, bank_fft_mp3_slice): (&[usize], &[Vec<Complex32>]) =
                 if sb_set.len() == 11 {
-                    (&sb_arr_all[3..11], &sb_set[3..11], &bank_fft[3..11])
+                    (&sb_set[3..11], &bank_fft[3..11])
                 } else {
-                    (&sb_arr_all[..], &sb_set[..], &bank_fft[..])
+                    (&sb_set[..], &bank_fft[..])
                 };
 
-            if let Some((coeffs, m_frames)) =
-                compute_pqmf_576_coeffs(sb_mp3_slice, mp3_sbs, m_sub_total)
-            {
-                let all_sbs: Vec<usize> = (0..sb_mp3_slice.len()).collect();
+            if let Some(m_frames) = m_frames_opt {
+                for &sb_id in mp3_sbs {
+                    if sb_mdct_cache[sb_id].is_none() {
+                        let sb_row = sb_arr_cache[sb_id].as_deref().unwrap();
+                        sb_mdct_cache[sb_id] = Some(compute_pqmf_576_subband(
+                            sb_row,
+                            sb_id,
+                            m_sub_total,
+                            m_frames,
+                            &mut dec_line_buf,
+                        ));
+                    }
+                }
+                let n_sb = mp3_sbs.len();
+                let sb_refs: Vec<&[f32]> = mp3_sbs
+                    .iter()
+                    .map(|&sb_id| sb_mdct_cache[sb_id].as_deref().unwrap())
+                    .collect();
+                let all_sbs: Vec<usize> = (0..n_sb).collect();
                 let (z_cur_full, z_tr_full, _, _) =
-                    score_pqmf_576_coeffs(&coeffs, sb_mp3_slice.len(), &all_sbs, m_frames);
+                    score_pqmf_576_subbands(&sb_refs, &all_sbs, m_frames);
                 z576 = z576.max(z_cur_full);
                 if z_tr_full > z576_trig {
                     z576_trig = z_tr_full;
@@ -1282,19 +1531,14 @@ fn eval_lapped_codec_grid(
                 }
 
                 // Active-subband stopband slicing when 4..7 subbands are active.
-                let n_sb = sb_mp3_slice.len();
                 let sb_stride = m_frames * 18 * 18;
-                let phase_stride = n_sb * sb_stride;
                 let denom_sb = (32 * sb_stride) as f32;
                 let mut sub_rms = vec![0.0_f32; n_sb];
                 let mut max_sub_rms = 0.0_f64;
                 for s in 0..n_sb {
                     let mut ss = 0.0_f32;
-                    for phase in 0..32 {
-                        let base = phase * phase_stride + s * sb_stride;
-                        for &v in &coeffs[base..base + sb_stride] {
-                            ss += v * v;
-                        }
+                    for &v in sb_refs[s] {
+                        ss += v * v;
                     }
                     let r = (ss / denom_sb).sqrt();
                     sub_rms[s] = r;
@@ -1309,7 +1553,7 @@ fn eval_lapped_codec_grid(
                         .collect();
                     if active_sbs.len() >= 4 && active_sbs.len() < 8 {
                         let (z_cur_act, z_tr_act, _, _) =
-                            score_pqmf_576_coeffs(&coeffs, n_sb, &active_sbs, m_frames);
+                            score_pqmf_576_subbands(&sb_refs, &active_sbs, m_frames);
                         z576 = z576.max(z_cur_act);
                         if z_tr_act > z576_trig {
                             z576_trig = z_tr_act;
@@ -1338,8 +1582,8 @@ fn eval_lapped_codec_grid(
                     // Compute rms_m[phase][s][f * 36 + off]
                     let n_fo = n_frames_36 * 36;
                     let mut rms_m = vec![0.0_f32; 32 * n_sb_mpc * n_fo];
-                    for s in 0..n_sb_mpc {
-                        let row = &sb_arr_all[s];
+                    for (s, &sb_id) in sb_set.iter().enumerate() {
+                        let row = sb_arr_cache[sb_id].as_deref().unwrap();
                         for phase in 0..32 {
                             let base = (phase * n_sb_mpc + s) * n_fo;
                             for idx in 0..n_fo {
@@ -2088,9 +2332,11 @@ fn eval_lapped_codec_grid(
                     sb_sh.push(conv_buf[511..needed_576].to_vec());
                 }
                 let m_sub_sh = (needed_576 - 511) / 32;
-                if let Some((c_sh5, mf_sh)) = compute_pqmf_576_coeffs(&sb_sh, &mp3_sbs, m_sub_sh) {
-                    let (z_sh5, _, _, _) =
-                        score_pqmf_576_coeffs(&c_sh5, mp3_sbs.len(), &all_sbs, mf_sh);
+                if let Some((c_sh5, mf_sh)) =
+                    compute_pqmf_576_coeffs_per_subband(&sb_sh, &mp3_sbs, m_sub_sh)
+                {
+                    let sb_refs: Vec<&[f32]> = c_sh5.iter().map(Vec::as_slice).collect();
+                    let (z_sh5, _, _, _) = score_pqmf_576_subbands(&sb_refs, &all_sbs, mf_sh);
                     if z_sh5 > 0.0 {
                         z576_ref = z576_ref.max(z_sh5);
                         if z576_ref >= 12.5 {
@@ -2587,5 +2833,131 @@ mod tests {
             let expected = (2.0 * PI * 1000.0 * ((320 + i) as f64) / 48000.0).sin() as f32;
             assert!((v - expected).abs() < 5e-3, "i={i}: got={v}, exp={expected}");
         }
+    }
+
+    #[test]
+    fn pqmf_mdct36_kernels_match_reference_scalar() {
+        let basis_t = mdct36_basis_t();
+        // Covers exact mod-8/mod-4 multiples (72) and non-multiples (18, 37, 54, 90)
+        // at exact minimum `dec_line.len() == n_avail + 35` to exercise chunks + tails.
+        for &n_avail in &[18usize, 37, 54, 72, 90] {
+            let dec_line: Vec<f32> = (0..n_avail + 35)
+                .map(|i| ((i as f32) * 0.27).sin() - 0.35 * ((i as f32) * 0.91).cos())
+                .collect();
+            let mut ref_out = vec![0.0_f32; n_avail * 18];
+            for idx_m in 0..n_avail {
+                let w36 = &dec_line[idx_m..idx_m + 36];
+                for k in 0..18 {
+                    let mut acc = 0.0_f32;
+                    for r in 0..36 {
+                        acc += w36[r] * basis_t[k][r];
+                    }
+                    ref_out[idx_m * 18 + k] = acc.abs();
+                }
+            }
+            let mut sc_out = vec![0.0_f32; n_avail * 18];
+            pqmf_mdct36_line_scalar(&dec_line, basis_t, &mut sc_out, n_avail);
+            for (i, (&g, &e)) in sc_out.iter().zip(ref_out.iter()).enumerate() {
+                assert!(
+                    (g - e).abs() < 1e-5,
+                    "n_avail={n_avail} scalar mismatch at {i}: got={g}, exp={e}"
+                );
+            }
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if crate::fft::cpu_has_avx2_fma() {
+                let mut avx_out = vec![0.0_f32; n_avail * 18];
+                unsafe {
+                    pqmf_mdct36_line_avx2(&dec_line, basis_t, &mut avx_out, n_avail);
+                }
+                for (i, (&g, &e)) in avx_out.iter().zip(ref_out.iter()).enumerate() {
+                    assert!(
+                        (g - e).abs() < 1e-5,
+                        "n_avail={n_avail} avx2 mismatch at {i}: got={g}, exp={e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn score_pqmf_576_subbands_is_bit_exact_with_buf_copy_reference() {
+        let m_frames = 10usize;
+        let n_sb = 8usize;
+        let sb_stride = m_frames * 18 * 18;
+        let sb_vecs: Vec<Vec<f32>> = (0..n_sb)
+            .map(|s| {
+                (0..32 * sb_stride)
+                    .map(|i| (((i * 31 + s * 17) % 1000) as f32 / 1000.0).powi(2))
+                    .collect()
+            })
+            .collect();
+        let sb_refs: Vec<&[f32]> = sb_vecs.iter().map(Vec::as_slice).collect();
+        let active = [0usize, 2, 3, 5, 7];
+
+        let got = score_pqmf_576_subbands(&sb_refs, &active, m_frames);
+
+        // Reference via buf copy + sparsity_of_slice.
+        let mut scores_ref = [0.0_f64; 576];
+        let mut buf = vec![0.0_f32; active.len() * 18];
+        let inv_mf = 1.0_f32 / (m_frames as f32);
+        for phase in 0..32 {
+            let p_off = phase * sb_stride;
+            for sub_off in 0..18 {
+                let mut sum_sp = 0.0_f32;
+                for f in 0..m_frames {
+                    let frame_off = p_off + (f * 18 + sub_off) * 18;
+                    let mut pos = 0usize;
+                    for &s in &active {
+                        buf[pos..pos + 18].copy_from_slice(&sb_refs[s][frame_off..frame_off + 18]);
+                        pos += 18;
+                    }
+                    sum_sp += sparsity_of_slice(&buf);
+                }
+                scores_ref[phase * 18 + sub_off] = (sum_sp * inv_mf) as f64;
+            }
+        }
+        let (z_cur, med_cur, mx_cur) = robust_z_peak(&scores_ref, 1e-3);
+        let z_int = if med_cur < 0.55 && (mx_cur - med_cur) >= 0.015 {
+            z_cur
+        } else {
+            0.0
+        };
+        let pair_cur = pair_roll_neg1(&scores_ref);
+        let (z_p, med_p, mx_p) = robust_z_peak(&pair_cur, 1e-3);
+        let z_tr = f64::max(
+            if med_cur < 0.55 && (mx_cur - med_cur) >= 0.010 {
+                z_cur
+            } else {
+                0.0
+            },
+            if med_p < 0.55 && (mx_p - med_p) >= 0.010 {
+                z_p
+            } else {
+                0.0
+            },
+        );
+        assert_eq!(got, (z_int, z_tr, med_cur, mx_cur));
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn pqmf_mdct36_line_avx2_rejects_undersized_buffers_in_release() {
+        if !crate::fft::cpu_has_avx2_fma() {
+            return;
+        }
+        let basis_t = mdct36_basis_t();
+        let short_dec = [0.0_f32; 40];
+        let mut out = vec![0.0_f32; 16 * 18];
+        let res_dec = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            pqmf_mdct36_line_avx2(&short_dec, basis_t, &mut out, 16);
+        }));
+        assert!(res_dec.is_err(), "expected runtime panic on undersized dec_line");
+
+        let ok_dec = [0.0_f32; 16 + 35];
+        let mut short_out = vec![0.0_f32; 16 * 18 - 1];
+        let res_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            pqmf_mdct36_line_avx2(&ok_dec, basis_t, &mut short_out, 16);
+        }));
+        assert!(res_out.is_err(), "expected runtime panic on undersized out_slice");
     }
 }

@@ -238,7 +238,9 @@ impl LibraryDb {
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 10000;
              PRAGMA foreign_keys = ON;
-             PRAGMA temp_store = MEMORY;",
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 67108864;",
         )
         .map_err(|e| format!("SQLite PRAGMAs: {e}"))?;
 
@@ -363,6 +365,19 @@ impl LibraryDb {
                 ));
             }
         }
+        // Covering composite indexes (safe idempotent DDL for both fresh and existing v2 DBs):
+        // 1. `idx_tracks_verdict_rev_album`: turns per-album neutral/indeterminate counts into O(1) index seeks.
+        // 2. `idx_tracks_album_agg`: covers per-album aggregate recomputation without reading `raw_result_json`.
+        // 3. `idx_tracks_sidebar_cover`: covers `get_sidebar_counts` via compact index-only scan.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_tracks_verdict_rev_album
+                 ON tracks(verdict_class, reviewed, album_id);
+             CREATE INDEX IF NOT EXISTS idx_tracks_album_agg
+                 ON tracks(album_id, verdict_class, reviewed, sample_rate, bit_depth);
+             CREATE INDEX IF NOT EXISTS idx_tracks_sidebar_cover
+                 ON tracks(verdict_class, reviewed, md5_status, smart_tags_json);",
+        )
+        .map_err(|e| format!("create covering indexes: {e}"))?;
         Ok(())
     }
 
@@ -573,7 +588,7 @@ impl LibraryDb {
                 };
             };
             let album_rows: Vec<(i64, String)> = conn
-                .prepare("SELECT id, engine_version FROM albums WHERE folder_key = ?1")
+                .prepare_cached("SELECT id, engine_version FROM albums WHERE folder_key = ?1")
                 .and_then(|mut st| {
                     let rows = st.query_map(params![fkey], |r| Ok((r.get(0)?, r.get(1)?)))?;
                     Ok(rows.flatten().collect())
@@ -581,7 +596,7 @@ impl LibraryDb {
                 .unwrap_or_default();
             let mut map = HashMap::new();
             let ver_ok = if !album_rows.is_empty() {
-                if let Ok(mut st) = conn.prepare(
+                if let Ok(mut st) = conn.prepare_cached(
                     "SELECT t.file_key, t.file_size, t.file_mtime, t.engine_version
                      FROM tracks t
                      JOIN albums a ON a.id = t.album_id
@@ -801,7 +816,7 @@ impl LibraryDb {
         let folder_base = basename_of(&folder_norm);
         let mut prepared_groups: Vec<PreparedGroup> = Vec::with_capacity(group_order.len());
         for (akey, idxs) in group_order.into_iter().zip(group_indices) {
-            let group_results: Vec<Value> = idxs.iter().map(|&i| results[i].clone()).collect();
+            let group_result_refs: Vec<&Value> = idxs.iter().map(|&i| &results[i]).collect();
             let group_paths: Vec<String> = idxs
                 .iter()
                 .map(|&i| resolved_paths[i].0.clone())
@@ -873,7 +888,7 @@ impl LibraryDb {
             };
 
             let inferred_year = mode_non_empty(&years).unwrap_or_default();
-            let coherence_summary = summarize_album_coherence(&group_results);
+            let coherence_summary = summarize_album_coherence_refs(&group_result_refs);
             let group_cover = cover_provider(&group_paths, !is_split);
 
             prepared_groups.push(PreparedGroup {
@@ -897,7 +912,7 @@ impl LibraryDb {
             let mut existing_reviews: HashMap<String, (i64, String, Option<String>)> =
                 HashMap::new();
             {
-                let mut st = conn.prepare(
+                let mut st = conn.prepare_cached(
                     "SELECT t.file_key, t.reviewed, t.reviewed_note, t.reviewed_at
                      FROM tracks t
                      JOIN albums a ON a.id = t.album_id
@@ -917,11 +932,10 @@ impl LibraryDb {
             }
 
             let existing_folder_root_id: Option<i64> = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT root_id FROM albums WHERE folder_key = ?1 AND root_id IS NOT NULL LIMIT 1",
-                    params![fkey],
-                    |r| r.get(0),
-                )
+                )?
+                .query_row(params![fkey], |r| r.get(0))
                 .ok()
                 .flatten();
 
@@ -931,11 +945,10 @@ impl LibraryDb {
             for group in &prepared_groups {
                 active_album_keys.push(group.album_key.clone());
                 let existing_album: Option<(i64, Option<i64>, Option<String>)> = conn
-                    .query_row(
+                    .prepare_cached(
                         "SELECT id, root_id, cover_hash FROM albums WHERE album_key = ?1",
-                        params![group.album_key],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
+                    )?
+                    .query_row(params![group.album_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .ok();
 
                 let effective_root_id = root_id
@@ -947,120 +960,53 @@ impl LibraryDb {
                     .or_else(|| existing_album.as_ref().and_then(|e| e.2.clone()));
 
                 let album_id = if let Some((aid, _, _)) = existing_album {
-                    conn.execute(
+                    conn.prepare_cached(
                         "UPDATE albums SET
                             root_id = ?1, folder_path = ?2, folder_key = ?3, title = ?4,
                             artist = ?5, year = ?6, cover_hash = ?7, coherence_summary = ?8,
                             engine_version = ?9, updated_at = ?10
                          WHERE id = ?11",
-                        params![
-                            effective_root_id,
-                            folder_norm,
-                            fkey,
-                            group.inferred_title,
-                            group.inferred_artist,
-                            group.inferred_year,
-                            effective_cover,
-                            group.coherence_summary,
-                            engine_version,
-                            now,
-                            aid
-                        ],
-                    )?;
+                    )?
+                    .execute(params![
+                        effective_root_id,
+                        folder_norm,
+                        fkey,
+                        group.inferred_title,
+                        group.inferred_artist,
+                        group.inferred_year,
+                        effective_cover,
+                        group.coherence_summary,
+                        engine_version,
+                        now,
+                        aid
+                    ])?;
                     aid
                 } else {
-                    conn.execute(
+                    conn.prepare_cached(
                         "INSERT INTO albums(
                             root_id, folder_path, folder_key, album_key, title, artist, year,
                             cover_hash, coherence_summary, engine_version, updated_at
                          ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                        params![
-                            effective_root_id,
-                            folder_norm,
-                            fkey,
-                            group.album_key,
-                            group.inferred_title,
-                            group.inferred_artist,
-                            group.inferred_year,
-                            effective_cover,
-                            group.coherence_summary,
-                            engine_version,
-                            now
-                        ],
-                    )?;
+                    )?
+                    .execute(params![
+                        effective_root_id,
+                        folder_norm,
+                        fkey,
+                        group.album_key,
+                        group.inferred_title,
+                        group.inferred_artist,
+                        group.inferred_year,
+                        effective_cover,
+                        group.coherence_summary,
+                        engine_version,
+                        now
+                    ])?;
                     conn.last_insert_rowid()
                 };
 
                 let mut seen_keys: Vec<String> = Vec::with_capacity(group.indices.len());
-                for &idx in &group.indices {
-                    let item = &results[idx];
-                    let (fpath, tkey) = &resolved_paths[idx];
-                    seen_keys.push(tkey.clone());
-
-                    let fname = item
-                        .get("archivo")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| basename_of(fpath));
-                    let tag = tags_by_key.get(tkey);
-                    let (file_size, file_mtime) = stats_by_key.get(tkey).copied().unwrap_or((0, 0.0));
-
-                    let (verdict, verdict_class) = classify_verdict(item);
-                    let score_pct = normalize_score_pct(item.get("score"));
-                    let meta = item.get("meta");
-                    let spectrum = item.get("esp");
-                    let md5 = item.get("md5");
-                    let bit_depth = meta.and_then(|m| m.get("bits_per_sample")).and_then(|v| v.as_i64());
-                    let sample_rate = meta.and_then(|m| m.get("sample_rate")).and_then(|v| v.as_i64());
-                    let dr_val = item.get("dr").and_then(|v| v.as_f64());
-                    let ceiling_hz = spectrum.and_then(|s| s.get("techo_hz")).and_then(|v| v.as_f64());
-                    let md5_status = md5
-                        .and_then(|m| m.get("estado"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let ar_json = item
-                        .get("accuraterip")
-                        .filter(|v| !v.is_null())
-                        .and_then(|v| serde_json::to_string(v).ok());
-                    let finding_codes = extract_finding_codes(item);
-                    let smart_tags = derive_smart_tags(item, &finding_codes, verdict_class);
-                    let primary_finding =
-                        derive_primary_finding(item, &finding_codes, &verdict, verdict_class);
-                    let evidence_items = build_evidence_items(item);
-                    let spec_cache = spectrum
-                        .and_then(|s| s.get("espectrograma"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-
-                    let (reviewed, reviewed_note, reviewed_at) = if verdict == "GENUINE LOSSLESS" {
-                        (0i64, String::new(), None)
-                    } else {
-                        existing_reviews
-                            .get(tkey)
-                            .cloned()
-                            .unwrap_or((0, String::new(), None))
-                    };
-
-                    let title_val = tag
-                        .map(|t| t.title.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| clean_title_from_filename(&fname));
-                    let artist_val = tag
-                        .map(|t| t.artist.as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(group.inferred_artist.as_str());
-                    let track_num = tag.map(|t| t.track_number.as_str()).unwrap_or("");
-                    let disc_num = tag.map(|t| t.disc_number.as_str()).unwrap_or("");
-
-                    let fc_json = serde_json::to_string(&finding_codes).unwrap_or_else(|_| "[]".into());
-                    let st_json = serde_json::to_string(&smart_tags).unwrap_or_else(|_| "[]".into());
-                    let ev_json = serde_json::to_string(&evidence_items).unwrap_or_else(|_| "[]".into());
-                    let raw_json = serde_json::to_string(item).unwrap_or_else(|_| "{}".into());
-
-                    conn.execute(
+                {
+                    let mut track_upsert_stmt = conn.prepare_cached(
                         "INSERT INTO tracks(
                             album_id, file_path, file_key, filename, track_number,
                             disc_number, title, artist, file_size, file_mtime,
@@ -1111,7 +1057,96 @@ impl LibraryDb {
                             reviewed_note = excluded.reviewed_note,
                             reviewed_at = excluded.reviewed_at,
                             updated_at = excluded.updated_at",
-                        params![
+                    )?;
+                    for &idx in &group.indices {
+                        let item = &results[idx];
+                        let (fpath, tkey) = &resolved_paths[idx];
+                        seen_keys.push(tkey.clone());
+
+                        let fname = item
+                            .get("archivo")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| basename_of(fpath));
+                        let tag = tags_by_key.get(tkey);
+                        let (file_size, file_mtime) =
+                            stats_by_key.get(tkey).copied().unwrap_or((0, 0.0));
+
+                        let (verdict, verdict_class) = classify_verdict(item);
+                        let score_pct = normalize_score_pct(item.get("score"));
+                        let meta = item.get("meta");
+                        let spectrum = item.get("esp");
+                        let md5 = item.get("md5");
+                        let bit_depth = meta
+                            .and_then(|m| m.get("bits_per_sample"))
+                            .and_then(|v| v.as_i64());
+                        let sample_rate = meta
+                            .and_then(|m| m.get("sample_rate"))
+                            .and_then(|v| v.as_i64());
+                        let dr_val = item.get("dr").and_then(|v| v.as_f64());
+                        let ceiling_hz = spectrum
+                            .and_then(|s| s.get("techo_hz"))
+                            .and_then(|v| v.as_f64());
+                        let md5_status = md5
+                            .and_then(|m| m.get("estado"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let ar_json = item
+                            .get("accuraterip")
+                            .filter(|v| !v.is_null())
+                            .and_then(|v| serde_json::to_string(v).ok());
+                        let finding_codes = extract_finding_codes(item);
+                        let smart_tags = derive_smart_tags(item, &finding_codes, verdict_class);
+                        let primary_finding =
+                            derive_primary_finding(item, &finding_codes, &verdict, verdict_class);
+                        let evidence_items = build_evidence_items(item);
+                        let spec_cache = spectrum
+                            .and_then(|s| s.get("espectrograma"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+
+                        let (reviewed, reviewed_note, reviewed_at) =
+                            if verdict == "GENUINE LOSSLESS" {
+                                (0i64, String::new(), None)
+                            } else {
+                                existing_reviews
+                                    .get(tkey)
+                                    .cloned()
+                                    .unwrap_or((0, String::new(), None))
+                            };
+
+                        let title_val = tag
+                            .map(|t| t.title.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| clean_title_from_filename(&fname));
+                        let artist_val = tag
+                            .map(|t| t.artist.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(group.inferred_artist.as_str());
+                        let track_num = tag.map(|t| t.track_number.as_str()).unwrap_or("");
+                        let disc_num = tag.map(|t| t.disc_number.as_str()).unwrap_or("");
+
+                        let fc_json = if finding_codes.is_empty() {
+                            "[]".to_string()
+                        } else {
+                            serde_json::to_string(&finding_codes).unwrap_or_else(|_| "[]".into())
+                        };
+                        let st_json = if smart_tags.is_empty() {
+                            "[]".to_string()
+                        } else {
+                            serde_json::to_string(&smart_tags).unwrap_or_else(|_| "[]".into())
+                        };
+                        let ev_json = if evidence_items.is_empty() {
+                            "[]".to_string()
+                        } else {
+                            serde_json::to_string(&evidence_items).unwrap_or_else(|_| "[]".into())
+                        };
+                        let raw_json = serde_json::to_string(item).unwrap_or_else(|_| "{}".into());
+
+                        track_upsert_stmt.execute(params![
                             album_id,
                             fpath,
                             tkey,
@@ -1142,8 +1177,8 @@ impl LibraryDb {
                             reviewed_note,
                             reviewed_at,
                             now,
-                        ],
-                    )?;
+                        ])?;
+                    }
                 }
 
                 if prune_missing && !seen_keys.is_empty() {
@@ -1159,20 +1194,18 @@ impl LibraryDb {
                     conn.execute(&sql, params_from_iter(sql_params))?;
                 }
 
-                recompute_album_aggregates_locked(&conn, album_id)?;
-                let alb_row = conn.query_row(
-                    "SELECT a.id, a.root_id, a.folder_path, a.folder_key, a.title, a.artist, a.year,
-                            a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
-                            a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
-                            a.engine_version, a.updated_at, r.label,
-                            (SELECT COUNT(*) FROM tracks t
-                             WHERE t.album_id = a.id AND t.verdict_class = 'neutral' AND t.reviewed = 0)
-                     FROM albums a
-                     LEFT JOIN library_roots r ON r.id = a.root_id
-                     WHERE a.id = ?1",
-                    params![album_id],
-                    row_to_album_json,
-                )?;
+                let ind_count = recompute_album_aggregates_locked(&conn, album_id)?;
+                let alb_row = conn
+                    .prepare_cached(
+                        "SELECT a.id, a.root_id, a.folder_path, a.folder_key, a.title, a.artist, a.year,
+                                a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
+                                a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
+                                a.engine_version, a.updated_at, r.label, ?2
+                         FROM albums a
+                         LEFT JOIN library_roots r ON r.id = a.root_id
+                         WHERE a.id = ?1",
+                    )?
+                    .query_row(params![album_id, ind_count], row_to_album_json)?;
                 album_vals.push(alb_row);
             }
 
@@ -1304,7 +1337,7 @@ impl LibraryDb {
                 "UPDATE tracks SET reviewed = ?1, reviewed_note = ?2, reviewed_at = ?3 WHERE id = ?4",
                 params![if reviewed { 1i64 } else { 0i64 }, note.trim(), now, track_id],
             )?;
-            recompute_album_aggregates_locked(&conn, album_id)?;
+            let _ = recompute_album_aggregates_locked(&conn, album_id)?;
             let tr = conn.query_row(
                 "SELECT
                     t.id, t.album_id, t.file_path, t.file_key, t.filename,
@@ -1387,10 +1420,15 @@ impl LibraryDb {
                     a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
                     a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
                     a.engine_version, a.updated_at, r.label,
-                    (SELECT COUNT(*) FROM tracks t
-                     WHERE t.album_id = a.id AND t.verdict_class = 'neutral' AND t.reviewed = 0)
+                    COALESCE(ind.cnt, 0)
              FROM albums a
              LEFT JOIN library_roots r ON r.id = a.root_id
+             LEFT JOIN (
+                 SELECT album_id, COUNT(*) AS cnt
+                 FROM tracks
+                 WHERE verdict_class = 'neutral' AND reviewed = 0
+                 GROUP BY album_id
+             ) ind ON ind.album_id = a.id
              WHERE {where_sql}
              ORDER BY a.flagged_count DESC, a.title COLLATE NOCASE ASC"
         );
@@ -1409,40 +1447,43 @@ impl LibraryDb {
             return json!({});
         };
         let album_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM albums", [], |r| r.get(0))
+            .prepare_cached("SELECT COUNT(*) FROM albums")
+            .and_then(|mut st| st.query_row([], |r| r.get(0)))
             .unwrap_or(0);
-        let agg = conn.query_row(
-            "SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN verdict_class = 'ok' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN verdict_class = 'warn' AND reviewed = 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN verdict_class = 'bad' AND reviewed = 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN verdict_class IN ('bad', 'warn') AND reviewed = 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN reviewed = 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN md5_status = 'mismatch' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"lossy\"%' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"hires_upscaled\"%' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"fake_24bit\"%' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"ai_neural\"%' THEN 1 ELSE 0 END), 0)
-             FROM tracks",
-            [],
-            |r| {
-                Ok(json!({
-                    "albums": album_count,
-                    "tracks": r.get::<_, i64>(0)?,
-                    "genuine": r.get::<_, i64>(1)?,
-                    "suspicious": r.get::<_, i64>(2)?,
-                    "flagged": r.get::<_, i64>(3)?,
-                    "needs_review": r.get::<_, i64>(4)?,
-                    "reviewed": r.get::<_, i64>(5)?,
-                    "corrupt_md5": r.get::<_, i64>(6)?,
-                    "lossy": r.get::<_, i64>(7)?,
-                    "hires_upscaled": r.get::<_, i64>(8)?,
-                    "fake_24bit": r.get::<_, i64>(9)?,
-                    "ai_neural": r.get::<_, i64>(10)?,
-                }))
-            },
-        );
+        let agg = conn
+            .prepare_cached(
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN verdict_class = 'ok' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN verdict_class = 'warn' AND reviewed = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN verdict_class = 'bad' AND reviewed = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN verdict_class IN ('bad', 'warn') AND reviewed = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN reviewed = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN md5_status = 'mismatch' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"lossy\"%' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"hires_upscaled\"%' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"fake_24bit\"%' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"ai_neural\"%' THEN 1 ELSE 0 END), 0)
+                 FROM tracks",
+            )
+            .and_then(|mut st| {
+                st.query_row([], |r| {
+                    Ok(json!({
+                        "albums": album_count,
+                        "tracks": r.get::<_, i64>(0)?,
+                        "genuine": r.get::<_, i64>(1)?,
+                        "suspicious": r.get::<_, i64>(2)?,
+                        "flagged": r.get::<_, i64>(3)?,
+                        "needs_review": r.get::<_, i64>(4)?,
+                        "reviewed": r.get::<_, i64>(5)?,
+                        "corrupt_md5": r.get::<_, i64>(6)?,
+                        "lossy": r.get::<_, i64>(7)?,
+                        "hires_upscaled": r.get::<_, i64>(8)?,
+                        "fake_24bit": r.get::<_, i64>(9)?,
+                        "ai_neural": r.get::<_, i64>(10)?,
+                    }))
+                })
+            });
         agg.unwrap_or_else(|_| {
             json!({
                 "albums": album_count, "tracks": 0, "genuine": 0, "suspicious": 0,
@@ -1454,20 +1495,20 @@ impl LibraryDb {
 
     pub fn get_album(&self, album_id: i64) -> Option<Value> {
         let conn = self.conn.lock().ok()?;
-        conn.query_row(
-            "SELECT a.id, a.root_id, a.folder_path, a.folder_key, a.title, a.artist, a.year,
-                    a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
-                    a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
-                    a.engine_version, a.updated_at, r.label,
-                    (SELECT COUNT(*) FROM tracks t
-                     WHERE t.album_id = a.id AND t.verdict_class = 'neutral' AND t.reviewed = 0)
-             FROM albums a
-             LEFT JOIN library_roots r ON r.id = a.root_id
-             WHERE a.id = ?1",
-            params![album_id],
-            row_to_album_json,
-        )
-        .ok()
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT a.id, a.root_id, a.folder_path, a.folder_key, a.title, a.artist, a.year,
+                        a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
+                        a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
+                        a.engine_version, a.updated_at, r.label,
+                        (SELECT COUNT(*) FROM tracks t
+                         WHERE t.verdict_class = 'neutral' AND t.reviewed = 0 AND t.album_id = a.id)
+                 FROM albums a
+                 LEFT JOIN library_roots r ON r.id = a.root_id
+                 WHERE a.id = ?1",
+            )
+            .ok()?;
+        stmt.query_row(params![album_id], row_to_album_json).ok()
     }
 
     pub fn query_albums(
@@ -1477,6 +1518,18 @@ impl LibraryDb {
         search: &str,
         sort_by: &str,
         sort_desc: bool,
+    ) -> Vec<Value> {
+        self.query_albums_limited(root_id, verdict_pill, search, sort_by, sort_desc, None)
+    }
+
+    fn query_albums_limited(
+        &self,
+        root_id: Option<i64>,
+        verdict_pill: &str,
+        search: &str,
+        sort_by: &str,
+        sort_desc: bool,
+        limit: Option<i64>,
     ) -> Vec<Value> {
         let mut clauses: Vec<String> = Vec::new();
         let mut sql_params: Vec<SqlValue> = Vec::new();
@@ -1539,22 +1592,34 @@ impl LibraryDb {
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
+        let limit_sql = if let Some(lim) = limit {
+            sql_params.push(SqlValue::Integer(lim.max(1)));
+            "LIMIT ?"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT a.id, a.root_id, a.folder_path, a.folder_key, a.title, a.artist, a.year,
                     a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
                     a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
                     a.engine_version, a.updated_at, r.label,
-                    (SELECT COUNT(*) FROM tracks t
-                     WHERE t.album_id = a.id AND t.verdict_class = 'neutral' AND t.reviewed = 0)
+                    COALESCE(ind.cnt, 0)
              FROM albums a
              LEFT JOIN library_roots r ON r.id = a.root_id
+             LEFT JOIN (
+                 SELECT album_id, COUNT(*) AS cnt
+                 FROM tracks
+                 WHERE verdict_class = 'neutral' AND reviewed = 0
+                 GROUP BY album_id
+             ) ind ON ind.album_id = a.id
              {where_sql}
-             ORDER BY {order_sql}"
+             ORDER BY {order_sql}
+             {limit_sql}"
         );
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
         };
-        conn.prepare(&sql)
+        conn.prepare_cached(&sql)
             .and_then(|mut st| {
                 let rows = st.query_map(params_from_iter(sql_params), row_to_album_json)?;
                 Ok(rows.flatten().collect())
@@ -1599,7 +1664,7 @@ impl LibraryDb {
             .ok()
     }
 
-    pub fn query_tracks(&self, q: &TrackQuery) -> Vec<Value> {
+    fn build_track_where(q: &TrackQuery, include_verdict_pill: bool) -> (String, Vec<SqlValue>) {
         let mut clauses: Vec<String> = Vec::new();
         let mut sql_params: Vec<SqlValue> = Vec::new();
 
@@ -1612,7 +1677,9 @@ impl LibraryDb {
             sql_params.push(SqlValue::Integer(rid));
         }
         match q.view.as_str() {
-            "needs_review" => clauses.push("t.verdict_class IN ('bad', 'warn') AND t.reviewed = 0".into()),
+            "needs_review" => {
+                clauses.push("t.verdict_class IN ('bad', 'warn') AND t.reviewed = 0".into())
+            }
             "reviewed" => clauses.push("t.reviewed = 1".into()),
             "corrupt_md5" => clauses.push("t.md5_status = 'mismatch'".into()),
             "lossy" | "hires_upscaled" | "fake_24bit" | "ai_neural" => {
@@ -1621,7 +1688,9 @@ impl LibraryDb {
             }
             _ => {}
         }
-        if matches!(q.verdict_pill.as_str(), "ok" | "warn" | "bad" | "neutral") {
+        if include_verdict_pill
+            && matches!(q.verdict_pill.as_str(), "ok" | "warn" | "bad" | "neutral")
+        {
             clauses.push("t.verdict_class = ?".into());
             sql_params.push(SqlValue::Text(q.verdict_pill.clone()));
         }
@@ -1645,6 +1714,11 @@ impl LibraryDb {
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
+        (where_sql, sql_params)
+    }
+
+    fn query_tracks_on_conn(conn: &Connection, q: &TrackQuery) -> Vec<Value> {
+        let (where_sql, mut sql_params) = Self::build_track_where(q, true);
         let dir = if q.sort_desc { "DESC" } else { "ASC" };
         let track_num_order = format!(
             "COALESCE(CAST(NULLIF(t.disc_number, '') AS INTEGER), 1) {dir}, \
@@ -1717,15 +1791,77 @@ impl LibraryDb {
              ORDER BY {order_sql}
              {limit_sql}"
         );
-        let Ok(conn) = self.conn.lock() else {
-            return Vec::new();
-        };
-        conn.prepare(&sql)
+        conn.prepare_cached(&sql)
             .and_then(|mut st| {
                 let rows = st.query_map(params_from_iter(sql_params), |r| row_to_track_json(r, false))?;
                 Ok(rows.flatten().collect())
             })
             .unwrap_or_default()
+    }
+
+    pub fn query_tracks(&self, q: &TrackQuery) -> Vec<Value> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        Self::query_tracks_on_conn(&conn, q)
+    }
+
+    /// Computes verdict pill counts in SQL (without deserializing track JSON columns)
+    /// and fetches only the requested `verdict_pill` + `LIMIT`/`OFFSET` page.
+    ///
+    /// Returns `(page_tracks, filtered_total, pill_counts_json)`.
+    pub fn query_tracks_with_pills(&self, q: &TrackQuery) -> (Vec<Value>, usize, Value) {
+        let empty_pills = json!({ "all": 0, "ok": 0, "warn": 0, "bad": 0 });
+        let Ok(conn) = self.conn.lock() else {
+            return (Vec::new(), 0, empty_pills);
+        };
+
+        let (where_no_pill, count_params) = Self::build_track_where(q, false);
+        let count_sql = format!(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN t.verdict_class = 'ok' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.verdict_class = 'warn' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.verdict_class = 'bad' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.verdict_class = 'neutral' THEN 1 ELSE 0 END), 0)
+             FROM tracks t
+             JOIN albums a ON a.id = t.album_id
+             {where_no_pill}"
+        );
+        let (all_c, ok_c, warn_c, bad_c, neutral_c) = conn
+            .prepare_cached(&count_sql)
+            .and_then(|mut st| {
+                st.query_row(params_from_iter(count_params), |r| {
+                    Ok((
+                        r.get::<_, i64>(0).unwrap_or(0).max(0) as usize,
+                        r.get::<_, i64>(1).unwrap_or(0).max(0) as usize,
+                        r.get::<_, i64>(2).unwrap_or(0).max(0) as usize,
+                        r.get::<_, i64>(3).unwrap_or(0).max(0) as usize,
+                        r.get::<_, i64>(4).unwrap_or(0).max(0) as usize,
+                    ))
+                })
+            })
+            .unwrap_or((0, 0, 0, 0, 0));
+
+        let pill_counts = json!({
+            "all": all_c,
+            "ok": ok_c,
+            "warn": warn_c,
+            "bad": bad_c,
+        });
+        let total = match q.verdict_pill.as_str() {
+            "all" => all_c,
+            "ok" => ok_c,
+            "warn" => warn_c,
+            "bad" => bad_c,
+            "neutral" => neutral_c,
+            _ => 0,
+        };
+        if total == 0 {
+            return (Vec::new(), 0, pill_counts);
+        }
+        let rows = Self::query_tracks_on_conn(&conn, q);
+        (rows, total, pill_counts)
     }
 
     /// Lists distinct folder paths for standalone albums promoted from Quick Drop
@@ -1750,11 +1886,7 @@ impl LibraryDb {
     pub fn search_command_palette(&self, query: &str, limit: usize) -> Value {
         let cap = limit.clamp(1, 50) as i64;
         let q = query.trim();
-        let albums: Vec<Value> = {
-            let mut list = self.query_albums(None, "all", q, "artist", false);
-            list.truncate(cap as usize);
-            list
-        };
+        let albums = self.query_albums_limited(None, "all", q, "artist", false, Some(cap));
         let tracks = self.query_tracks(&TrackQuery {
             album_id: None,
             root_id: None,
@@ -2106,41 +2238,82 @@ fn mode_non_empty(values: &[&str]) -> Option<String> {
     best_idx.map(|i| counts.swap_remove(i).1)
 }
 
-fn recompute_album_aggregates_locked(conn: &Connection, album_id: i64) -> Result<(), rusqlite::Error> {
-    let (tc, fc, sc, rc, max_sr, max_bd): (i64, i64, i64, i64, Option<i64>, Option<i64>) = conn.query_row(
-        "SELECT
-            COUNT(*),
-            COALESCE(SUM(CASE WHEN verdict_class = 'bad' AND reviewed = 0 THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN verdict_class = 'warn' AND reviewed = 0 THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN reviewed = 1 THEN 1 ELSE 0 END), 0),
-            MAX(sample_rate),
-            MAX(bit_depth)
-         FROM tracks WHERE album_id = ?1",
-        params![album_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-    )?;
-    // Prefer the modal (most frequent) (sample_rate, bit_depth) pair so a single
-    // outlier 24-bit bonus track does not mask a 16-bit album's actual format.
-    let (sr, bd): (Option<i64>, Option<i64>) = conn
-        .query_row(
-            "SELECT sample_rate, bit_depth
+/// Recomputes per-album track counters and modal `(sample_rate, bit_depth)` using a
+/// single covering-index pass (`idx_tracks_album_agg`), returning `indeterminate_count`.
+fn recompute_album_aggregates_locked(conn: &Connection, album_id: i64) -> Result<i64, rusqlite::Error> {
+    let mut tc = 0i64;
+    let mut fc = 0i64;
+    let mut sc = 0i64;
+    let mut rc = 0i64;
+    let mut ind_c = 0i64;
+    let mut max_sr: Option<i64> = None;
+    let mut max_bd: Option<i64> = None;
+    let mut fmt_counts: Vec<(i64, Option<i64>, usize)> = Vec::new();
+
+    {
+        let mut st = conn.prepare_cached(
+            "SELECT verdict_class, reviewed, sample_rate, bit_depth
              FROM tracks
-             WHERE album_id = ?1 AND sample_rate IS NOT NULL
-             GROUP BY sample_rate, bit_depth
-             ORDER BY COUNT(*) DESC, sample_rate DESC, bit_depth DESC
-             LIMIT 1",
-            params![album_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap_or((max_sr, max_bd));
-    conn.execute(
+             WHERE album_id = ?1",
+        )?;
+        let rows = st.query_map(params![album_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (vc, rev, sr_opt, bd_opt) = row?;
+            tc += 1;
+            if rev == 1 {
+                rc += 1;
+            } else if rev == 0 {
+                match vc.as_str() {
+                    "bad" => fc += 1,
+                    "warn" => sc += 1,
+                    "neutral" => ind_c += 1,
+                    _ => {}
+                }
+            }
+            if let Some(s) = sr_opt {
+                if max_sr.is_none_or(|m| s > m) {
+                    max_sr = Some(s);
+                }
+                if let Some(entry) = fmt_counts.iter_mut().find(|(es, eb, _)| *es == s && *eb == bd_opt) {
+                    entry.2 += 1;
+                } else {
+                    fmt_counts.push((s, bd_opt, 1));
+                }
+            }
+            if let Some(b) = bd_opt {
+                if max_bd.is_none_or(|m| b > m) {
+                    max_bd = Some(b);
+                }
+            }
+        }
+    }
+
+    // Prefer the modal (most frequent) (sample_rate, bit_depth) pair; tie-break by highest sr, then bd.
+    let (sr, bd) = if let Some(&(best_sr, best_bd, _)) = fmt_counts.iter().max_by(|a, b| {
+        a.2.cmp(&b.2)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    }) {
+        (Some(best_sr), best_bd)
+    } else {
+        (max_sr, max_bd)
+    };
+
+    conn.prepare_cached(
         "UPDATE albums SET
             track_count = ?1, flagged_count = ?2, suspicious_count = ?3,
             reviewed_count = ?4, sample_rate = ?5, bit_depth = ?6
          WHERE id = ?7",
-        params![tc, fc, sc, rc, sr, bd, album_id],
-    )?;
-    Ok(())
+    )?
+    .execute(params![tc, fc, sc, rc, sr, bd, album_id])?;
+    Ok(ind_c)
 }
 
 fn row_to_root_basic(r: &Row<'_>) -> Result<Value, rusqlite::Error> {
@@ -2179,6 +2352,39 @@ fn row_to_album_json(r: &Row<'_>) -> Result<Value, rusqlite::Error> {
     }))
 }
 
+#[inline]
+fn parse_json_array_fast(raw: &str) -> Value {
+    if raw == "[]" || raw.is_empty() {
+        Value::Array(Vec::new())
+    } else {
+        serde_json::from_str(raw).unwrap_or_else(|_| Value::Array(Vec::new()))
+    }
+}
+
+#[inline]
+fn opt_i64_to_val(v: Option<i64>) -> Value {
+    match v {
+        Some(n) => Value::from(n),
+        None => Value::Null,
+    }
+}
+
+#[inline]
+fn opt_f64_to_val(v: Option<f64>) -> Value {
+    match v {
+        Some(f) => Value::from(f),
+        None => Value::Null,
+    }
+}
+
+#[inline]
+fn opt_str_to_val(v: Option<String>) -> Value {
+    match v {
+        Some(s) => Value::String(s),
+        None => Value::Null,
+    }
+}
+
 fn row_to_track_json(r: &Row<'_>, include_raw: bool) -> Result<Value, rusqlite::Error> {
     let ar_raw: Option<String> = r.get(20)?;
     let fc_raw: String = r.get(22)?;
@@ -2186,50 +2392,50 @@ fn row_to_track_json(r: &Row<'_>, include_raw: bool) -> Result<Value, rusqlite::
     let ev_raw: String = r.get(24)?;
     let reviewed_i: i64 = r.get(26)?;
 
-    let accuraterip: Value = ar_raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(Value::Null);
-    let finding_codes: Value = serde_json::from_str(&fc_raw).unwrap_or_else(|_| json!([]));
-    let smart_tags: Value = serde_json::from_str(&st_raw).unwrap_or_else(|_| json!([]));
-    let evidence: Value = serde_json::from_str(&ev_raw).unwrap_or_else(|_| json!([]));
+    let accuraterip: Value = match ar_raw.as_deref() {
+        None | Some("") | Some("null") => Value::Null,
+        Some(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+    };
+    let finding_codes = parse_json_array_fast(&fc_raw);
+    let smart_tags = parse_json_array_fast(&st_raw);
+    let evidence = parse_json_array_fast(&ev_raw);
 
     let mut obj = Map::new();
-    obj.insert("id".into(), json!(r.get::<_, i64>(0)?));
-    obj.insert("album_id".into(), json!(r.get::<_, i64>(1)?));
-    obj.insert("file_path".into(), json!(r.get::<_, String>(2)?));
-    obj.insert("file_key".into(), json!(r.get::<_, String>(3)?));
-    obj.insert("filename".into(), json!(r.get::<_, String>(4)?));
-    obj.insert("track_number".into(), json!(r.get::<_, String>(5)?));
-    obj.insert("disc_number".into(), json!(r.get::<_, String>(6)?));
-    obj.insert("title".into(), json!(r.get::<_, String>(7)?));
-    obj.insert("artist".into(), json!(r.get::<_, String>(8)?));
-    obj.insert("file_size".into(), json!(r.get::<_, i64>(9)?));
-    obj.insert("file_mtime".into(), json!(r.get::<_, f64>(10)?));
-    obj.insert("engine_version".into(), json!(r.get::<_, String>(11)?));
-    obj.insert("verdict".into(), json!(r.get::<_, String>(12)?));
-    obj.insert("verdict_class".into(), json!(r.get::<_, String>(13)?));
-    obj.insert("score".into(), json!(r.get::<_, Option<f64>>(14)?));
-    obj.insert("bit_depth".into(), json!(r.get::<_, Option<i64>>(15)?));
-    obj.insert("sample_rate".into(), json!(r.get::<_, Option<i64>>(16)?));
-    obj.insert("dr".into(), json!(r.get::<_, Option<f64>>(17)?));
-    obj.insert("ceiling_hz".into(), json!(r.get::<_, Option<f64>>(18)?));
-    obj.insert("md5_status".into(), json!(r.get::<_, String>(19)?));
+    obj.insert("id".into(), Value::from(r.get::<_, i64>(0)?));
+    obj.insert("album_id".into(), Value::from(r.get::<_, i64>(1)?));
+    obj.insert("file_path".into(), Value::String(r.get::<_, String>(2)?));
+    obj.insert("file_key".into(), Value::String(r.get::<_, String>(3)?));
+    obj.insert("filename".into(), Value::String(r.get::<_, String>(4)?));
+    obj.insert("track_number".into(), Value::String(r.get::<_, String>(5)?));
+    obj.insert("disc_number".into(), Value::String(r.get::<_, String>(6)?));
+    obj.insert("title".into(), Value::String(r.get::<_, String>(7)?));
+    obj.insert("artist".into(), Value::String(r.get::<_, String>(8)?));
+    obj.insert("file_size".into(), Value::from(r.get::<_, i64>(9)?));
+    obj.insert("file_mtime".into(), Value::from(r.get::<_, f64>(10)?));
+    obj.insert("engine_version".into(), Value::String(r.get::<_, String>(11)?));
+    obj.insert("verdict".into(), Value::String(r.get::<_, String>(12)?));
+    obj.insert("verdict_class".into(), Value::String(r.get::<_, String>(13)?));
+    obj.insert("score".into(), opt_f64_to_val(r.get::<_, Option<f64>>(14)?));
+    obj.insert("bit_depth".into(), opt_i64_to_val(r.get::<_, Option<i64>>(15)?));
+    obj.insert("sample_rate".into(), opt_i64_to_val(r.get::<_, Option<i64>>(16)?));
+    obj.insert("dr".into(), opt_f64_to_val(r.get::<_, Option<f64>>(17)?));
+    obj.insert("ceiling_hz".into(), opt_f64_to_val(r.get::<_, Option<f64>>(18)?));
+    obj.insert("md5_status".into(), Value::String(r.get::<_, String>(19)?));
     obj.insert("accuraterip".into(), accuraterip);
-    obj.insert("primary_finding".into(), json!(r.get::<_, String>(21)?));
+    obj.insert("primary_finding".into(), Value::String(r.get::<_, String>(21)?));
     obj.insert("finding_codes".into(), finding_codes);
     obj.insert("smart_tags".into(), smart_tags);
     obj.insert("evidence".into(), evidence);
-    obj.insert("spec_cache_path".into(), json!(r.get::<_, Option<String>>(25)?));
-    obj.insert("reviewed".into(), json!(reviewed_i != 0));
-    obj.insert("reviewed_note".into(), json!(r.get::<_, String>(27)?));
-    obj.insert("reviewed_at".into(), json!(r.get::<_, Option<String>>(28)?));
-    obj.insert("updated_at".into(), json!(r.get::<_, String>(29)?));
-    obj.insert("album_title".into(), json!(r.get::<_, String>(30)?));
-    obj.insert("album_artist".into(), json!(r.get::<_, String>(31)?));
-    obj.insert("album_year".into(), json!(r.get::<_, String>(32)?));
-    obj.insert("cover_hash".into(), json!(r.get::<_, Option<String>>(33)?));
-    obj.insert("album_coherence".into(), json!(r.get::<_, String>(34)?));
+    obj.insert("spec_cache_path".into(), opt_str_to_val(r.get::<_, Option<String>>(25)?));
+    obj.insert("reviewed".into(), Value::Bool(reviewed_i != 0));
+    obj.insert("reviewed_note".into(), Value::String(r.get::<_, String>(27)?));
+    obj.insert("reviewed_at".into(), opt_str_to_val(r.get::<_, Option<String>>(28)?));
+    obj.insert("updated_at".into(), Value::String(r.get::<_, String>(29)?));
+    obj.insert("album_title".into(), Value::String(r.get::<_, String>(30)?));
+    obj.insert("album_artist".into(), Value::String(r.get::<_, String>(31)?));
+    obj.insert("album_year".into(), Value::String(r.get::<_, String>(32)?));
+    obj.insert("cover_hash".into(), opt_str_to_val(r.get::<_, Option<String>>(33)?));
+    obj.insert("album_coherence".into(), Value::String(r.get::<_, String>(34)?));
 
     if include_raw {
         let raw_str: Option<String> = r.get(35)?;
@@ -2959,6 +3165,11 @@ pub fn build_evidence_items(result: &Value) -> Vec<Value> {
 }
 
 pub fn summarize_album_coherence(results: &[Value]) -> String {
+    let refs: Vec<&Value> = results.iter().collect();
+    summarize_album_coherence_refs(&refs)
+}
+
+fn summarize_album_coherence_refs(results: &[&Value]) -> String {
     if results.is_empty() {
         return String::new();
     }
@@ -2971,7 +3182,7 @@ pub fn summarize_album_coherence(results: &[Value]) -> String {
     let mut ar_ok = 0usize;
     let mut genuine = 0usize;
 
-    for r in results {
+    for &r in results {
         let act = r
             .get("album_coherence_action")
             .and_then(|v| v.as_str())
@@ -3154,6 +3365,181 @@ mod tests {
         let counts2 = db.get_sidebar_counts();
         assert_eq!(counts2["flagged"], 0);
         assert_eq!(counts2["reviewed"], 1);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_upgrade_builds_covering_indexes_and_left_join_outdated_and_palette_match() {
+        let dir = std::env::temp_dir().join(format!(
+            "flac_verifier_db_v2_idx_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let db_path = dir.join("library.db");
+
+        // 1. Seed a v2 database, then drop the 3 new covering indexes to simulate a pre-existing v2 DB.
+        {
+            let db = LibraryDb::open(db_path.to_str()).expect("open db");
+            for a_idx in 0..4usize {
+                let alb_dir = dir.join(format!("Album {a_idx}"));
+                let _ = fs::create_dir_all(&alb_dir);
+                let t1 = alb_dir.join("01 - Main.flac");
+                let t2 = alb_dir.join("02 - Interlude.flac");
+                let _ = fs::write(&t1, b"fLaC");
+                let _ = fs::write(&t2, b"fLaC");
+
+                let (v1, s1) = if a_idx == 0 {
+                    ("PROBABLE UPSCALE", 0.15)
+                } else {
+                    ("GENUINE LOSSLESS", 0.96)
+                };
+                let (v2, s2) = if a_idx <= 1 {
+                    ("INDETERMINATE", 0.50)
+                } else {
+                    ("GENUINE LOSSLESS", 0.94)
+                };
+                let results = vec![
+                    json!({
+                        "archivo": "01 - Main.flac",
+                        "ruta": t1.to_string_lossy(),
+                        "veredicto": v1,
+                        "score": s1,
+                        "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+                        "md5": {"estado": "ok"},
+                        "esp": {"techo_hz": 20500.0},
+                        "problemas": [],
+                        "notes": [],
+                    }),
+                    json!({
+                        "archivo": "02 - Interlude.flac",
+                        "ruta": t2.to_string_lossy(),
+                        "veredicto": v2,
+                        "score": s2,
+                        "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+                        "md5": {"estado": "ok"},
+                        "esp": {"techo_hz": 12000.0},
+                        "problemas": [],
+                        "notes": [],
+                    }),
+                ];
+                let ver = if a_idx < 3 { "17.5" } else { "17.6" };
+                db.upsert_album_results(
+                    &alb_dir.to_string_lossy(),
+                    &results,
+                    ver,
+                    None,
+                    None,
+                    true,
+                    false,
+                )
+                .unwrap();
+            }
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_tracks_verdict_rev_album;
+                 DROP INDEX IF EXISTS idx_tracks_album_agg;
+                 DROP INDEX IF EXISTS idx_tracks_sidebar_cover;",
+            )
+            .unwrap();
+        }
+
+        // 2. Re-open existing v2 DB: ensure_schema must idempotently create all 3 covering indexes.
+        let db = LibraryDb::open(db_path.to_str()).expect("reopen upgraded v2 db");
+        {
+            let conn = db.conn.lock().unwrap();
+            for idx_name in [
+                "idx_tracks_verdict_rev_album",
+                "idx_tracks_album_agg",
+                "idx_tracks_sidebar_cover",
+            ] {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        params![idx_name],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(exists, 1, "expected covering index {idx_name}");
+            }
+        }
+
+        // 3. Verify `list_outdated_albums` (LEFT JOIN indeterminate_count) & `flagged_only`.
+        let outdated_all = db.list_outdated_albums("17.6", false);
+        assert_eq!(outdated_all.len(), 3);
+        let outdated_flagged = db.list_outdated_albums("17.6", true);
+        assert_eq!(outdated_flagged.len(), 1);
+        assert_eq!(outdated_flagged[0]["flagged_count"], 1);
+        assert_eq!(outdated_flagged[0]["indeterminate_count"], 1);
+
+        // 4. Verify `query_albums` and `get_album` agree on `indeterminate_count` before/after review.
+        let albums = db.query_albums(None, "all", "", "title", false);
+        assert_eq!(albums.len(), 4);
+        assert_eq!(albums[0]["indeterminate_count"], 1);
+        assert_eq!(albums[1]["indeterminate_count"], 1);
+        assert_eq!(albums[2]["indeterminate_count"], 0);
+        assert_eq!(albums[3]["indeterminate_count"], 0);
+        let a1_id = albums[1]["id"].as_i64().unwrap();
+        assert_eq!(db.get_album(a1_id).unwrap()["indeterminate_count"], 1);
+
+        let a1_tracks = db.query_tracks(&TrackQuery {
+            album_id: Some(a1_id),
+            verdict_pill: "neutral".into(),
+            ..Default::default()
+        });
+        assert_eq!(a1_tracks.len(), 1);
+        db.set_track_reviewed(a1_tracks[0]["id"].as_i64().unwrap(), true, "silent interlude")
+            .unwrap();
+        assert_eq!(db.get_album(a1_id).unwrap()["indeterminate_count"], 0);
+
+        // 5. Verify `search_command_palette` enforces pushed-down LIMIT.
+        let palette = db.search_command_palette("Album", 2);
+        assert_eq!(palette["albums"].as_array().unwrap().len(), 2);
+
+        // 6. Verify `query_tracks_with_pills` matches full scan across pills, pagination, and unknown pills.
+        let all_ref = db.query_tracks(&TrackQuery {
+            sort_by: "num".into(),
+            ..Default::default()
+        });
+        let (page, total, pills) = db.query_tracks_with_pills(&TrackQuery {
+            verdict_pill: "all".into(),
+            sort_by: "num".into(),
+            limit: Some(2),
+            offset: 1,
+            ..Default::default()
+        });
+        assert_eq!(total, all_ref.len());
+        assert_eq!(pills["all"].as_u64().unwrap() as usize, all_ref.len());
+        assert_eq!(pills["bad"].as_u64().unwrap(), 1);
+        assert_eq!(pills["ok"].as_u64().unwrap(), 5);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0]["id"], all_ref[1]["id"]);
+        assert_eq!(page[1]["id"], all_ref[2]["id"]);
+
+        let (ok_page, ok_total, ok_pills) = db.query_tracks_with_pills(&TrackQuery {
+            verdict_pill: "ok".into(),
+            sort_by: "num".into(),
+            limit: Some(2),
+            offset: 2,
+            ..Default::default()
+        });
+        assert_eq!(ok_total, 5);
+        assert_eq!(ok_pills, pills);
+        assert_eq!(ok_page.len(), 2);
+        assert!(ok_page.iter().all(|t| t["verdict_class"] == "ok"));
+
+        let (unknown_page, unknown_total, unknown_pills) = db.query_tracks_with_pills(&TrackQuery {
+            verdict_pill: "nonexistent".into(),
+            ..Default::default()
+        });
+        assert_eq!(unknown_total, 0);
+        assert!(unknown_page.is_empty());
+        assert_eq!(unknown_pills, pills);
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);

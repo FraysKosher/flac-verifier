@@ -1465,8 +1465,22 @@ function renderAlbumsGrid() {
   const vp = $("#viewport");
   vp.innerHTML = `<div class="albums-wrap"><div class="albums-grid">${cards}</div></div>`;
   attachCoverFallbacks(vp);
-  vp.querySelectorAll("[data-open-album]").forEach((card) => {
-    card.onclick = (e) => {
+  const grid = vp.querySelector(".albums-grid");
+  if (grid) {
+    grid.onclick = (e) => {
+      const btn = e.target.closest("[data-album-menu]");
+      if (btn) {
+        e.stopPropagation();
+        const aid = Number(btn.dataset.albumMenu);
+        if (state.ctxMenuAlbumId === aid && !$("#album-ctx-menu").hidden) {
+          closeAlbumContextMenu();
+        } else {
+          openAlbumContextMenu(findAlbumById(aid), { anchorEl: btn });
+        }
+        return;
+      }
+      const card = e.target.closest("[data-open-album]");
+      if (!card) return;
       const aid = Number(card.dataset.openAlbum);
       if (state.albumSelectMode || e.ctrlKey || e.metaKey) {
         e.preventDefault();
@@ -1476,30 +1490,23 @@ function renderAlbumsGrid() {
       }
       openAlbumById(aid);
     };
-    card.onkeydown = (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        const aid = Number(card.dataset.openAlbum);
-        if (state.albumSelectMode) toggleAlbumSelection(aid, e.shiftKey);
-        else openAlbumById(aid);
-      }
+    grid.onkeydown = (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      if (e.target.closest("[data-album-menu]")) return;
+      const card = e.target.closest("[data-open-album]");
+      if (!card) return;
+      e.preventDefault();
+      const aid = Number(card.dataset.openAlbum);
+      if (state.albumSelectMode) toggleAlbumSelection(aid, e.shiftKey);
+      else openAlbumById(aid);
     };
-    card.oncontextmenu = (e) => {
+    grid.oncontextmenu = (e) => {
+      const card = e.target.closest("[data-open-album]");
+      if (!card) return;
       e.preventDefault();
       openAlbumContextMenu(findAlbumById(card.dataset.openAlbum), { x: e.clientX, y: e.clientY });
     };
-  });
-  vp.querySelectorAll("[data-album-menu]").forEach((btn) => {
-    btn.onclick = (e) => {
-      e.stopPropagation();
-      const aid = Number(btn.dataset.albumMenu);
-      if (state.ctxMenuAlbumId === aid && !$("#album-ctx-menu").hidden) {
-        closeAlbumContextMenu();
-      } else {
-        openAlbumContextMenu(findAlbumById(aid), { anchorEl: btn });
-      }
-    };
-  });
+  }
 }
 
 function renderAlbumsList() {
@@ -1560,11 +1567,29 @@ function renderAlbumsList() {
       <tbody>${rowsHTML}</tbody>
     </table>`;
   attachCoverFallbacks(vp);
-  vp.querySelectorAll("thead th[data-album-sort]").forEach((th) => {
-    th.onclick = () => setAlbumsSort(th.dataset.albumSort);
-  });
-  vp.querySelectorAll("[data-open-album]").forEach((row) => {
-    row.onclick = (e) => {
+  const thead = vp.querySelector(".albums-list-table thead");
+  if (thead) {
+    thead.onclick = (e) => {
+      const th = e.target.closest("th[data-album-sort]");
+      if (th) setAlbumsSort(th.dataset.albumSort);
+    };
+  }
+  const tbody = vp.querySelector(".albums-list-table tbody");
+  if (tbody) {
+    tbody.onclick = (e) => {
+      const btn = e.target.closest("[data-album-menu]");
+      if (btn) {
+        e.stopPropagation();
+        const aid = Number(btn.dataset.albumMenu);
+        if (state.ctxMenuAlbumId === aid && !$("#album-ctx-menu").hidden) {
+          closeAlbumContextMenu();
+        } else {
+          openAlbumContextMenu(findAlbumById(aid), { anchorEl: btn });
+        }
+        return;
+      }
+      const row = e.target.closest("[data-open-album]");
+      if (!row) return;
       const aid = Number(row.dataset.openAlbum);
       if (state.albumSelectMode || e.ctrlKey || e.metaKey) {
         e.preventDefault();
@@ -1574,22 +1599,13 @@ function renderAlbumsList() {
       }
       openAlbumById(aid);
     };
-    row.oncontextmenu = (e) => {
+    tbody.oncontextmenu = (e) => {
+      const row = e.target.closest("[data-open-album]");
+      if (!row) return;
       e.preventDefault();
       openAlbumContextMenu(findAlbumById(row.dataset.openAlbum), { x: e.clientX, y: e.clientY });
     };
-  });
-  vp.querySelectorAll("[data-album-menu]").forEach((btn) => {
-    btn.onclick = (e) => {
-      e.stopPropagation();
-      const aid = Number(btn.dataset.albumMenu);
-      if (state.ctxMenuAlbumId === aid && !$("#album-ctx-menu").hidden) {
-        closeAlbumContextMenu();
-      } else {
-        openAlbumContextMenu(findAlbumById(aid), { anchorEl: btn });
-      }
-    };
-  });
+  }
 }
 
 function getKnownAlbumPdfPath(albumId, fallbackPath = null) {
