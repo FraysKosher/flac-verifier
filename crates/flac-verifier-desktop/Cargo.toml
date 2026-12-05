@@ -23,6 +23,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tauri = { version = "2", features = ["custom-protocol"] }
 tauri-plugin-dialog = "2"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }
