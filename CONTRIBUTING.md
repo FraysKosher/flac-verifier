@@ -129,7 +129,7 @@ On Windows with Inno Setup 6 installed:
 ```powershell
 New-Item -ItemType Directory -Force -Path dist\FLAC_Verifier | Out-Null
 Copy-Item target\release\flac-verifier-desktop.exe dist\FLAC_Verifier\FLAC_Verifier.exe -Force
-ISCC.exe /DMyAppVersion=4.2.1 installer\flac_verifier.iss
+ISCC.exe /DMyAppVersion=4.2.2 installer\flac_verifier.iss
 ```
 
 ---

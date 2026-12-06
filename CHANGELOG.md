@@ -5,6 +5,32 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.2.2] - 2026-12-06
+
+### Added
+
+- **1-Click CC0 Web Demo Comparison (`web/samples/`, `web/`):**
+  - Added a prominent **Try an example** CTA next to the Web Quick Drop zone that fetches two bundled 12-second 16-bit / 44.1 kHz CC0 1.0 audio fixtures (`demo_lossless_reference.flac` and `demo_mp3_320_transcode.flac`, from Cacotopos - "Vortex of leaves") and runs Engine `17.6` locally in WebAssembly SIMD128.
+  - Added a post-demo comparison callout highlighting that both files pass `STREAMINFO MD5` integrity (`Verified (MD5 match)`) while only `demo_mp3_320_transcode.flac` triggers `PROBABLE UPSCALE` (`PQMF-576 (MP3)` lattice + `20 kHz` shelf), auto-selects the transcode track for immediate spectrogram inspection, and provides post-demo CTAs to analyze user files or download the Desktop app.
+  - Updated `web/sw.js` (`BRAND_REV = 'v6'`) for runtime caching of `/samples/` and `web/tools/assemble.sh` to bundle `web/samples/` into the static GitHub Pages output.
+- **Bulk Track Review Actions & Multi-Selection UX (`crates/flac-verifier-desktop`, fixes #33):**
+  - Added `LibraryDb::set_tracks_reviewed(&[i64], bool, Option<&str>)`, Tauri command `fv_set_tracks_reviewed`, and `tauri-bridge.js` `set_tracks_reviewed` to mark or restore multiple tracks in a single SQLite transaction while preserving per-track notes (`note: None`), updating album `reviewed_count` aggregates and sidebar counts atomically.
+  - Added `Click` / `Ctrl+Click` / `Cmd+Click` / `Shift+Click` track range selection, right-click `#track-ctx-menu` context menu, subtle `#tracks-select-bar` bulk action toolbar, and `Esc` / click-outside dismissal across `Needs Review`, `All Tracks` (including forensic smart filters), and `Album Detail`.
+
+### Changed
+
+- **FLAC Decoder Resilience & Actionable Decode Errors (`crates/flac-verifier-core`, `crates/flac-verifier-wasm`, fixes #32, `ENGINE_VERSION = "17.6"` unchanged):**
+  - Added unified `FlacWrapperInfo` and `FlacSliceReader` virtual stream slicing in `flac_io.rs` so non-standard leading ID3v2 headers (with optional footer flags and 64 MiB syncsafe cap) and trailing 128-byte ID3v1 `TAG` trailers are skipped safely without corrupting `STREAMINFO MD5`, `audio_data_offset`, or spectrogram bounds, surfacing a non-penalizing notice in `notes` while leaving `eval.score` and `ENGINE_VERSION = "17.6"` untouched.
+  - Fixed mid-stream `claxon::Error::Unsupported` (such as Rice escape `11111` / verbatim residual partitions) fallback into the pure-Rust RFC 9639 decoder (`decode_rfc9639_frames(..., skip_initial_samples)`) with zero sample double-counting across both `stream_flac_blocks_reader_cancellable` and `stream_flac_planar_cancellable`.
+  - Classified `FlacIoError` failures into clear actionable messages distinguishing truncated streams (`truncated FLAC stream ...`) from damaged bitstream/CRC frames (`corrupt FLAC bitstream ...; tolerant media players may skip damaged audio`).
+  - Rebuilt `web/flac_verifier_wasm.wasm` with `+simd128` so browser WASM includes the full ID3v2/ID3v1 and Rice-escape decoder resilience fixes.
+- **Desktop Review Queue Scroll Preservation & Smart Advancement (`crates/flac-verifier-desktop/ui_v3/`):**
+  - Preserved `#viewport.scrollTop` across track selection, inspector updates, and review state transitions inside `renderVirtualizedTrackTable` and `applyTracksReviewed`.
+  - Added smart advancement in `Needs Review`: reviewing the currently inspected track advances cleanly to the next remaining unreviewed track at the same list position without jumping to the top, while reviewing another track via right-click keeps the currently inspected track open.
+- **2-Axis Visual Clarity: Stream Integrity (MD5) vs Origin Analysis (`web/`, `ui_v3/`, `report_pdf.rs`):**
+  - Separated `Stream Integrity (MD5)` (`Verified (MD5 match)`, `Corrupt (MD5 mismatch)`, `Not embedded (no MD5)`, `Not verifiable at bit depth`) from `Origin Analysis` (`No lossy evidence detected`, `Lossy or upscale evidence detected`, `Review recommended`, `Inconclusive`) across the Web Inspector, Web FAQ, Desktop Track Inspector, and pure-Rust PDF 1.4 reports (`ORIGIN ANALYSIS - VERDICT`, `STREAM INTEGRITY (MD5)`).
+  - Added the mandatory provenance caveat explaining that a valid MD5 proves uncorrupted container storage rather than lossless provenance and that no detected artifacts does not rule out every transparent lossy master, plus a highlighted notice when a track has `MD5 match` alongside `PROBABLE UPSCALE` or `SUSPICIOUS`.
+
 ## [4.2.1] - 2026-12-06
 
 ### Changed

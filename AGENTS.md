@@ -9,7 +9,7 @@ code, comments, docstrings, docs, workflows, commit messages — is **English**.
 
 ## Project
 
-FLAC VERIFIER (`v4.2.1`, `ENGINE_VERSION = "17.6"`): a pure-Rust forensic audio tool
+FLAC VERIFIER (`v4.2.2`, `ENGINE_VERSION = "17.6"`): a pure-Rust forensic audio tool
 (core engine + Tri-OS Tauri v2 desktop studio + multi-OS CLI + WebAssembly SIMD128 web
 app) that decides whether a FLAC file is genuine lossless or a lossy transcode / fake
 Hi-Res / fake 24-bit container.
@@ -28,11 +28,11 @@ The legacy Python `v3.0.2` codebase is archived untouched on the `v3-python-lega
 ## Commands
 
 ```bash
-cargo test --workspace --release                          # 168 native Rust tests on Windows / 167 on Unix (run first)
+cargo test --workspace --release                          # 173 native Rust tests on Windows / 172 on Unix (run first)
 cargo clippy --workspace --all-targets -- -D warnings     # strict zero-warning lint gate
 RUSTFLAGS="-C target-feature=+simd128" cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
 RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
-npm --prefix web test                                     # 30 Node & WASM integration tests
+npm --prefix web test                                     # 33 Node & WASM integration tests (plus 1 optional corpus parity test)
 ```
 
 Native Rust tests need no external audio files or `ffmpeg`; synthetic FLAC fixtures are
@@ -91,6 +91,6 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 
 ## Known state
 
-- App version is **`4.2.1`**, `ENGINE_VERSION = "17.6"`, native Rust test suite is
-  **168 tests** on Windows / **167 tests** on Unix (`cargo test --workspace --release`),
-  and the Web test suite is **30 Node/WASM tests** (`npm --prefix web test`).
+- App version is **`4.2.2`**, `ENGINE_VERSION = "17.6"`, native Rust test suite is
+  **173 tests** on Windows / **172 tests** on Unix (`cargo test --workspace --release`),
+  and the Web test suite is **33 passing Node/WASM tests** (`npm --prefix web test`, plus 1 optional skipped corpus parity test).
