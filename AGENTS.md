@@ -70,6 +70,7 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
   contract and must not be renamed. `architecture_and_hygiene.rs` enforces English-only
   production Rust sources.
 - Honest wording over marketing: document limitations and clean-control trade-offs plainly.
+- **Never use em dashes (`—`)** in new prose, docs, release notes, GitHub comments, commit messages, UI copy, or chat drafts. Use normal hyphens (` - `), colons (`:`), parentheses, or separate sentences instead so writing stays natural, human, and direct.
 
 ## Git
 
