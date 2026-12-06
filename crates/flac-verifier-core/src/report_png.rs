@@ -481,9 +481,9 @@ pub fn render_spectrogram_rgb(
         let dst_row = &mut canvas.rgb[dst_start..dst_start + gw * 3];
         if src_row.saturating_add(gw) <= grid_len {
             let src = &grid.grid_bytes[src_row..src_row + gw];
-            let mut src_chunks = src.chunks_exact(4);
-            let mut dst_chunks = dst_row.chunks_exact_mut(12);
-            for (sc, dc) in (&mut src_chunks).zip(&mut dst_chunks) {
+            let (src_chunks, src_rem) = src.as_chunks::<4>();
+            let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<12>();
+            for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
                 let c0 = lut[sc[0] as usize];
                 let c1 = lut[sc[1] as usize];
                 let c2 = lut[sc[2] as usize];
@@ -493,11 +493,11 @@ pub fn render_spectrogram_rgb(
                 dc[6..9].copy_from_slice(&c2);
                 dc[9..12].copy_from_slice(&c3);
             }
-            for (s, dc) in src_chunks.remainder().iter().zip(dst_chunks.into_remainder().chunks_exact_mut(3)) {
+            for (s, dc) in src_rem.iter().zip(dst_rem.as_chunks_mut::<3>().0.iter_mut()) {
                 dc.copy_from_slice(&lut[*s as usize]);
             }
         } else {
-            for (x, dc) in dst_row.chunks_exact_mut(3).enumerate() {
+            for (x, dc) in dst_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let val = grid
                     .grid_bytes
                     .get(src_row.saturating_add(x))
@@ -667,8 +667,8 @@ const CRC32_SLICE8_TABLES: [[u32; 256]; 8] = {
 #[inline]
 fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
         let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
         let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
         crc = CRC32_SLICE8_TABLES[7][(lo & 0xFF) as usize]
@@ -680,7 +680,7 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
             ^ CRC32_SLICE8_TABLES[1][((hi >> 16) & 0xFF) as usize]
             ^ CRC32_SLICE8_TABLES[0][((hi >> 24) & 0xFF) as usize];
     }
-    for &b in chunks.remainder() {
+    for &b in remainder {
         crc = CRC32_SLICE8_TABLES[0][((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc

@@ -3436,7 +3436,39 @@ unsafe fn r2c_batch4_stereo_unpack_and_accum_neon(
         zero_v
     );
 
-    for b in 1..half {
+    // Match `RealFftPlan::unpack_even_fwd_neon`: bins `1..tw_lim` use FMA twiddle mul,
+    // while tail bin(s) `tw_lim..half` use scalar non-FMA twiddle mul.
+    let tw_lim = if half >= 4 { 1 + ((half - 1) & !1) } else { 1 };
+    for b in 1..tw_lim {
+        let tw = *unpack_tw.get_unchecked(b);
+        let wr = vdupq_n_f32(tw.re);
+        let wi = vdupq_n_f32(tw.im);
+
+        let zl_re = vld1q_f32(re_ptr.add(b * 8));
+        let zl_im = vld1q_f32(im_ptr.add(b * 8));
+        let zml_re = vld1q_f32(re_ptr.add((half - b) * 8));
+        let zml_im = vld1q_f32(im_ptr.add((half - b) * 8));
+        let el_re = vmulq_f32(half_v, vaddq_f32(zl_re, zml_re));
+        let el_im = vmulq_f32(half_v, vsubq_f32(zl_im, zml_im));
+        let ol_re = vmulq_f32(half_v, vaddq_f32(zl_im, zml_im));
+        let ol_im = vmulq_f32(neg_half_v, vsubq_f32(zl_re, zml_re));
+        let l_re = vaddq_f32(el_re, vfmsq_f32(vmulq_f32(ol_re, wr), ol_im, wi));
+        let l_im = vaddq_f32(el_im, vfmaq_f32(vmulq_f32(ol_im, wr), ol_re, wi));
+
+        let zr_re = vld1q_f32(re_ptr.add(b * 8 + 4));
+        let zr_im = vld1q_f32(im_ptr.add(b * 8 + 4));
+        let zmr_re = vld1q_f32(re_ptr.add((half - b) * 8 + 4));
+        let zmr_im = vld1q_f32(im_ptr.add((half - b) * 8 + 4));
+        let er_re = vmulq_f32(half_v, vaddq_f32(zr_re, zmr_re));
+        let er_im = vmulq_f32(half_v, vsubq_f32(zr_im, zmr_im));
+        let or_re = vmulq_f32(half_v, vaddq_f32(zr_im, zmr_im));
+        let or_im = vmulq_f32(neg_half_v, vsubq_f32(zr_re, zmr_re));
+        let r_re = vaddq_f32(er_re, vfmsq_f32(vmulq_f32(or_re, wr), or_im, wi));
+        let r_im = vaddq_f32(er_im, vfmaq_f32(vmulq_f32(or_im, wr), or_re, wi));
+
+        accum_bin!(b, l_re, l_im, r_re, r_im);
+    }
+    for b in tw_lim..half {
         let tw = *unpack_tw.get_unchecked(b);
         let wr = vdupq_n_f32(tw.re);
         let wi = vdupq_n_f32(tw.im);

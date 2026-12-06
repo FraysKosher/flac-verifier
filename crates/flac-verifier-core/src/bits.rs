@@ -78,15 +78,15 @@ fn peak_abs_i32_scalar(samples: &[i32]) -> u32 {
     let mut mx1 = 0u32;
     let mut mx2 = 0u32;
     let mut mx3 = 0u32;
-    let mut chunks = samples.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, remainder) = samples.as_chunks::<4>();
+    for c in chunks {
         mx0 = mx0.max(c[0].unsigned_abs());
         mx1 = mx1.max(c[1].unsigned_abs());
         mx2 = mx2.max(c[2].unsigned_abs());
         mx3 = mx3.max(c[3].unsigned_abs());
     }
     let mut mx = mx0.max(mx1).max(mx2.max(mx3));
-    for &s in chunks.remainder() {
+    for &s in remainder {
         mx = mx.max(s.unsigned_abs());
     }
     mx
