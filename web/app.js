@@ -468,7 +468,7 @@ async function buildWebDiagnostic(scope, row = null) {
   const albumTitle = (targetAlbum ? targetAlbum.split('/').pop() : '') || state.rootName || '';
   return engine.buildDiagnosticJson({
     scope,
-    app_version: '4.2.0',
+    app_version: '4.2.1',
     platform: 'Web (WASM SIMD128)',
     album_title: albumTitle,
     include_folder_names: true,
