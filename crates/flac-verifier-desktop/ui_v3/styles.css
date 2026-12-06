@@ -1385,6 +1385,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 .track-row:hover { background: var(--bg-hover); }
 .track-row.selected { background: var(--bg-selected); }
 .track-row.selected td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+.track-row.multi-selected { background: var(--accent-bg); }
+.track-row.multi-selected td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
 .track-row.reviewed { opacity: 0.62; }
 
 .track-row td {
@@ -1884,11 +1886,24 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   box-shadow: var(--highlight-top);
   margin-bottom: 16px;
 }
+.verdict-axis-kicker {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-tertiary);
+  margin-bottom: 4px;
+}
 .verdict-row {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
+}
+.verdict-axis-sub {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
 }
 .verdict-word {
   font-family: var(--font-display);
@@ -1913,8 +1928,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   padding-top: 12px;
   border-top: 1px solid var(--border-hairline);
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 8px;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px 8px;
+}
+.spec-cell-integrity {
+  grid-column: 1 / -1;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
 }
 .spec-k {
   display: block;
@@ -1930,6 +1950,21 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   font-weight: 550;
   color: var(--text-primary);
   margin-top: 2px;
+}
+.axis-note {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-hairline);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.axis-note.highlight {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--text-primary);
 }
 
 /* Interactive spectrogram widget */

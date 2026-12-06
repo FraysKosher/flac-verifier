@@ -47,7 +47,7 @@ const VIEW_TITLES = {
 };
 
 const state = {
-  appVersion: "4.2.1",
+  appVersion: "4.2.2",
   engineVersion: "17.6",
   portable: false,
   theme: "dark",
@@ -159,6 +159,12 @@ const state = {
   navIndex: -1,
   navRestoring: false,
   lightboxNavSeq: 0,
+
+  // Track multi-selection & context menu
+  selectedTrackIds: new Set(),
+  lastClickedTrackId: null,
+  ctxMenuTrackIds: [],
+  trackSelectionRev: 0,
 };
 
 let searchTimer = null;
@@ -166,6 +172,7 @@ let cmdSearchTimer = null;
 let cmdSearchSeq = 0;
 let specPrefetchTimer = null;
 let virtualBound = null;
+let repaintTrackTable = null;
 let dragDepth = 0;
 let footerRafId = null;
 let libRefreshRafId = null;
@@ -217,6 +224,56 @@ function shortVerdictLabel(t) {
   if (v === "CORRUPT MD5") return "Corrupt MD5";
   if (v === "ERROR") return "Error";
   return "Indeterminate";
+}
+
+const INTEGRITY_AXIS_LABELS = {
+  match: "Verified (MD5 match)",
+  mismatch: "Corrupt (MD5 mismatch)",
+  absent: "Not embedded (no MD5)",
+  unverifiable: "Not verifiable at bit depth",
+};
+
+const BASE_AXIS_CAVEAT =
+  "A valid MD5 proves stream integrity rather than lossless provenance; no detected artifacts does not constitute absolute proof against every transparent lossy master.";
+const MATCH_FLAGGED_CAVEAT =
+  "Stream integrity is intact (MD5 verified), meaning the FLAC container is uncorrupted, while origin analysis detected lossy or upscaled evidence inside.";
+
+function integrityAxisLabel(md5Status) {
+  const key = String(md5Status || "");
+  return INTEGRITY_AXIS_LABELS[key] || (key || "-");
+}
+
+function originAxisLabel(t) {
+  const v = String(t?.verdict || "").toUpperCase();
+  if (v === "GENUINE LOSSLESS" || v === "PROBABLY LOSSLESS") {
+    return "No lossy evidence detected";
+  }
+  if (v === "PROBABLE UPSCALE") {
+    return "Lossy or upscale evidence detected";
+  }
+  if (v === "SUSPICIOUS") {
+    return "Review recommended";
+  }
+  return "Inconclusive";
+}
+
+function isMd5OkWithOriginFlag(t) {
+  const md5 = String(t?.md5_status || "");
+  const v = String(t?.verdict || "").toUpperCase();
+  const cls = String(t?.verdict_class || "neutral");
+  return (
+    md5 === "match" &&
+    (v === "PROBABLE UPSCALE" ||
+      v === "SUSPICIOUS" ||
+      ((cls === "bad" || cls === "warn") && v !== "ERROR" && v !== "CORRUPT MD5"))
+  );
+}
+
+function integrityOriginCaveat(t) {
+  if (isMd5OkWithOriginFlag(t)) {
+    return `${MATCH_FLAGGED_CAVEAT} ${BASE_AXIS_CAVEAT}`;
+  }
+  return BASE_AXIS_CAVEAT;
 }
 
 function showToast(msg, durationOrOpts = 2800) {
@@ -373,7 +430,7 @@ function renderSidebarChrome() {
   $("#engine-ver-footer").textContent = `Engine ${state.engineVersion}`;
   $("#db-mode-label").textContent = state.portable ? "Portable · SQLite" : "library.db · SQLite";
 
-  $("#brand-ver").textContent = String(state.appVersion || "4.2.1");
+  $("#brand-ver").textContent = String(state.appVersion || "4.2.2");
 
   // Active nav highlighting
   $$(".nav-item").forEach((btn) => {
@@ -411,6 +468,7 @@ function renderSidebarChrome() {
     rootsEl.querySelectorAll("[data-root-id]").forEach((btn) => {
       btn.onclick = () => {
         const rid = Number(btn.dataset.rootId);
+        clearTrackSelection({ repaint: false });
         state.view = "albums";
         state.smartFilter = null;
         state.albumId = null;
@@ -717,6 +775,7 @@ function recordCurrentNavSnapshot() {
 function restoreNavSnapshot(snap) {
   if (!snap) return;
   state.navRestoring = true;
+  clearTrackSelection({ repaint: false });
   state.view = snap.view;
   state.albumId = snap.albumId ?? null;
   state.smartFilter = snap.smartFilter ?? null;
@@ -738,6 +797,7 @@ function navGoBack() {
     state.navIndex -= 1;
     restoreNavSnapshot(state.navHistory[state.navIndex]);
   } else if (state.view === "album_detail") {
+    clearTrackSelection({ repaint: false });
     state.view = "albums";
     state.albumId = null;
     state.pill = "all";
@@ -753,10 +813,13 @@ function navGoForward() {
   }
 }
 
-async function refreshCurrentView() {
+async function refreshCurrentView(opts = {}) {
   recordCurrentNavSnapshot();
   if (state.view !== "albums" && state.albumSelectMode) {
     exitAlbumSelectMode(true);
+  }
+  if (!isTrackTableView()) {
+    closeTrackContextMenu();
   }
   renderSidebarChrome();
   const backBtn = $("#btn-back");
@@ -770,6 +833,7 @@ async function refreshCurrentView() {
   subbar.style.display = state.view === "drop" || isEmptyWelcome ? "none" : "flex";
   updateAlbumsViewToggleUI();
   updateAlbumSelectBar();
+  updateTrackSelectBar();
 
   if (state.view === "drop") {
     $("#view-title").textContent = "Quick Drop";
@@ -809,6 +873,7 @@ async function refreshCurrentView() {
       state.albumId, state.pill, state.search, sortKey, sortDesc
     );
     if (!res.ok) {
+      clearTrackSelection({ repaint: false });
       state.view = "albums";
       state.albumId = null;
       return refreshCurrentView();
@@ -818,11 +883,12 @@ async function refreshCurrentView() {
       state.albumPdfPaths.set(Number(res.album.id), res.album.pdf_path || null);
     }
     state.tracks = res.tracks || [];
+    pruneTrackSelection();
     state.pillCounts = res.pill_counts || { all: 0, ok: 0, warn: 0, bad: 0 };
     $("#view-title").textContent = res.album.title;
     $("#view-meta").textContent = res.album.artist;
     updatePillCountsUI();
-    renderAlbumDetail();
+    renderAlbumDetail(opts);
     updateInspectorPdfButton();
   } else {
     const viewKey = state.smartFilter || (state.view === "needs_review" ? "needs_review" : "all");
@@ -830,12 +896,13 @@ async function refreshCurrentView() {
       viewKey, state.rootFilter, state.pill, state.search, state.sortKey, state.sortDesc
     );
     state.tracks = res.tracks || [];
+    pruneTrackSelection();
     state.pillCounts = res.pill_counts || { all: 0, ok: 0, warn: 0, bad: 0 };
     const titleKey = state.smartFilter || state.view;
     $("#view-title").textContent = VIEW_TITLES[titleKey] || "Tracks";
     $("#view-meta").textContent = `${state.tracks.length} track${state.tracks.length === 1 ? "" : "s"}`;
     updatePillCountsUI();
-    renderVirtualizedTrackTable(state.tracks, true);
+    renderVirtualizedTrackTable(state.tracks, true, "", opts);
   }
 }
 
@@ -898,6 +965,7 @@ function albumHealthBadge(a) {
 }
 
 function openAlbumById(albumId) {
+  clearTrackSelection({ repaint: false });
   state.view = "album_detail";
   state.albumId = Number(albumId);
   state.userSortedAlbum = false;
@@ -934,6 +1002,7 @@ function closeAlbumContextMenu() {
 function openAlbumContextMenu(album, pos) {
   if (!album) return;
   closeExportPopover();
+  closeTrackContextMenu();
   closeAlbumContextMenu();
   const menu = $("#album-ctx-menu");
   if (!menu) return;
@@ -1413,6 +1482,7 @@ function toggleExportPopover() {
   const btn = $("#btn-export");
   if (!pop || !btn) return;
   closeAlbumContextMenu();
+  closeTrackContextMenu();
   const willOpen = pop.hidden;
   pop.hidden = !willOpen;
   btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
@@ -1660,8 +1730,9 @@ function clearMissingAlbumPdf(albumId) {
   updateInspectorPdfButton();
 }
 
-function renderAlbumDetail() {
+function renderAlbumDetail(opts = {}) {
   closeAlbumContextMenu();
+  closeTrackContextMenu();
   closeAlbumPdfPopover();
   const alb = state.activeAlbum;
   if (!alb) return;
@@ -1723,7 +1794,7 @@ function renderAlbumDetail() {
       </div>
     </section>`;
 
-  renderVirtualizedTrackTable(state.tracks, false, heroHTML);
+  renderVirtualizedTrackTable(state.tracks, false, heroHTML, opts);
   const vp = $("#viewport");
   attachCoverFallbacks(vp);
 
@@ -1757,6 +1828,7 @@ function renderAlbumDetail() {
       const open = pop.hidden;
       closeExportPopover();
       closeAlbumContextMenu();
+      closeTrackContextMenu();
       pop.hidden = !open;
       $("#btn-alb-pdf-caret").setAttribute("aria-expanded", open ? "true" : "false");
     };
@@ -1807,9 +1879,305 @@ function renderAlbumDetail() {
 }
 
 /* ==========================================================================
-   VIRTUALIZED TRACK TABLE (60-120 fps for 50,000+ rows)
+   TRACK MULTI-SELECTION, CONTEXT MENU & VIRTUALIZED TRACK TABLE
    ========================================================================== */
+function isTrackTableView() {
+  return (
+    state.view === "needs_review" ||
+    state.view === "tracks" ||
+    state.view === "album_detail"
+  );
+}
+
+function updateTrackSelectBar() {
+  const bar = $("#tracks-select-bar");
+  if (!bar) return;
+  const visible = isTrackTableView() && state.selectedTrackIds.size > 1;
+  bar.hidden = !visible;
+  if (!visible) return;
+  const selectedTracks = state.tracks.filter((t) =>
+    state.selectedTrackIds.has(Number(t.id))
+  );
+  const n = selectedTracks.length || state.selectedTrackIds.size;
+  $("#sel-tracks-count").textContent = `${n} selected`;
+  const anyUnreviewed = selectedTracks.some((t) => !t.reviewed);
+  const anyReviewed = selectedTracks.some((t) => !!t.reviewed);
+  const revBtn = $("#btn-sel-tracks-review");
+  const unrevBtn = $("#btn-sel-tracks-unreview");
+  if (revBtn) {
+    revBtn.hidden = !anyUnreviewed;
+    revBtn.disabled = !anyUnreviewed;
+  }
+  if (unrevBtn) {
+    unrevBtn.hidden = !anyReviewed;
+    unrevBtn.disabled = !anyReviewed;
+  }
+}
+
+function clearTrackSelection({ repaint = true } = {}) {
+  const hadAny =
+    state.selectedTrackIds.size > 0 ||
+    state.ctxMenuTrackIds.length > 0 ||
+    state.lastClickedTrackId != null;
+  state.selectedTrackIds.clear();
+  state.lastClickedTrackId = null;
+  state.ctxMenuTrackIds = [];
+  closeTrackContextMenu();
+  if (hadAny) state.trackSelectionRev++;
+  updateTrackSelectBar();
+  if (repaint && typeof repaintTrackTable === "function") {
+    repaintTrackTable();
+  }
+}
+
+function collapseTrackSelectionToActive({ repaint = true } = {}) {
+  const activeId =
+    state.selectedTrack && typeof state.selectedTrack.id === "number"
+      ? Number(state.selectedTrack.id)
+      : null;
+  const activeVisible =
+    activeId != null && state.tracks.some((t) => Number(t.id) === activeId);
+  state.selectedTrackIds.clear();
+  if (activeVisible) {
+    state.selectedTrackIds.add(activeId);
+    state.lastClickedTrackId = activeId;
+  } else {
+    state.lastClickedTrackId = null;
+  }
+  state.ctxMenuTrackIds = [];
+  closeTrackContextMenu();
+  state.trackSelectionRev++;
+  updateTrackSelectBar();
+  if (repaint && typeof repaintTrackTable === "function") {
+    repaintTrackTable();
+  }
+}
+
+function selectAllVisibleTracks() {
+  if (!isTrackTableView() || !state.tracks.length) return;
+  state.selectedTrackIds = new Set(
+    state.tracks.map((t) => Number(t.id)).filter(Number.isFinite)
+  );
+  state.trackSelectionRev++;
+  updateTrackSelectBar();
+  if (typeof repaintTrackTable === "function") repaintTrackTable();
+}
+
+function pruneTrackSelection() {
+  const validIds = new Set(
+    state.tracks.map((t) => Number(t.id)).filter(Number.isFinite)
+  );
+  let changed = false;
+  for (const id of Array.from(state.selectedTrackIds)) {
+    if (!validIds.has(Number(id))) {
+      state.selectedTrackIds.delete(id);
+      changed = true;
+    }
+  }
+  const filteredCtx = state.ctxMenuTrackIds.filter((id) =>
+    validIds.has(Number(id))
+  );
+  if (filteredCtx.length !== state.ctxMenuTrackIds.length) {
+    state.ctxMenuTrackIds = filteredCtx;
+  }
+  if (
+    state.lastClickedTrackId != null &&
+    !validIds.has(Number(state.lastClickedTrackId))
+  ) {
+    state.lastClickedTrackId = null;
+  }
+  if (changed) state.trackSelectionRev++;
+  updateTrackSelectBar();
+}
+
+function closeTrackContextMenu() {
+  const menu = $("#track-ctx-menu");
+  if (menu) menu.hidden = true;
+  state.ctxMenuTrackIds = [];
+}
+
+function openTrackContextMenu(trackIds, pos) {
+  closeExportPopover();
+  closeAlbumPdfPopover();
+  closeAlbumContextMenu();
+  closeTrackContextMenu();
+  const menu = $("#track-ctx-menu");
+  if (!menu) return;
+
+  const ids = (Array.isArray(trackIds) ? trackIds : [trackIds])
+    .map(Number)
+    .filter(Number.isFinite);
+  const byId = new Map(state.tracks.map((t) => [Number(t.id), t]));
+  const targetTracks = ids.map((id) => byId.get(id)).filter(Boolean);
+  if (!targetTracks.length) return;
+
+  state.ctxMenuTrackIds = targetTracks.map((t) => Number(t.id));
+  const count = targetTracks.length;
+  const anyUnreviewed = targetTracks.some((t) => !t.reviewed);
+  const anyReviewed = targetTracks.some((t) => !!t.reviewed);
+
+  let html = "";
+  if (count === 1) {
+    const t = targetTracks[0];
+    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="inspect">Inspect track</button>`;
+    if (anyUnreviewed) {
+      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="review">Mark reviewed</button>`;
+    }
+    if (anyReviewed) {
+      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="unreview">Restore flag</button>`;
+    }
+    html += `<div class="ctx-sep" role="separator"></div>`;
+    if (t.album_id != null && state.view !== "album_detail") {
+      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="open-album">Open album</button>`;
+    }
+    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="reveal">Reveal in File Explorer</button>`;
+  } else {
+    if (anyUnreviewed) {
+      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="review">Mark ${count} tracks reviewed</button>`;
+    }
+    if (anyReviewed) {
+      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="unreview">Restore ${count} tracks flag</button>`;
+    }
+    html += `<div class="ctx-sep" role="separator"></div>`;
+    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="select-all">Select all (${state.tracks.length})</button>`;
+    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="clear">Clear selection</button>`;
+  }
+  menu.innerHTML = html;
+  menu.hidden = false;
+
+  const rect = menu.getBoundingClientRect();
+  const pad = 8;
+  let left = Number(pos?.x || 0);
+  let top = Number(pos?.y || 0);
+  left = Math.max(pad, Math.min(left, window.innerWidth - rect.width - pad));
+  top = Math.max(pad, Math.min(top, window.innerHeight - rect.height - pad));
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+
+  menu.querySelectorAll("[data-tctx-action]").forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const action = btn.dataset.tctxAction;
+      const actionIds = state.ctxMenuTrackIds.slice();
+      const firstTrack = targetTracks[0];
+      closeTrackContextMenu();
+      if (action === "inspect" && firstTrack) {
+        await selectLibraryTrack(Number(firstTrack.id));
+      } else if (action === "review") {
+        await applyTracksReviewed(actionIds, true, null);
+      } else if (action === "unreview") {
+        await applyTracksReviewed(actionIds, false, null);
+      } else if (action === "open-album" && firstTrack && firstTrack.album_id != null) {
+        openAlbumById(firstTrack.album_id);
+      } else if (action === "reveal" && firstTrack && firstTrack.file_path && api()) {
+        const res = await api().reveal_in_explorer(firstTrack.file_path);
+        if (!res.ok) showToast(res.error || "Could not open Explorer");
+      } else if (action === "select-all") {
+        selectAllVisibleTracks();
+      } else if (action === "clear") {
+        clearTrackSelection();
+      }
+    };
+  });
+}
+
+async function applyTracksReviewed(trackIds, reviewed, note = null) {
+  if (!api()) return;
+  const ids = Array.from(
+    new Set(
+      (Array.isArray(trackIds) ? trackIds : [trackIds])
+        .map((x) => Number(x))
+        .filter((x) => Number.isFinite(x) && x > 0)
+    )
+  );
+  if (!ids.length) return;
+
+  const idsSet = new Set(ids);
+  const prevTracks = state.tracks.slice();
+  const inspectedId =
+    state.selectedTrack && typeof state.selectedTrack.id === "number"
+      ? Number(state.selectedTrack.id)
+      : null;
+  const prevIndex =
+    inspectedId != null
+      ? prevTracks.findIndex((t) => Number(t.id) === inspectedId)
+      : -1;
+  const inspectedWasAffected = inspectedId != null && idsSet.has(inspectedId);
+  const vp = $("#viewport");
+  const savedScrollTop = vp ? vp.scrollTop : 0;
+
+  const res = await api().set_tracks_reviewed(ids, reviewed, note);
+  if (!res || !res.ok) {
+    showToast((res && res.error) || "Could not update review status");
+    return;
+  }
+
+  state.counts = res.counts || state.counts;
+  const updatedTracks = Array.isArray(res.tracks) ? res.tracks : [];
+  const updatedById = new Map(updatedTracks.map((tr) => [Number(tr.id), tr]));
+
+  await refreshCurrentView({ preserveScroll: true, scrollTop: savedScrollTop });
+
+  if (state.view === "needs_review" && reviewed) {
+    pruneTrackSelection();
+    if (!inspectedWasAffected) {
+      if (
+        inspectedId != null &&
+        !state.tracks.some((t) => Number(t.id) === inspectedId)
+      ) {
+        closeInspector();
+      }
+      updateTrackSelectBar();
+    } else if (state.tracks.length === 0) {
+      closeInspector();
+      state.lastClickedTrackId = null;
+      updateTrackSelectBar();
+    } else {
+      const nextIdx = Math.max(
+        0,
+        Math.min(prevIndex >= 0 ? prevIndex : 0, state.tracks.length - 1)
+      );
+      const nextTrack = state.tracks[nextIdx];
+      const nextId = Number(nextTrack.id);
+      state.selectedTrackIds = new Set([nextId]);
+      state.lastClickedTrackId = nextId;
+      state.trackSelectionRev++;
+      if (typeof repaintTrackTable === "function") repaintTrackTable();
+      updateTrackSelectBar();
+      await selectLibraryTrack(nextId);
+    }
+  } else {
+    if (inspectedId != null && updatedById.has(inspectedId)) {
+      state.selectedTrack = {
+        ...state.selectedTrack,
+        ...updatedById.get(inspectedId),
+      };
+      renderInspector(state.selectedTrack);
+    }
+    updateTrackSelectBar();
+  }
+
+  if (ids.length === 1) {
+    const tr =
+      updatedById.get(ids[0]) || prevTracks.find((t) => Number(t.id) === ids[0]);
+    const title = tr ? tr.title : "track";
+    showToast(
+      reviewed
+        ? `Marked "${title}" as reviewed`
+        : `Restored "${title}" to Needs Review`
+    );
+  } else {
+    const count = Number(res.updated || ids.length);
+    showToast(
+      reviewed
+        ? `Marked ${count} tracks as reviewed`
+        : `Restored ${count} tracks to Needs Review`
+    );
+  }
+}
+
 function detachVirtualScroll() {
+  repaintTrackTable = null;
   if (virtualBound) {
     $("#viewport").removeEventListener("scroll", virtualBound);
     virtualBound = null;
@@ -1824,7 +2192,12 @@ function renderTrackRowHTML(t, showAlbum) {
   const cls = t.verdict_class || "neutral";
   const barColor = cls === "ok" ? "var(--ok)" : (cls === "warn" ? "var(--warn)" : (cls === "bad" ? "var(--bad)" : "var(--neutral)"));
   const chipCls = t.reviewed ? "neutral" : cls;
-  const sel = state.selectedTrack && state.selectedTrack.id === t.id ? "selected" : "";
+  const idNum = Number(t.id);
+  const isInspected = state.selectedTrack && Number(state.selectedTrack.id) === idNum;
+  const isMultiSel = state.selectedTrackIds.has(idNum);
+  const sel = isInspected ? "selected" : "";
+  const multiSel = isMultiSel ? "multi-selected" : "";
+  const ariaSel = isInspected || isMultiSel ? ' aria-selected="true"' : "";
   const rev = t.reviewed ? "reviewed" : "";
   const seed = `${t.album_artist || t.artist || ""}-${t.album_title || ""}`;
   const fmtText = t.bit_depth && t.sample_rate
@@ -1850,7 +2223,7 @@ function renderTrackRowHTML(t, showAlbum) {
     : (showDetailArtist ? trackArtist : "");
 
   return `
-    <tr class="track-row ${sel} ${rev}" data-track-id="${t.id}">
+    <tr class="track-row ${sel} ${multiSel} ${rev}" data-track-id="${t.id}"${ariaSel}>
       <td class="mono" style="color:var(--text-tertiary)">${esc(t.track_number || "—")}</td>
       <td>
         <div class="cell-track">
@@ -1875,10 +2248,16 @@ function renderTrackRowHTML(t, showAlbum) {
     </tr>`;
 }
 
-function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "") {
+function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "", opts = {}) {
   detachVirtualScroll();
   const vp = $("#viewport");
-  vp.scrollTop = 0;
+  const preserveScroll = Boolean(opts && (opts.preserveScroll || opts.scrollTop != null));
+  const prevScroll = opts && opts.scrollTop != null
+    ? Number(opts.scrollTop)
+    : (preserveScroll ? vp.scrollTop : 0);
+  if (!preserveScroll) {
+    vp.scrollTop = 0;
+  }
 
   vp.innerHTML = `${prefixHTML}
     <table class="track-table">
@@ -1907,12 +2286,14 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "") {
         state.sortKey = k;
         state.sortDesc = false;
       }
+      clearTrackSelection({ repaint: false });
       refreshCurrentView();
     };
   });
 
   if (!rows.length) {
     tbody.innerHTML = `<tr><td colspan="8" style="padding:48px;text-align:center;color:var(--text-tertiary)">No tracks match the current filter.</td></tr>`;
+    vp.scrollTop = 0;
     return;
   }
 
@@ -1939,15 +2320,15 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "") {
   }
 
   let lastRange = "";
-  const paintSlice = () => {
+  const paintSlice = (force = false) => {
     const heroEl = vp.querySelector(".album-hero");
     const headerOffset = (heroEl ? heroEl.offsetHeight : 0) + 33;
     const scrollTop = Math.max(0, vp.scrollTop - headerOffset);
     const viewH = vp.clientHeight || 680;
     const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
     const endIdx = Math.min(displayRows.length, Math.ceil((scrollTop + viewH) / ROW_HEIGHT) + OVERSCAN);
-    const key = `${startIdx}:${endIdx}:${state.selectedTrack ? state.selectedTrack.id : ""}`;
-    if (key === lastRange) return;
+    const key = `${startIdx}:${endIdx}:${state.selectedTrack ? state.selectedTrack.id : ""}:${state.trackSelectionRev}`;
+    if (!force && key === lastRange) return;
     lastRange = key;
 
     const topPad = startIdx * ROW_HEIGHT;
@@ -1970,12 +2351,118 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "") {
   tbody.onclick = (e) => {
     const tr = e.target.closest("tr.track-row[data-track-id]");
     if (!tr) return;
-    selectLibraryTrack(Number(tr.dataset.trackId));
+    const id = Number(tr.dataset.trackId);
+    if (!Number.isFinite(id)) return;
+    closeTrackContextMenu();
+
+    if (e.ctrlKey || e.metaKey) {
+      if (
+        state.selectedTrackIds.size === 0 &&
+        state.selectedTrack &&
+        typeof state.selectedTrack.id === "number"
+      ) {
+        const activeId = Number(state.selectedTrack.id);
+        if (state.tracks.some((t) => Number(t.id) === activeId)) {
+          state.selectedTrackIds.add(activeId);
+        }
+      }
+      if (state.selectedTrackIds.has(id)) {
+        state.selectedTrackIds.delete(id);
+      } else {
+        state.selectedTrackIds.add(id);
+      }
+      state.lastClickedTrackId = id;
+      state.trackSelectionRev++;
+      if (state.selectedTrackIds.has(id)) {
+        selectLibraryTrack(id);
+      } else if (state.selectedTrackIds.size === 1) {
+        const onlyId = Array.from(state.selectedTrackIds)[0];
+        selectLibraryTrack(onlyId);
+      }
+      paintSlice(true);
+      updateTrackSelectBar();
+      return;
+    }
+
+    if (e.shiftKey) {
+      const orderedIds = state.tracks.map((t) => Number(t.id));
+      const anchorId =
+        state.lastClickedTrackId != null
+          ? Number(state.lastClickedTrackId)
+          : state.selectedTrack && typeof state.selectedTrack.id === "number"
+            ? Number(state.selectedTrack.id)
+            : id;
+      const idxA = orderedIds.indexOf(anchorId);
+      const idxB = orderedIds.indexOf(id);
+      if (idxA >= 0 && idxB >= 0) {
+        const lo = Math.min(idxA, idxB);
+        const hi = Math.max(idxA, idxB);
+        state.selectedTrackIds.clear();
+        for (let i = lo; i <= hi; i++) {
+          state.selectedTrackIds.add(orderedIds[i]);
+        }
+      } else {
+        state.selectedTrackIds = new Set([id]);
+      }
+      if (state.lastClickedTrackId == null) {
+        state.lastClickedTrackId = anchorId;
+      }
+      state.trackSelectionRev++;
+      paintSlice(true);
+      updateTrackSelectBar();
+      selectLibraryTrack(id);
+      return;
+    }
+
+    state.selectedTrackIds.clear();
+    state.selectedTrackIds.add(id);
+    state.lastClickedTrackId = id;
+    state.trackSelectionRev++;
+    paintSlice(true);
+    updateTrackSelectBar();
+    selectLibraryTrack(id);
   };
 
-  virtualBound = () => requestAnimationFrame(paintSlice);
+  tbody.oncontextmenu = (e) => {
+    const tr = e.target.closest("tr.track-row[data-track-id]");
+    if (!tr) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const id = Number(tr.dataset.trackId);
+    if (!Number.isFinite(id)) return;
+    let targetIds;
+    if (state.selectedTrackIds.has(id) && state.selectedTrackIds.size > 0) {
+      targetIds = state.tracks
+        .map((t) => Number(t.id))
+        .filter((tid) => state.selectedTrackIds.has(tid));
+    } else {
+      state.selectedTrackIds = new Set([id]);
+      state.lastClickedTrackId = id;
+      state.trackSelectionRev++;
+      paintSlice(true);
+      updateTrackSelectBar();
+      selectLibraryTrack(id);
+      targetIds = [id];
+    }
+    if (!targetIds.length) targetIds = [id];
+    openTrackContextMenu(targetIds, { x: e.clientX, y: e.clientY });
+  };
+
+  repaintTrackTable = () => paintSlice(true);
+  virtualBound = () => requestAnimationFrame(() => paintSlice(false));
   vp.addEventListener("scroll", virtualBound, { passive: true });
   paintSlice();
+
+  if (preserveScroll && prevScroll > 0) {
+    const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+    vp.scrollTop = Math.min(prevScroll, maxScroll);
+    if (vp.scrollTop > 0) {
+      lastRange = "";
+      paintSlice();
+    }
+  } else if (!preserveScroll) {
+    vp.scrollTop = 0;
+  }
 }
 
 /* ==========================================================================
@@ -2320,9 +2807,13 @@ async function selectLibraryTrack(trackId) {
   const res = await api().get_track_detail(trackId);
   if (!res.ok || !res.track) return;
   openInspectorWithTrack(res.track);
-  $$(".track-row").forEach((r) =>
-    r.classList.toggle("selected", Number(r.dataset.trackId) === Number(trackId))
-  );
+  $$(".track-row").forEach((r) => {
+    const rid = Number(r.dataset.trackId);
+    const isSel = rid === Number(trackId);
+    r.classList.toggle("selected", isSel);
+    if (isSel || state.selectedTrackIds.has(rid)) r.setAttribute("aria-selected", "true");
+    else r.removeAttribute("aria-selected");
+  });
 }
 
 function openInspectorWithTrack(track, opts = {}) {
@@ -2337,7 +2828,12 @@ function closeInspector() {
   state.selectedTrack = null;
   $("#app").classList.remove("inspector-open");
   $("#inspector").classList.add("closed");
-  $$(".track-row").forEach((r) => r.classList.remove("selected"));
+  $$(".track-row").forEach((r) => {
+    r.classList.remove("selected");
+    if (!r.classList.contains("multi-selected")) {
+      r.removeAttribute("aria-selected");
+    }
+  });
 }
 
 const CAUTIONARY_NOTE_RE = /\b(partial|limited|below|missing|warning|suspicious|unverified|borderline|reduced|no ultrasonic|no high|low ceiling|low spectral|low-brightness|very low high-to-mid|inactive|inconclusive|dual-mono|limiter|upscale|cut-off|jitter|shelf|mirroring|sub-ceiling|skipped|stationary)\b/i;
@@ -2384,8 +2880,11 @@ function renderInspector(t, opts = {}) {
 
   const seed = `${t.album_artist || t.artist || ""}-${t.album_title || ""}`;
   const md5 = String(t.md5_status || "");
-  const md5Label = md5 === "match" ? "MD5 ✓" : (md5 === "mismatch" ? "MD5 ✕" : (md5 || "—"));
   const md5Col = md5 === "match" ? "var(--ok)" : (md5 === "mismatch" ? "var(--bad)" : "var(--text-secondary)");
+  const originLabel = originAxisLabel(t);
+  const integrityLabel = integrityAxisLabel(md5);
+  const caveatText = integrityOriginCaveat(t);
+  const caveatHighlight = isMd5OkWithOriginFlag(t);
   const arObj = t.accuraterip;
   const arLabel = arObj && arObj.aplica
     ? `v1 ${arObj.v1 || "—"} / v2 ${arObj.v2 || "—"}`
@@ -2405,16 +2904,19 @@ function renderInspector(t, opts = {}) {
     </div>
 
     <div class="verdict-card">
+      <div class="verdict-axis-kicker">Origin Analysis</div>
       <div class="verdict-row">
         <span class="verdict-word" style="color:${verdictColor}">${esc(String(t.verdict || "INDETERMINATE").toUpperCase())}</span>
         <span class="verdict-score">${(cls !== "neutral" && t.score != null) ? `${Math.round(Number(t.score))}<small> /100</small>` : "—"}</span>
       </div>
+      <div class="verdict-axis-sub">${esc(originLabel)}</div>
       <div class="specs-grid">
         <div><span class="spec-k">Depth</span><span class="spec-v">${t.bit_depth ? `${t.bit_depth}-bit` : "—"}</span></div>
         <div><span class="spec-k">Rate</span><span class="spec-v">${esc(formatRateFull(t.sample_rate))}</span></div>
         <div><span class="spec-k"><span class="tech-term" data-tip="${esc(TECH_GLOSSARY.DR)}">DR</span></span><span class="spec-v">${t.dr != null ? `DR ${Math.round(Number(t.dr))}` : "—"}</span></div>
-        <div><span class="spec-k">Integrity</span><span class="spec-v" style="color:${md5Col}">${esc(md5Label)}</span></div>
+        <div class="spec-cell-integrity"><span class="spec-k">Stream Integrity (MD5)</span><span class="spec-v" style="color:${md5Col}">${esc(integrityLabel)}</span></div>
       </div>
+      <div class="axis-note${caveatHighlight ? " highlight" : ""}">${esc(caveatText)}</div>
     </div>
 
     <div class="spec-section">
@@ -3123,6 +3625,7 @@ window.__flacOnNativeDrop = async (paths) => {
    NAVIGATION, ACTIONS, COMMAND PALETTE & KEYBOARD SHORTCUTS
    ========================================================================== */
 function navigateView(viewName) {
+  clearTrackSelection({ repaint: false });
   state.view = viewName;
   state.smartFilter = null;
   state.rootFilter = null;
@@ -3397,6 +3900,7 @@ function mapAlbumsToCmd(albums) {
     label: `${a.artist} — ${a.title}`,
     meta: formatAlbumFormat(a.bit_depth, a.sample_rate),
     run: () => {
+      clearTrackSelection({ repaint: false });
       state.view = "album_detail";
       state.albumId = a.id;
       state.smartFilter = null;
@@ -3457,6 +3961,7 @@ function bindStaticEvents() {
   });
   $$(".nav-item[data-smart]").forEach((btn) => {
     btn.onclick = () => {
+      clearTrackSelection({ repaint: false });
       state.view = "tracks";
       state.smartFilter = btn.dataset.smart;
       state.rootFilter = null;
@@ -3471,6 +3976,7 @@ function bindStaticEvents() {
   $("#btn-add-folder").onclick = triggerAddLibraryFolder;
 
   $("#btn-back").onclick = () => {
+    clearTrackSelection({ repaint: false });
     state.view = "albums";
     state.albumId = null;
     state.pill = "all";
@@ -3480,6 +3986,7 @@ function bindStaticEvents() {
 
   $$("#filter-pills .seg-btn").forEach((b) => {
     b.onclick = () => {
+      clearTrackSelection({ repaint: false });
       state.pill = b.dataset.pill;
       updatePillUI();
       refreshCurrentView();
@@ -3545,6 +4052,16 @@ function bindStaticEvents() {
     if (selected.length) openRemoveAlbumsModal(selected);
   };
   $("#btn-sel-albums-done").onclick = () => exitAlbumSelectMode();
+
+  // Multi-select tracks action bar bindings
+  $("#btn-sel-tracks-all").onclick = () => selectAllVisibleTracks();
+  $("#btn-sel-tracks-none").onclick = () => clearTrackSelection();
+  $("#btn-sel-tracks-review").onclick = async () => {
+    await applyTracksReviewed(Array.from(state.selectedTrackIds), true, null);
+  };
+  $("#btn-sel-tracks-unreview").onclick = async () => {
+    await applyTracksReviewed(Array.from(state.selectedTrackIds), false, null);
+  };
 
   // Scan Activity modal bindings
   $("#btn-scan-activity").onclick = (e) => {
@@ -3677,7 +4194,10 @@ function bindStaticEvents() {
   $("#search-input").addEventListener("input", (e) => {
     state.search = e.target.value;
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => refreshCurrentView(), 110);
+    searchTimer = setTimeout(() => {
+      clearTrackSelection({ repaint: false });
+      refreshCurrentView();
+    }, 110);
   });
 
   $("#btn-theme").onclick = toggleTheme;
@@ -3728,14 +4248,7 @@ function bindStaticEvents() {
   $("#btn-mark-reviewed").onclick = async () => {
     const t = state.selectedTrack;
     if (!t || typeof t.id !== "number" || !api()) return;
-    const res = await api().set_track_reviewed(t.id, !t.reviewed, t.reviewed_note || "");
-    if (res.ok) {
-      state.counts = res.counts || state.counts;
-      state.selectedTrack = { ...t, ...res.track };
-      renderInspector(state.selectedTrack);
-      await refreshCurrentView();
-      showToast(state.selectedTrack.reviewed ? `Marked "${t.title}" as reviewed` : `Restored "${t.title}" to Needs Review`);
-    }
+    await applyTracksReviewed([t.id], !t.reviewed, t.reviewed_note || "");
   };
 
   $("#btn-pdf").onclick = async () => {
@@ -3832,14 +4345,31 @@ function bindStaticEvents() {
     if (!e.target.closest("#album-ctx-menu") && !e.target.closest("[data-album-menu]")) {
       closeAlbumContextMenu();
     }
+    if (!e.target.closest("#track-ctx-menu")) {
+      closeTrackContextMenu();
+    }
+    if (
+      isTrackTableView() &&
+      state.selectedTrackIds.size > 1 &&
+      !e.target.closest(".track-row") &&
+      !e.target.closest("#tracks-select-bar") &&
+      !e.target.closest("#track-ctx-menu") &&
+      !e.target.closest("#inspector") &&
+      !e.target.closest(".modal-backdrop.open") &&
+      !e.target.closest(".popover-menu:not([hidden])")
+    ) {
+      collapseTrackSelectionToActive();
+    }
   });
   window.addEventListener("resize", () => {
     closeAlbumContextMenu();
+    closeTrackContextMenu();
     closeExportPopover();
     closeAlbumPdfPopover();
   });
   $("#viewport").addEventListener("scroll", () => {
     closeAlbumContextMenu();
+    closeTrackContextMenu();
     closeAlbumPdfPopover();
   }, { passive: true });
 
@@ -3910,7 +4440,8 @@ function bindStaticEvents() {
       return;
     }
     if (e.key === "Escape") {
-      if (!$("#album-ctx-menu").hidden) closeAlbumContextMenu();
+      if ($("#track-ctx-menu") && !$("#track-ctx-menu").hidden) closeTrackContextMenu();
+      else if (!$("#album-ctx-menu").hidden) closeAlbumContextMenu();
       else if ($("#alb-pdf-popover") && !$("#alb-pdf-popover").hidden) closeAlbumPdfPopover();
       else if (!$("#export-popover").hidden) closeExportPopover();
       else if ($("#remove-album-modal").classList.contains("open")) closeRemoveAlbumModal();
@@ -3920,7 +4451,11 @@ function bindStaticEvents() {
       else if ($("#add-root-modal").classList.contains("open")) closeAddRootModal();
       else if ($("#settings-modal").classList.contains("open")) closeSettings();
       else if (state.albumSelectMode) exitAlbumSelectMode();
-      else if (state.selectedTrack) closeInspector();
+      else if (isTrackTableView() && state.selectedTrackIds.size > 1) collapseTrackSelectionToActive();
+      else if (state.selectedTrack) {
+        closeInspector();
+        if (isTrackTableView() && state.selectedTrackIds.size > 0) clearTrackSelection();
+      }
       return;
     }
     if (e.altKey && e.key === "ArrowLeft") {
@@ -3952,7 +4487,15 @@ function bindStaticEvents() {
       const nextIdx = curIdx < 0
         ? 0
         : Math.max(0, Math.min(state.tracks.length - 1, curIdx + (e.key === "ArrowDown" ? 1 : -1)));
-      selectLibraryTrack(state.tracks[nextIdx].id);
+      const nextId = Number(state.tracks[nextIdx].id);
+      if (state.selectedTrackIds.size <= 1) {
+        state.selectedTrackIds = new Set([nextId]);
+        state.lastClickedTrackId = nextId;
+        state.trackSelectionRev++;
+        if (typeof repaintTrackTable === "function") repaintTrackTable();
+        updateTrackSelectBar();
+      }
+      selectLibraryTrack(nextId);
     }
   });
 
