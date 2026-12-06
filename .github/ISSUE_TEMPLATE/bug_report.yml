@@ -17,8 +17,8 @@ body:
     id: version
     attributes:
       label: Version
-      description: Output of `FLAC_Verifier.exe --version` (or `python main.py --version`).
-      placeholder: FLAC VERIFIER 1.0.0
+      description: App & engine version (shown in Settings or `flac-verifier-rs --version`).
+      placeholder: FLAC VERIFIER 4.2.1 (Engine 17.6)
     validations:
       required: true
 
@@ -27,11 +27,13 @@ body:
     attributes:
       label: How are you running it?
       options:
-        - The packaged Windows executable (release ZIP)
-        - From source (`python main.py`)
-        - The command line (`--cli`)
-        - The engine directly (`flac_motor.exe` or `motor_flac.py`)
-        - As a library, from my own code
+        - Windows Desktop (installer or portable ZIP)
+        - macOS Universal Desktop (.dmg)
+        - Linux Desktop (AppImage, .deb, or Arch AUR `flac-verifier-bin`)
+        - Standalone CLI (`flac-verifier-rs`)
+        - Web app (WASM SIMD128 in browser)
+        - Built from source (`cargo build`)
+        - As a Rust library (`flac-verifier-core`)
     validations:
       required: true
 
@@ -39,7 +41,7 @@ body:
     id: os
     attributes:
       label: Operating system
-      placeholder: Windows 11 24H2, Python 3.10.11
+      placeholder: Windows 11 24H2 / macOS 15 (Apple Silicon) / Arch or Ubuntu 24.04
     validations:
       required: true
 
@@ -47,7 +49,7 @@ body:
     id: command
     attributes:
       label: Command or steps that trigger it
-      placeholder: FLAC_Verifier.exe --gui, then Analyze on an album of 96/24 files
+      placeholder: Desktop Library scan / Quick Drop, or `flac-verifier-rs --path album/ --mode full`
     validations:
       required: true
 
@@ -97,7 +99,6 @@ body:
         - label: I know the tool never writes to the audio files; it only reads them.
           required: false
         - label: |
-            If Windows antivirus flagged the executable, I read the antivirus section
-            of the README first (it is a false positive: unsigned PyInstaller builds
-            trigger it).
+            If Windows SmartScreen or macOS Gatekeeper warned about the unsigned FOSS
+            build, I read the platform notes in the README first.
           required: false

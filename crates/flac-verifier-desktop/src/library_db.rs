@@ -15,7 +15,9 @@ use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use flac_verifier_core::bits::round_half_even;
-use flac_verifier_core::flac_io::{normalize_album_tag, read_flac_vorbis_tags};
+use flac_verifier_core::flac_io::{
+    normalize_album_tag, read_flac_vorbis_tags, FlacHeaderMetadataBundle, FlacVorbisTags,
+};
 use flac_verifier_core::report_pdf::{format_export_path, PathPrivacyOptions};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, Row};
 use serde_json::{json, Map, Value};
@@ -503,11 +505,9 @@ impl LibraryDb {
     pub fn touch_root_scanned(&self, root_id: i64) -> Result<(), String> {
         let now = utc_now_iso();
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        conn.execute(
-            "UPDATE library_roots SET last_scanned_at = ?1 WHERE id = ?2",
-            params![now, root_id],
-        )
-        .map_err(|e| e.to_string())?;
+        conn.prepare_cached("UPDATE library_roots SET last_scanned_at = ?1 WHERE id = ?2")
+            .and_then(|mut st| st.execute(params![now, root_id]))
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -526,7 +526,7 @@ impl LibraryDb {
                 LEFT JOIN albums a ON a.root_id = r.id
                 GROUP BY r.id
                 ORDER BY r.added_at ASC, r.id ASC";
-            let Ok(mut stmt) = conn.prepare(sql) else {
+            let Ok(mut stmt) = conn.prepare_cached(sql) else {
                 return Vec::new();
             };
             stmt.query_map([], |r| {
@@ -708,6 +708,38 @@ impl LibraryDb {
     where
         F: FnMut(&[String], bool) -> Option<String>,
     {
+        self.upsert_folder_results_with_bundles(
+            folder_path,
+            results,
+            engine_version,
+            root_id,
+            prune_missing,
+            read_tags,
+            None,
+            None,
+            |group_paths, _group_indices, allow_sidecar| cover_provider(group_paths, allow_sidecar),
+        )
+    }
+
+    /// Single-open variant of `upsert_folder_results` that consumes pre-parsed
+    /// `FlacHeaderMetadataBundle`s and pre-persisted `.specz` cache paths directly
+    /// without re-opening FLAC files on disk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_folder_results_with_bundles<F>(
+        &self,
+        folder_path: &str,
+        results: &[Value],
+        engine_version: &str,
+        root_id: Option<i64>,
+        prune_missing: bool,
+        read_tags: bool,
+        bundles: Option<&[Option<FlacHeaderMetadataBundle>]>,
+        spec_cache_paths: Option<&[Option<String>]>,
+        mut cover_provider: F,
+    ) -> Result<Vec<Value>, String>
+    where
+        F: FnMut(&[String], &[usize], bool) -> Option<String>,
+    {
         if results.is_empty() {
             return Ok(Vec::new());
         }
@@ -720,7 +752,7 @@ impl LibraryDb {
         let mut stats_by_key: HashMap<String, (i64, f64)> = HashMap::new();
         let mut resolved_paths: Vec<(String, String)> = Vec::with_capacity(results.len());
 
-        for item in results {
+        for (idx, item) in results.iter().enumerate() {
             let raw_path = item
                 .get("ruta")
                 .and_then(|v| v.as_str())
@@ -735,8 +767,15 @@ impl LibraryDb {
                 });
             let fpath = normalize_path(&raw_path);
             let tkey = path_key(&fpath);
-            let mut tag = if read_tags && Path::new(&fpath).is_file() {
-                read_flac_tags(&fpath)
+            let pre_bundle = bundles.and_then(|b| b.get(idx)).and_then(|opt| opt.as_ref());
+            let mut tag = if read_tags {
+                if let Some(bundle) = pre_bundle {
+                    track_display_tags_from_vorbis(&bundle.tags, &fpath, &folder_norm)
+                } else if Path::new(&fpath).is_file() {
+                    read_flac_tags(&fpath)
+                } else {
+                    fallback_tags_from_path(&fpath, &folder_norm)
+                }
             } else {
                 fallback_tags_from_path(&fpath, &folder_norm)
             };
@@ -889,7 +928,7 @@ impl LibraryDb {
 
             let inferred_year = mode_non_empty(&years).unwrap_or_default();
             let coherence_summary = summarize_album_coherence_refs(&group_result_refs);
-            let group_cover = cover_provider(&group_paths, !is_split);
+            let group_cover = cover_provider(&group_paths, &idxs, !is_split);
 
             prepared_groups.push(PreparedGroup {
                 album_key: akey,
@@ -1101,11 +1140,18 @@ impl LibraryDb {
                         let primary_finding =
                             derive_primary_finding(item, &finding_codes, &verdict, verdict_class);
                         let evidence_items = build_evidence_items(item);
-                        let spec_cache = spectrum
-                            .and_then(|s| s.get("espectrograma"))
-                            .and_then(|v| v.as_str())
+                        let spec_cache = spec_cache_paths
+                            .and_then(|list| list.get(idx))
+                            .and_then(|opt| opt.as_deref())
                             .filter(|s| !s.is_empty())
-                            .map(str::to_string);
+                            .map(str::to_string)
+                            .or_else(|| {
+                                spectrum
+                                    .and_then(|s| s.get("espectrograma"))
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            });
 
                         let (reviewed, reviewed_note, reviewed_at) =
                             if verdict == "GENUINE LOSSLESS" {
@@ -1223,13 +1269,13 @@ impl LibraryDb {
             } else if is_split {
                 // Even during non-pruning Quick Drop promotion, clean up any empty legacy
                 // single-row album whose tracks all migrated into split `::album:*` rows.
-                conn.execute(
+                conn.prepare_cached(
                     "DELETE FROM albums
                      WHERE folder_key = ?1
                        AND album_key = ?1
                        AND NOT EXISTS (SELECT 1 FROM tracks t WHERE t.album_id = albums.id)",
-                    params![fkey],
-                )?;
+                )?
+                .execute(params![fkey])?;
             }
 
             Ok(album_vals)
@@ -1257,12 +1303,50 @@ impl LibraryDb {
         let Ok(conn) = self.conn.lock() else {
             return false;
         };
-        conn.execute(
-            "UPDATE tracks SET spec_cache_path = ?1 WHERE id = ?2",
-            params![clean, track_id],
-        )
-        .map(|n| n > 0)
-        .unwrap_or(false)
+        conn.prepare_cached("UPDATE tracks SET spec_cache_path = ?1 WHERE id = ?2")
+            .and_then(|mut st| st.execute(params![clean, track_id]))
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    /// Batch-updates `spec_cache_path` for multiple tracks inside a single SQLite
+    /// WAL transaction using a cached prepared statement.
+    pub fn batch_update_track_spec_cache(&self, updates: &[(i64, String)]) -> usize {
+        if updates.is_empty() {
+            return 0;
+        }
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
+            return 0;
+        }
+        let res = (|| -> Result<usize, rusqlite::Error> {
+            let mut stmt =
+                conn.prepare_cached("UPDATE tracks SET spec_cache_path = ?1 WHERE id = ?2")?;
+            let mut updated = 0usize;
+            for (tid, path) in updates {
+                let clean = normalize_path(path);
+                if clean.is_empty() {
+                    continue;
+                }
+                updated += stmt.execute(params![clean, tid])?;
+            }
+            Ok(updated)
+        })();
+        match res {
+            Ok(count) => {
+                if conn.execute_batch("COMMIT").is_err() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return 0;
+                }
+                count
+            }
+            Err(_) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                0
+            }
+        }
     }
 
     /// Returns stored track records (with parsed `raw_result` JSON) for an album
@@ -1276,7 +1360,7 @@ impl LibraryDb {
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
         };
-        let Ok(mut stmt) = conn.prepare(
+        let Ok(mut stmt) = conn.prepare_cached(
             "SELECT id, file_path, spec_cache_path, file_size, file_mtime, raw_result_json
              FROM tracks
              WHERE album_id = ?1
@@ -1324,38 +1408,35 @@ impl LibraryDb {
         conn.execute_batch("BEGIN IMMEDIATE").ok()?;
         let res = (|| -> Result<Option<Value>, rusqlite::Error> {
             let aid: Option<i64> = conn
-                .query_row(
-                    "SELECT album_id FROM tracks WHERE id = ?1",
-                    params![track_id],
-                    |r| r.get(0),
-                )
+                .prepare_cached("SELECT album_id FROM tracks WHERE id = ?1")?
+                .query_row(params![track_id], |r| r.get(0))
                 .ok();
             let Some(album_id) = aid else {
                 return Ok(None);
             };
-            conn.execute(
+            conn.prepare_cached(
                 "UPDATE tracks SET reviewed = ?1, reviewed_note = ?2, reviewed_at = ?3 WHERE id = ?4",
-                params![if reviewed { 1i64 } else { 0i64 }, note.trim(), now, track_id],
-            )?;
+            )?
+            .execute(params![if reviewed { 1i64 } else { 0i64 }, note.trim(), now, track_id])?;
             let _ = recompute_album_aggregates_locked(&conn, album_id)?;
-            let tr = conn.query_row(
-                "SELECT
-                    t.id, t.album_id, t.file_path, t.file_key, t.filename,
-                    t.track_number, t.disc_number, t.title, t.artist,
-                    t.file_size, t.file_mtime, t.engine_version, t.verdict,
-                    t.verdict_class, t.score, t.bit_depth, t.sample_rate, t.dr,
-                    t.ceiling_hz, t.md5_status, t.accuraterip_json,
-                    t.primary_finding, t.finding_codes_json, t.smart_tags_json,
-                    t.evidence_json, t.spec_cache_path, t.reviewed,
-                    t.reviewed_note, t.reviewed_at, t.updated_at,
-                    a.title, a.artist, a.year, a.cover_hash, a.coherence_summary,
-                    NULL
-                 FROM tracks t
-                 JOIN albums a ON a.id = t.album_id
-                 WHERE t.id = ?1",
-                params![track_id],
-                |r| row_to_track_json(r, false),
-            )?;
+            let tr = conn
+                .prepare_cached(
+                    "SELECT
+                        t.id, t.album_id, t.file_path, t.file_key, t.filename,
+                        t.track_number, t.disc_number, t.title, t.artist,
+                        t.file_size, t.file_mtime, t.engine_version, t.verdict,
+                        t.verdict_class, t.score, t.bit_depth, t.sample_rate, t.dr,
+                        t.ceiling_hz, t.md5_status, t.accuraterip_json,
+                        t.primary_finding, t.finding_codes_json, t.smart_tags_json,
+                        t.evidence_json, t.spec_cache_path, t.reviewed,
+                        t.reviewed_note, t.reviewed_at, t.updated_at,
+                        a.title, a.artist, a.year, a.cover_hash, a.coherence_summary,
+                        NULL
+                     FROM tracks t
+                     JOIN albums a ON a.id = t.album_id
+                     WHERE t.id = ?1",
+                )?
+                .query_row(params![track_id], |r| row_to_track_json(r, false))?;
             Ok(Some(tr))
         })();
         match res {
@@ -1380,17 +1461,20 @@ impl LibraryDb {
             return json!({"total_outdated": 0, "flagged_outdated": 0, "versions": []});
         };
         let (total_out, flagged_out) = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT
                     COUNT(*),
                     COALESCE(SUM(CASE WHEN flagged_count > 0 OR suspicious_count > 0 THEN 1 ELSE 0 END), 0)
                  FROM albums WHERE engine_version != ?1",
-                params![current_engine_version],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
             )
+            .and_then(|mut st| {
+                st.query_row(params![current_engine_version], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
+            })
             .unwrap_or((0, 0));
         let versions: Vec<String> = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT DISTINCT engine_version FROM albums
                  WHERE engine_version != '' AND engine_version != ?1
                  ORDER BY engine_version ASC",
@@ -1432,7 +1516,7 @@ impl LibraryDb {
              WHERE {where_sql}
              ORDER BY a.flagged_count DESC, a.title COLLATE NOCASE ASC"
         );
-        conn.prepare(&sql)
+        conn.prepare_cached(&sql)
             .and_then(|mut st| {
                 let rows = st.query_map(params![current_engine_version], row_to_album_json)?;
                 Ok(rows.flatten().collect())
@@ -1660,7 +1744,8 @@ impl LibraryDb {
              JOIN albums a ON a.id = t.album_id
              WHERE t.id = ?1"
         };
-        conn.query_row(sql, params![track_id], |r| row_to_track_json(r, include_raw))
+        conn.prepare_cached(sql)
+            .and_then(|mut st| st.query_row(params![track_id], |r| row_to_track_json(r, include_raw)))
             .ok()
     }
 
@@ -1870,7 +1955,7 @@ impl LibraryDb {
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
         };
-        conn.prepare(
+        conn.prepare_cached(
             "SELECT DISTINCT folder_path FROM albums
              WHERE root_id IS NULL AND TRIM(folder_path) != ''
              ORDER BY folder_path ASC",
@@ -2021,12 +2106,14 @@ impl LibraryDb {
         let summary_str = serde_json::to_string(summary).unwrap_or_else(|_| "{}".into());
 
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO recent_quick_drops(
                 path, path_key, label, track_count, flagged_count,
                 engine_version, scanned_at, summary_json
              ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
+        )
+        .and_then(|mut st| {
+            st.execute(params![
                 norm,
                 key,
                 display,
@@ -2035,8 +2122,8 @@ impl LibraryDb {
                 engine_version,
                 now,
                 summary_str
-            ],
-        )
+            ])
+        })
         .map_err(|e| e.to_string())?;
         let id = conn.last_insert_rowid();
         Ok(json!({
@@ -2056,7 +2143,7 @@ impl LibraryDb {
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
         };
-        conn.prepare(
+        conn.prepare_cached(
             "SELECT id, path, path_key, label, track_count, flagged_count,
                     engine_version, scanned_at, summary_json
              FROM recent_quick_drops
@@ -2087,10 +2174,8 @@ impl LibraryDb {
     pub fn remove_recent_quick_drop(&self, drop_id: i64) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let deleted = conn
-            .execute(
-                "DELETE FROM recent_quick_drops WHERE id = ?1",
-                params![drop_id],
-            )
+            .prepare_cached("DELETE FROM recent_quick_drops WHERE id = ?1")
+            .and_then(|mut st| st.execute(params![drop_id]))
             .map_err(|e| e.to_string())?;
         Ok(deleted > 0)
     }
@@ -2107,7 +2192,7 @@ impl LibraryDb {
         let Ok(conn) = self.conn.lock() else {
             return HashSet::new();
         };
-        conn.prepare(
+        conn.prepare_cached(
             "SELECT DISTINCT cover_hash FROM albums WHERE cover_hash IS NOT NULL AND cover_hash != ''",
         )
         .and_then(|mut st| {
@@ -2132,7 +2217,7 @@ impl LibraryDb {
         };
 
         let exact = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT 1 FROM tracks WHERE file_key = ?1
                  UNION ALL
                  SELECT 1 FROM albums WHERE folder_key = ?1
@@ -2141,16 +2226,15 @@ impl LibraryDb {
                  UNION ALL
                  SELECT 1 FROM recent_quick_drops WHERE path_key = ?1
                  LIMIT 1",
-                params![key],
-                |r| r.get::<_, i64>(0),
             )
+            .and_then(|mut st| st.query_row(params![key], |r| r.get::<_, i64>(0)))
             .is_ok();
         if exact {
             return true;
         }
 
         let check_under_table = |sql: &str| -> bool {
-            let Ok(mut stmt) = conn.prepare(sql) else {
+            let Ok(mut stmt) = conn.prepare_cached(sql) else {
                 return false;
             };
             let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
@@ -2450,7 +2534,8 @@ fn row_to_track_json(r: &Row<'_>, include_raw: bool) -> Result<Value, rusqlite::
 }
 
 fn file_size_mtime(path: &str) -> Option<(i64, f64)> {
-    let meta = fs::metadata(path).ok()?;
+    let fs_path = flac_verifier_core::flac_io::normalize_path_fs(Path::new(path));
+    let meta = fs::metadata(&fs_path).ok()?;
     let size = meta.len() as i64;
     let mtime = meta
         .modified()
@@ -2640,28 +2725,26 @@ fn fallback_tags_from_path(file_path: &str, folder_norm: &str) -> TrackDisplayTa
     }
 }
 
-pub fn read_flac_tags(file_path: &str) -> TrackDisplayTags {
-    let folder_norm = parent_dir_of(file_path);
-    let mut info = fallback_tags_from_path(file_path, &folder_norm);
-    let fname = basename_of(file_path);
-    let Some(tags) = read_flac_vorbis_tags(Path::new(file_path)) else {
-        return info;
-    };
+fn apply_vorbis_tags(
+    mut info: TrackDisplayTags,
+    tags: &FlacVorbisTags,
+    fname: &str,
+) -> TrackDisplayTags {
     if !tags.title.is_empty() {
-        info.title = tags.title;
+        info.title = tags.title.clone();
     }
     if !tags.artist.is_empty() {
-        info.artist = tags.artist;
+        info.artist = tags.artist.clone();
     }
     if !tags.album_artist.is_empty() {
-        info.album_artist = tags.album_artist;
+        info.album_artist = tags.album_artist.clone();
     }
     if !tags.album.is_empty() {
-        info.album = tags.album;
+        info.album = tags.album.clone();
         info.has_explicit_album_tag = true;
     }
     info.year = parse_year(&tags.date);
-    info.track_number = parse_track_number(&tags.track_number, &fname);
+    info.track_number = parse_track_number(&tags.track_number, fname);
     if !tags.disc_number.is_empty() {
         let head = tags.disc_number.split('/').next().unwrap_or("").trim();
         if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) {
@@ -2675,6 +2758,26 @@ pub fn read_flac_tags(file_path: &str) -> TrackDisplayTags {
         }
     }
     info
+}
+
+pub fn track_display_tags_from_vorbis(
+    tags: &FlacVorbisTags,
+    file_path: &str,
+    folder_norm: &str,
+) -> TrackDisplayTags {
+    let fname = basename_of(file_path);
+    let base = fallback_tags_from_path(file_path, folder_norm);
+    apply_vorbis_tags(base, tags, &fname)
+}
+
+pub fn read_flac_tags(file_path: &str) -> TrackDisplayTags {
+    let folder_norm = parent_dir_of(file_path);
+    let info = fallback_tags_from_path(file_path, &folder_norm);
+    let fname = basename_of(file_path);
+    let Some(tags) = read_flac_vorbis_tags(Path::new(file_path)) else {
+        return info;
+    };
+    apply_vorbis_tags(info, &tags, &fname)
 }
 
 // ─── Verdict / finding / tag classification (1:1 with `library_db.py`) ────────
@@ -3540,6 +3643,133 @@ mod tests {
         assert_eq!(unknown_total, 0);
         assert!(unknown_page.is_empty());
         assert_eq!(unknown_pills, pills);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_open_bundle_tags_parity_and_batch_spec_cache_update() {
+        use flac_verifier_core::flac_io::{FlacHeaderMetadataBundle, ParsedFlacHeader};
+
+        let dir = std::env::temp_dir().join(format!(
+            "flac_verifier_db_bundles_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let alb_dir = dir.join("Artist - SingleOpen");
+        fs::create_dir_all(&alb_dir).unwrap();
+        let db = LibraryDb::open(dir.join("library.db").to_str()).expect("open db");
+
+        let vorbis = FlacVorbisTags {
+            title: "Opening Movement".into(),
+            artist: "Test Ensemble".into(),
+            album_artist: "Test Ensemble".into(),
+            album: "Single Open Suite".into(),
+            date: "2024-05-01".into(),
+            track_number: "1/2".into(),
+            disc_number: "2/2".into(),
+        };
+        let t1 = alb_dir.join("01 - ignored.flac");
+        let t2 = alb_dir.join("02 - Fallback.flac");
+        let tags1 = track_display_tags_from_vorbis(
+            &vorbis,
+            &t1.to_string_lossy(),
+            &alb_dir.to_string_lossy(),
+        );
+        assert_eq!(tags1.title, "Opening Movement");
+        assert_eq!(tags1.album, "Single Open Suite");
+        assert!(tags1.has_explicit_album_tag);
+        assert_eq!(tags1.year, "2024");
+        assert_eq!(tags1.track_number, "01");
+        assert_eq!(tags1.disc_number, "02");
+
+        let bundle1 = FlacHeaderMetadataBundle {
+            header: ParsedFlacHeader {
+                sample_rate: 96000,
+                channels: 2,
+                bits_per_sample: 24,
+                total_samples: 96000,
+                md5_bytes: [0u8; 16],
+                vendor: None,
+                album_tag: Some("Single Open Suite".into()),
+                audio_data_offset: 42,
+            },
+            tags: vorbis,
+            first_picture: None,
+        };
+        let results = vec![
+            json!({
+                "archivo": "01 - ignored.flac",
+                "ruta": t1.to_string_lossy(),
+                "veredicto": "GENUINE LOSSLESS",
+                "score": 0.98,
+                "meta": {"sample_rate": 96000, "bits_per_sample": 24},
+                "md5": {"estado": "match"},
+                "esp": {"techo_hz": 44000.0},
+                "problemas": [],
+                "notes": [],
+            }),
+            json!({
+                "archivo": "02 - Fallback.flac",
+                "ruta": t2.to_string_lossy(),
+                "veredicto": "GENUINE LOSSLESS",
+                "score": 0.97,
+                "meta": {"sample_rate": 96000, "bits_per_sample": 24},
+                "md5": {"estado": "match"},
+                "esp": {"techo_hz": 44000.0},
+                "problemas": [],
+                "notes": [],
+            }),
+        ];
+        let bundles = vec![Some(bundle1), None];
+        let spec_paths = vec![Some(dir.join("specs/t1.specz").to_string_lossy().into_owned()), None];
+
+        let albs = db
+            .upsert_folder_results_with_bundles(
+                &alb_dir.to_string_lossy(),
+                &results,
+                "17.6",
+                None,
+                true,
+                true,
+                Some(&bundles),
+                Some(&spec_paths),
+                |_paths, _idxs, _sidecar| Some("0123456789abcdef".into()),
+            )
+            .expect("upsert with bundles");
+        assert_eq!(albs.len(), 1);
+        assert_eq!(albs[0]["title"], "Single Open Suite");
+        assert_eq!(albs[0]["artist"], "Test Ensemble");
+        assert_eq!(albs[0]["year"], "2024");
+
+        let rows = db.get_album_raw_results(albs[0]["id"].as_i64().unwrap());
+        assert_eq!(rows.len(), 2);
+        // Track 2 has disc_number="" -> COALESCE(...,1) sorts before disc 2 ("02")
+        let t1_row = rows.iter().find(|r| r.1.ends_with("01 - ignored.flac")).unwrap();
+        let t2_row = rows.iter().find(|r| r.1.ends_with("02 - Fallback.flac")).unwrap();
+        assert!(t1_row.2.as_deref().unwrap().ends_with("t1.specz"));
+        assert!(t2_row.2.is_none());
+
+        let updated = db.batch_update_track_spec_cache(&[(
+            t2_row.0,
+            dir.join("specs/t2.specz").to_string_lossy().into_owned(),
+        )]);
+        assert_eq!(updated, 1);
+        let t2_after = db.get_track(t2_row.0, false).unwrap();
+        assert!(t2_after["spec_cache_path"].as_str().unwrap().ends_with("t2.specz"));
+
+        let csv_path = dir.join("export.csv");
+        assert_eq!(
+            db.export_tracks_csv(&csv_path.to_string_lossy(), &TrackQuery::default())
+                .unwrap(),
+            2
+        );
+        assert!(csv_path.is_file());
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);

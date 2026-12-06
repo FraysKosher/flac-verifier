@@ -26,8 +26,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde_json::{json, Map, Value};
 
 use crate::bits::round_half_even;
-use crate::fft::{Complex32, Dct4Plan, Dct4Scratch, RealFftPlan, RealFftScratch};
-use crate::pillars::{decimate_int_f32, kaiser_window_f64, robust_z_peak, sinc_norm};
+use crate::fft::{
+    cached_dct4_plan, cached_rfft_plan, Complex32, Dct4Batch8Scratch, Dct4Plan, Dct4Scratch,
+    RealFftPlan, RealFftScratch,
+};
+use crate::pillars::{decimate_int_f32, dot_f32, kaiser_window_f64, robust_z_peak, sinc_norm};
 use crate::spectral::{median_f64, percentile_linear, SelectedBlock};
 
 const FAM_MDCT_1024: &str = "MDCT-1024 (Vorbis/AAC)";
@@ -56,29 +59,29 @@ impl Mdct1024Win {
 
 // ─── CACHED WINDOWS, PLANS & FILTERBANKS ─────────────────────────────────────
 
-fn dct4_plan_1024() -> &'static Dct4Plan {
-    static P: OnceLock<Dct4Plan> = OnceLock::new();
-    P.get_or_init(|| Dct4Plan::new(1024))
+fn dct4_plan_1024() -> &'static Arc<Dct4Plan> {
+    static P: OnceLock<Arc<Dct4Plan>> = OnceLock::new();
+    P.get_or_init(|| cached_dct4_plan(1024))
 }
 
-fn dct4_plan_2048() -> &'static Dct4Plan {
-    static P: OnceLock<Dct4Plan> = OnceLock::new();
-    P.get_or_init(|| Dct4Plan::new(2048))
+fn dct4_plan_2048() -> &'static Arc<Dct4Plan> {
+    static P: OnceLock<Arc<Dct4Plan>> = OnceLock::new();
+    P.get_or_init(|| cached_dct4_plan(2048))
 }
 
-fn dct4_plan_256() -> &'static Dct4Plan {
-    static P: OnceLock<Dct4Plan> = OnceLock::new();
-    P.get_or_init(|| Dct4Plan::new(256))
+fn dct4_plan_256() -> &'static Arc<Dct4Plan> {
+    static P: OnceLock<Arc<Dct4Plan>> = OnceLock::new();
+    P.get_or_init(|| cached_dct4_plan(256))
 }
 
-fn dct4_plan_960() -> &'static Dct4Plan {
-    static P: OnceLock<Dct4Plan> = OnceLock::new();
-    P.get_or_init(|| Dct4Plan::new(960))
+fn dct4_plan_960() -> &'static Arc<Dct4Plan> {
+    static P: OnceLock<Arc<Dct4Plan>> = OnceLock::new();
+    P.get_or_init(|| cached_dct4_plan(960))
 }
 
-fn rfft_plan_32768() -> &'static RealFftPlan {
-    static P: OnceLock<RealFftPlan> = OnceLock::new();
-    P.get_or_init(|| RealFftPlan::new(32_768))
+fn rfft_plan_32768() -> &'static Arc<RealFftPlan> {
+    static P: OnceLock<Arc<RealFftPlan>> = OnceLock::new();
+    P.get_or_init(|| cached_rfft_plan(32_768))
 }
 
 fn vorbis_2048() -> &'static [f32] {
@@ -186,7 +189,7 @@ fn mdct36_basis_t() -> &'static [[f32; 36]; 18] {
         let win36: Vec<f32> = (0..36)
             .map(|n| (PI / 36.0 * ((n as f64) + 0.5)).sin() as f32)
             .collect();
-        let plan = Dct4Plan::new(18);
+        let plan = cached_dct4_plan(18);
         let mut scratch = plan.make_scratch();
         let mut folded = [0.0_f32; 18];
         let mut out = [0.0_f32; 18];
@@ -234,7 +237,7 @@ fn pqmf_bank_fft(n_fft: usize, sb_indices: &[usize]) -> Arc<Vec<Vec<Complex32>>>
     }
 
     let h = pqmf_prototype_h();
-    let plan = RealFftPlan::new(n_fft);
+    let plan = cached_rfft_plan(n_fft);
     let mut scratch = plan.make_scratch();
     let n_bins = n_fft / 2 + 1;
     let mut pad = vec![0.0_f32; n_fft];
@@ -393,13 +396,7 @@ fn resample_celt_44k_to_48k_slice(seg_src: &[f32], start_out: usize, length_out:
         let prod = m * down;
         let base_i = prod / up;
         let phase = prod % up;
-        let taps = &bank[phase];
-        let win = &x_pad[base_i..base_i + 21];
-        let mut acc = 0.0_f32;
-        for k in 0..21 {
-            acc += win[k] * taps[k];
-        }
-        out.push(acc);
+        out.push(dot_f32(&x_pad[base_i..base_i + 21], &bank[phase]));
     }
     out
 }
@@ -423,13 +420,7 @@ fn resample_96k_to_44k1_f32(arr: &[f32]) -> Vec<f32> {
         let prod = m * down;
         let base_i = prod / up;
         let phase = prod % up;
-        let taps = &bank[phase];
-        let win = &x_pad[base_i..base_i + width];
-        let mut acc = 0.0_f32;
-        for k in 0..width {
-            acc += win[k] * taps[k];
-        }
-        out.push(acc);
+        out.push(dot_f32(&x_pad[base_i..base_i + width], &bank[phase]));
     }
     let trim = if out.len() > 24576 {
         ((out.len() - 24576) / 2).min(16)
@@ -855,19 +846,39 @@ fn shift_from_spec(
     ifft_out[..need].to_vec()
 }
 
+fn rfft_36_trig_table() -> &'static [[(f64, f64); 36]; 19] {
+    static TRIG: OnceLock<[[(f64, f64); 36]; 19]> = OnceLock::new();
+    TRIG.get_or_init(|| {
+        let mut tbl = [[(0.0_f64, 0.0_f64); 36]; 19];
+        for k in 0..19 {
+            let step = -2.0 * PI * (k as f64) / 36.0;
+            for t in 0..36 {
+                let ang = step * (t as f64);
+                tbl[k][t] = (ang.cos(), ang.sin());
+            }
+        }
+        tbl
+    })
+}
+
 /// Direct `f64` real-input DFT for tiny length `36` matching `np.fft.rfft(x - mean(x))`.
 fn rfft_36_zero_mean_f64(c36: &[f64; 36]) -> [(f64, f64); 19] {
     let mean = c36.iter().sum::<f64>() / 36.0;
+    let mut centered = [0.0_f64; 36];
+    for t in 0..36 {
+        centered[t] = c36[t] - mean;
+    }
+    let trig = rfft_36_trig_table();
     let mut out = [(0.0_f64, 0.0_f64); 19];
-    for k in 0..19 {
+    out[0] = (centered.iter().sum::<f64>(), 0.0);
+    for k in 1..19 {
         let mut re = 0.0_f64;
         let mut im = 0.0_f64;
-        let step = -2.0 * PI * (k as f64) / 36.0;
+        let row = &trig[k];
         for t in 0..36 {
-            let v = c36[t] - mean;
-            let ang = step * (t as f64);
-            re += v * ang.cos();
-            im += v * ang.sin();
+            let v = centered[t];
+            re += v * row[t].0;
+            im += v * row[t].1;
         }
         out[k] = (re, im);
     }
@@ -880,19 +891,19 @@ fn score_mdct1024_slice_ref(
     k_lo: usize,
     k_hi: usize,
     n_blk_ref: usize,
+    ws: &mut LatticeWorkspace,
 ) -> (f64, f64) {
     let n_all_ref = n_blk_ref * 1024;
     let plan = dct4_plan_1024();
-    let mut b8 = plan.make_batch8_scratch();
-    let mut sp_sh = vec![0.0_f32; n_all_ref];
+    ws.sp_ref.resize(n_all_ref, 0.0_f32);
 
     for i in (0..n_all_ref).step_by(8) {
-        plan.mdct_sliding_batch8(sig_sh, i, win_w, &mut b8);
-        let sp = sparsity_batch8(&b8.out, k_lo, k_hi);
-        sp_sh[i..i + 8].copy_from_slice(&sp);
+        plan.mdct_sliding_batch8(sig_sh, i, win_w, &mut ws.b8_1024);
+        let sp = sparsity_batch8(&ws.b8_1024.out, k_lo, k_hi);
+        ws.sp_ref[i..i + 8].copy_from_slice(&sp);
     }
 
-    let sc_sh = fold_subgrid_scores(&sp_sh, n_blk_ref, 8, 128);
+    let sc_sh = fold_subgrid_scores(&ws.sp_ref[..n_all_ref], n_blk_ref, 8, 128);
     let (z_sh, med_sh, mx_sh) = robust_z_peak(&sc_sh, 1e-3);
     let z_peak = if med_sh < 0.55 && (mx_sh - med_sh) >= 0.008 {
         z_sh
@@ -916,10 +927,107 @@ fn score_mdct1024_slice_ref(
     (z_peak, z_pair_trig)
 }
 
+#[inline]
+fn count_lt_18(sl: &[f32; 18], thr: f32) -> usize {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: `sl` has length 18 >= 16 and runtime `avx2` + `fma` verified.
+        return unsafe { count_lt_18_avx2(sl, thr) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::fft::cpu_has_neon() {
+        // SAFETY: `sl` has length 18 >= 16 and runtime `neon` verified.
+        return unsafe { count_lt_18_neon(sl, thr) };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: `sl` has length 18 >= 16 and `simd128` active.
+        return unsafe { count_lt_18_wasm_simd128(sl, thr) };
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut cnt = 0usize;
+        for &c in sl {
+            if c < thr {
+                cnt += 1;
+            }
+        }
+        cnt
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn count_lt_18_avx2(sl: &[f32; 18], thr: f32) -> usize {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let p = sl.as_ptr();
+    let tv = _mm256_set1_ps(thr);
+    let m0 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(p), tv, _CMP_LT_OQ));
+    let m1 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(p.add(8)), tv, _CMP_LT_OQ));
+    let mut cnt = (m0 as u32).count_ones() as usize + (m1 as u32).count_ones() as usize;
+    if *p.add(16) < thr {
+        cnt += 1;
+    }
+    if *p.add(17) < thr {
+        cnt += 1;
+    }
+    cnt
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn count_lt_18_neon(sl: &[f32; 18], thr: f32) -> usize {
+    use std::arch::aarch64::*;
+    let p = sl.as_ptr();
+    let tv = vdupq_n_f32(thr);
+    let ones = vdupq_n_u32(1);
+    let c0 = vandq_u32(vcltq_f32(vld1q_f32(p), tv), ones);
+    let c1 = vandq_u32(vcltq_f32(vld1q_f32(p.add(4)), tv), ones);
+    let c2 = vandq_u32(vcltq_f32(vld1q_f32(p.add(8)), tv), ones);
+    let c3 = vandq_u32(vcltq_f32(vld1q_f32(p.add(12)), tv), ones);
+    let sum = vaddq_u32(vaddq_u32(c0, c1), vaddq_u32(c2, c3));
+    let mut cnt = vaddvq_u32(sum) as usize;
+    if *p.add(16) < thr {
+        cnt += 1;
+    }
+    if *p.add(17) < thr {
+        cnt += 1;
+    }
+    cnt
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn count_lt_18_wasm_simd128(sl: &[f32; 18], thr: f32) -> usize {
+    use core::arch::wasm32::*;
+    let p = sl.as_ptr();
+    let tv = f32x4_splat(thr);
+    let ones = u32x4_splat(1);
+    let c0 = v128_and(f32x4_lt(v128_load(p as *const v128), tv), ones);
+    let c1 = v128_and(f32x4_lt(v128_load(p.add(4) as *const v128), tv), ones);
+    let c2 = v128_and(f32x4_lt(v128_load(p.add(8) as *const v128), tv), ones);
+    let c3 = v128_and(f32x4_lt(v128_load(p.add(12) as *const v128), tv), ones);
+    let sum = u32x4_add(u32x4_add(c0, c1), u32x4_add(c2, c3));
+    let mut cnt = (u32x4_extract_lane::<0>(sum)
+        + u32x4_extract_lane::<1>(sum)
+        + u32x4_extract_lane::<2>(sum)
+        + u32x4_extract_lane::<3>(sum)) as usize;
+    if *p.add(16) < thr {
+        cnt += 1;
+    }
+    if *p.add(17) < thr {
+        cnt += 1;
+    }
+    cnt
+}
+
 /// Scores per-subband PQMF-576 coefficient slices where each `sb_coeffs[s]`
 /// has flat layout `[phase][f][sub_off][k]` of length `32 * m_frames * 18 * 18`.
-/// Computes the exact same sparsity directly over the 18-float subband slices
-/// with zero temporary buffer copies.
+/// Iterates `f` outer -> `sub_off` inner so every subband slice advances
+/// sequentially in L1/L2 cache with zero temporary buffer copies.
 fn score_pqmf_576_subbands(
     sb_coeffs: &[&[f32]],
     active_sbs: &[usize],
@@ -938,13 +1046,17 @@ fn score_pqmf_576_subbands(
 
     for phase in 0..32 {
         let p_off = phase * sb_stride;
-        for sub_off in 0..18 {
-            let mut sum_sp = 0.0_f32;
-            for f in 0..m_frames {
-                let frame_off = p_off + (f * 18 + sub_off) * 18;
+        let mut sum_sp = [0.0_f32; 18];
+        for f in 0..m_frames {
+            let f_off = p_off + f * (18 * 18);
+            for sub_off in 0..18 {
+                let frame_off = f_off + sub_off * 18;
                 let mut sum_sq = 0.0_f32;
                 for &s in active_sbs {
-                    for &c in &sb_coeffs[s][frame_off..frame_off + 18] {
+                    let sl: &[f32; 18] = sb_coeffs[s][frame_off..frame_off + 18]
+                        .try_into()
+                        .unwrap();
+                    for &c in sl {
                         sum_sq += c * c;
                     }
                 }
@@ -953,16 +1065,17 @@ fn score_pqmf_576_subbands(
                     let thr = rms * 0.05_f32;
                     let mut cnt = 0usize;
                     for &s in active_sbs {
-                        for &c in &sb_coeffs[s][frame_off..frame_off + 18] {
-                            if c < thr {
-                                cnt += 1;
-                            }
-                        }
+                        let sl: &[f32; 18] = sb_coeffs[s][frame_off..frame_off + 18]
+                            .try_into()
+                            .unwrap();
+                        cnt += count_lt_18(sl, thr);
                     }
-                    sum_sp += (cnt as f32) / n_elems_f;
+                    sum_sp[sub_off] += (cnt as f32) / n_elems_f;
                 }
             }
-            scores_cur[phase * 18 + sub_off] = (sum_sp * inv_mf) as f64;
+        }
+        for sub_off in 0..18 {
+            scores_cur[phase * 18 + sub_off] = (sum_sp[sub_off] * inv_mf) as f64;
         }
     }
 
@@ -1161,6 +1274,409 @@ fn pqmf_mdct36_line_scalar(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pqmf_mdct36_line_neon(
+    dec_line: &[f32],
+    basis_t: &[[f32; 36]; 18],
+    out_slice: &mut [f32],
+    n_avail: usize,
+) {
+    use std::arch::aarch64::*;
+
+    if n_avail == 0 {
+        return;
+    }
+    assert!(
+        dec_line.len() >= n_avail + 35,
+        "pqmf_mdct36_line_neon dec_line buffer too small"
+    );
+    assert!(
+        out_slice.len() >= n_avail * 18,
+        "pqmf_mdct36_line_neon output slice too small"
+    );
+
+    let dec_ptr = dec_line.as_ptr();
+    let chunks4 = n_avail / 4;
+    for c in 0..chunks4 {
+        let idx_m = c * 4;
+        let mut tmp = [[0.0_f32; 4]; 18];
+        for k_base in (0..18).step_by(6) {
+            let mut a0 = vdupq_n_f32(0.0);
+            let mut a1 = vdupq_n_f32(0.0);
+            let mut a2 = vdupq_n_f32(0.0);
+            let mut a3 = vdupq_n_f32(0.0);
+            let mut a4 = vdupq_n_f32(0.0);
+            let mut a5 = vdupq_n_f32(0.0);
+            for r in 0..36 {
+                let x = vld1q_f32(dec_ptr.add(idx_m + r));
+                a0 = vfmaq_f32(a0, x, vdupq_n_f32(basis_t[k_base][r]));
+                a1 = vfmaq_f32(a1, x, vdupq_n_f32(basis_t[k_base + 1][r]));
+                a2 = vfmaq_f32(a2, x, vdupq_n_f32(basis_t[k_base + 2][r]));
+                a3 = vfmaq_f32(a3, x, vdupq_n_f32(basis_t[k_base + 3][r]));
+                a4 = vfmaq_f32(a4, x, vdupq_n_f32(basis_t[k_base + 4][r]));
+                a5 = vfmaq_f32(a5, x, vdupq_n_f32(basis_t[k_base + 5][r]));
+            }
+            vst1q_f32(tmp[k_base].as_mut_ptr(), vabsq_f32(a0));
+            vst1q_f32(tmp[k_base + 1].as_mut_ptr(), vabsq_f32(a1));
+            vst1q_f32(tmp[k_base + 2].as_mut_ptr(), vabsq_f32(a2));
+            vst1q_f32(tmp[k_base + 3].as_mut_ptr(), vabsq_f32(a3));
+            vst1q_f32(tmp[k_base + 4].as_mut_ptr(), vabsq_f32(a4));
+            vst1q_f32(tmp[k_base + 5].as_mut_ptr(), vabsq_f32(a5));
+        }
+        for lane in 0..4 {
+            let dst = &mut out_slice[(idx_m + lane) * 18..(idx_m + lane + 1) * 18];
+            for k in 0..18 {
+                dst[k] = tmp[k][lane];
+            }
+        }
+    }
+    for idx_m in (chunks4 * 4)..n_avail {
+        let w36 = &dec_line[idx_m..idx_m + 36];
+        let dst = &mut out_slice[idx_m * 18..(idx_m + 1) * 18];
+        for k in 0..18 {
+            let b_row = &basis_t[k];
+            let mut acc = 0.0_f32;
+            for r in 0..36 {
+                acc += w36[r] * b_row[r];
+            }
+            dst[k] = acc.abs();
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn pqmf_mdct36_line_wasm_simd128(
+    dec_line: &[f32],
+    basis_t: &[[f32; 36]; 18],
+    out_slice: &mut [f32],
+    n_avail: usize,
+) {
+    use core::arch::wasm32::*;
+
+    if n_avail == 0 {
+        return;
+    }
+    assert!(
+        dec_line.len() >= n_avail + 35,
+        "pqmf_mdct36_line_wasm_simd128 dec_line buffer too small"
+    );
+    assert!(
+        out_slice.len() >= n_avail * 18,
+        "pqmf_mdct36_line_wasm_simd128 output slice too small"
+    );
+
+    let dec_ptr = dec_line.as_ptr();
+    let chunks4 = n_avail / 4;
+    for c in 0..chunks4 {
+        let idx_m = c * 4;
+        let mut tmp = [[0.0_f32; 4]; 18];
+        for k_base in (0..18).step_by(6) {
+            let mut a0 = f32x4_splat(0.0);
+            let mut a1 = f32x4_splat(0.0);
+            let mut a2 = f32x4_splat(0.0);
+            let mut a3 = f32x4_splat(0.0);
+            let mut a4 = f32x4_splat(0.0);
+            let mut a5 = f32x4_splat(0.0);
+            for r in 0..36 {
+                let x = v128_load(dec_ptr.add(idx_m + r) as *const v128);
+                a0 = f32x4_add(a0, f32x4_mul(x, f32x4_splat(basis_t[k_base][r])));
+                a1 = f32x4_add(a1, f32x4_mul(x, f32x4_splat(basis_t[k_base + 1][r])));
+                a2 = f32x4_add(a2, f32x4_mul(x, f32x4_splat(basis_t[k_base + 2][r])));
+                a3 = f32x4_add(a3, f32x4_mul(x, f32x4_splat(basis_t[k_base + 3][r])));
+                a4 = f32x4_add(a4, f32x4_mul(x, f32x4_splat(basis_t[k_base + 4][r])));
+                a5 = f32x4_add(a5, f32x4_mul(x, f32x4_splat(basis_t[k_base + 5][r])));
+            }
+            v128_store(tmp[k_base].as_mut_ptr() as *mut v128, f32x4_abs(a0));
+            v128_store(tmp[k_base + 1].as_mut_ptr() as *mut v128, f32x4_abs(a1));
+            v128_store(tmp[k_base + 2].as_mut_ptr() as *mut v128, f32x4_abs(a2));
+            v128_store(tmp[k_base + 3].as_mut_ptr() as *mut v128, f32x4_abs(a3));
+            v128_store(tmp[k_base + 4].as_mut_ptr() as *mut v128, f32x4_abs(a4));
+            v128_store(tmp[k_base + 5].as_mut_ptr() as *mut v128, f32x4_abs(a5));
+        }
+        for lane in 0..4 {
+            let dst = &mut out_slice[(idx_m + lane) * 18..(idx_m + lane + 1) * 18];
+            for k in 0..18 {
+                dst[k] = tmp[k][lane];
+            }
+        }
+    }
+    for idx_m in (chunks4 * 4)..n_avail {
+        let w36 = &dec_line[idx_m..idx_m + 36];
+        let dst = &mut out_slice[idx_m * 18..(idx_m + 1) * 18];
+        for k in 0..18 {
+            let b_row = &basis_t[k];
+            let mut acc = 0.0_f32;
+            for r in 0..36 {
+                acc += w36[r] * b_row[r];
+            }
+            dst[k] = acc.abs();
+        }
+    }
+}
+
+#[inline]
+fn complex_mul_slice(a: &[Complex32], b: &[Complex32], dst: &mut [Complex32]) {
+    let n = a.len().min(b.len()).min(dst.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if n >= 4 && crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: `n <= min(a.len(), b.len(), dst.len())` and runtime `avx2` + `fma` verified.
+        unsafe {
+            complex_mul_slice_avx2(&a[..n], &b[..n], &mut dst[..n]);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if n >= 2 && crate::fft::cpu_has_neon() {
+        // SAFETY: `n <= min(a.len(), b.len(), dst.len())` and runtime `neon` verified.
+        unsafe {
+            complex_mul_slice_neon(&a[..n], &b[..n], &mut dst[..n]);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if n >= 2 {
+        // SAFETY: `n <= min(a.len(), b.len(), dst.len())` and `simd128` active.
+        unsafe {
+            complex_mul_slice_wasm_simd128(&a[..n], &b[..n], &mut dst[..n]);
+        }
+        return;
+    }
+    complex_mul_slice_scalar(&a[..n], &b[..n], &mut dst[..n]);
+}
+
+#[inline]
+fn complex_mul_slice_scalar(a: &[Complex32], b: &[Complex32], dst: &mut [Complex32]) {
+    for k in 0..dst.len() {
+        dst[k] = a[k].mul(b[k]);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn complex_mul_slice_avx2(a: &[Complex32], b: &[Complex32], dst: &mut [Complex32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len();
+    assert!(a.len() >= n && b.len() >= n);
+    let ap = a.as_ptr() as *const f32;
+    let bp = b.as_ptr() as *const f32;
+    let dp = dst.as_mut_ptr() as *mut f32;
+    let mut k = 0usize;
+    while k + 4 <= n {
+        let va = _mm256_loadu_ps(ap.add(k * 2));
+        let vb = _mm256_loadu_ps(bp.add(k * 2));
+        let br = _mm256_moveldup_ps(vb);
+        let bi = _mm256_movehdup_ps(vb);
+        let va_swap = _mm256_permute_ps(va, 0xB1);
+        let prod = _mm256_fmaddsub_ps(va, br, _mm256_mul_ps(va_swap, bi));
+        _mm256_storeu_ps(dp.add(k * 2), prod);
+        k += 4;
+    }
+    while k < n {
+        *dst.get_unchecked_mut(k) = a.get_unchecked(k).mul(*b.get_unchecked(k));
+        k += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn complex_mul_slice_neon(a: &[Complex32], b: &[Complex32], dst: &mut [Complex32]) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    assert!(a.len() >= n && b.len() >= n);
+    let ap = a.as_ptr() as *const f32;
+    let bp = b.as_ptr() as *const f32;
+    let dp = dst.as_mut_ptr() as *mut f32;
+    let neg_even_arr: [u32; 4] = [0x8000_0000, 0, 0x8000_0000, 0];
+    let neg_even_mask = vld1q_u32(neg_even_arr.as_ptr());
+    let mut k = 0usize;
+    while k + 2 <= n {
+        let va = vld1q_f32(ap.add(k * 2));
+        let vb = vld1q_f32(bp.add(k * 2));
+        let br = vtrn1q_f32(vb, vb);
+        let bi = vtrn2q_f32(vb, vb);
+        let va_swap = vrev64q_f32(va);
+        let bi_signed =
+            vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(bi), neg_even_mask));
+        let prod = vfmaq_f32(vmulq_f32(va, br), va_swap, bi_signed);
+        vst1q_f32(dp.add(k * 2), prod);
+        k += 2;
+    }
+    while k < n {
+        *dst.get_unchecked_mut(k) = a.get_unchecked(k).mul(*b.get_unchecked(k));
+        k += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn complex_mul_slice_wasm_simd128(a: &[Complex32], b: &[Complex32], dst: &mut [Complex32]) {
+    use core::arch::wasm32::*;
+    let n = dst.len();
+    assert!(a.len() >= n && b.len() >= n);
+    let ap = a.as_ptr() as *const f32;
+    let bp = b.as_ptr() as *const f32;
+    let dp = dst.as_mut_ptr() as *mut f32;
+    let neg_even = f32x4(-0.0, 0.0, -0.0, 0.0);
+    let mut k = 0usize;
+    while k + 2 <= n {
+        let va = v128_load(ap.add(k * 2) as *const v128);
+        let vb = v128_load(bp.add(k * 2) as *const v128);
+        let br = i32x4_shuffle::<0, 0, 2, 2>(vb, vb);
+        let bi = i32x4_shuffle::<1, 1, 3, 3>(vb, vb);
+        let va_swap = i32x4_shuffle::<1, 0, 3, 2>(va, va);
+        let prod = f32x4_add(
+            f32x4_mul(va, br),
+            v128_xor(f32x4_mul(va_swap, bi), neg_even),
+        );
+        v128_store(dp.add(k * 2) as *mut v128, prod);
+        k += 2;
+    }
+    while k < n {
+        *dst.get_unchecked_mut(k) = a.get_unchecked(k).mul(*b.get_unchecked(k));
+        k += 1;
+    }
+}
+
+/// Computes 32-phase sliding 6-tap RMS for one PQMF-32 subband in `[idx][phase]` layout.
+fn pqmf32_rms32_subband(row: &[f32], n_fo: usize, dst_idx_phase: &mut [f32]) {
+    assert!(row.len() >= (n_fo + 5) * 32);
+    assert!(dst_idx_phase.len() >= n_fo * 32);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: buffer lengths verified above and runtime `avx2` + `fma` verified.
+        unsafe {
+            pqmf32_rms32_subband_avx2(row, n_fo, dst_idx_phase);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::fft::cpu_has_neon() {
+        // SAFETY: buffer lengths verified above and runtime `neon` verified.
+        unsafe {
+            pqmf32_rms32_subband_neon(row, n_fo, dst_idx_phase);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: buffer lengths verified above and `simd128` active.
+        unsafe {
+            pqmf32_rms32_subband_wasm_simd128(row, n_fo, dst_idx_phase);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    pqmf32_rms32_subband_scalar(row, n_fo, dst_idx_phase);
+}
+
+fn pqmf32_rms32_subband_scalar(row: &[f32], n_fo: usize, dst_idx_phase: &mut [f32]) {
+    let inv6 = 1.0_f32 / 6.0_f32;
+    let eps = 1e-12_f32;
+    for idx in 0..n_fo {
+        let mut ss = [0.0_f32; 32];
+        for j in 0..6 {
+            let src = &row[(idx + j) * 32..(idx + j) * 32 + 32];
+            for p in 0..32 {
+                ss[p] += src[p] * src[p];
+            }
+        }
+        let dst = &mut dst_idx_phase[idx * 32..idx * 32 + 32];
+        for p in 0..32 {
+            dst[p] = (ss[p] * inv6).sqrt() + eps;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn pqmf32_rms32_subband_avx2(row: &[f32], n_fo: usize, dst_idx_phase: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let rp = row.as_ptr();
+    let dp = dst_idx_phase.as_mut_ptr();
+    let inv6 = _mm256_set1_ps(1.0_f32 / 6.0_f32);
+    let eps = _mm256_set1_ps(1e-12_f32);
+    for idx in 0..n_fo {
+        let mut s0 = _mm256_setzero_ps();
+        let mut s1 = _mm256_setzero_ps();
+        let mut s2 = _mm256_setzero_ps();
+        let mut s3 = _mm256_setzero_ps();
+        for j in 0..6 {
+            let base = (idx + j) * 32;
+            let v0 = _mm256_loadu_ps(rp.add(base));
+            let v1 = _mm256_loadu_ps(rp.add(base + 8));
+            let v2 = _mm256_loadu_ps(rp.add(base + 16));
+            let v3 = _mm256_loadu_ps(rp.add(base + 24));
+            s0 = _mm256_fmadd_ps(v0, v0, s0);
+            s1 = _mm256_fmadd_ps(v1, v1, s1);
+            s2 = _mm256_fmadd_ps(v2, v2, s2);
+            s3 = _mm256_fmadd_ps(v3, v3, s3);
+        }
+        let d_base = idx * 32;
+        _mm256_storeu_ps(dp.add(d_base), _mm256_add_ps(_mm256_sqrt_ps(_mm256_mul_ps(s0, inv6)), eps));
+        _mm256_storeu_ps(dp.add(d_base + 8), _mm256_add_ps(_mm256_sqrt_ps(_mm256_mul_ps(s1, inv6)), eps));
+        _mm256_storeu_ps(dp.add(d_base + 16), _mm256_add_ps(_mm256_sqrt_ps(_mm256_mul_ps(s2, inv6)), eps));
+        _mm256_storeu_ps(dp.add(d_base + 24), _mm256_add_ps(_mm256_sqrt_ps(_mm256_mul_ps(s3, inv6)), eps));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pqmf32_rms32_subband_neon(row: &[f32], n_fo: usize, dst_idx_phase: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let rp = row.as_ptr();
+    let dp = dst_idx_phase.as_mut_ptr();
+    let inv6 = vdupq_n_f32(1.0_f32 / 6.0_f32);
+    let eps = vdupq_n_f32(1e-12_f32);
+    for idx in 0..n_fo {
+        let mut s = [vdupq_n_f32(0.0); 8];
+        for j in 0..6 {
+            let base = (idx + j) * 32;
+            for q in 0..8 {
+                let v = vld1q_f32(rp.add(base + q * 4));
+                s[q] = vfmaq_f32(s[q], v, v);
+            }
+        }
+        let d_base = idx * 32;
+        for q in 0..8 {
+            vst1q_f32(dp.add(d_base + q * 4), vaddq_f32(vsqrtq_f32(vmulq_f32(s[q], inv6)), eps));
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn pqmf32_rms32_subband_wasm_simd128(row: &[f32], n_fo: usize, dst_idx_phase: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let rp = row.as_ptr();
+    let dp = dst_idx_phase.as_mut_ptr();
+    let inv6 = f32x4_splat(1.0_f32 / 6.0_f32);
+    let eps = f32x4_splat(1e-12_f32);
+    for idx in 0..n_fo {
+        let mut s = [f32x4_splat(0.0); 8];
+        for j in 0..6 {
+            let base = (idx + j) * 32;
+            for q in 0..8 {
+                let v = v128_load(rp.add(base + q * 4) as *const v128);
+                s[q] = f32x4_add(s[q], f32x4_mul(v, v));
+            }
+        }
+        let d_base = idx * 32;
+        for q in 0..8 {
+            v128_store(
+                dp.add(d_base + q * 4) as *mut v128,
+                f32x4_add(f32x4_sqrt(f32x4_mul(s[q], inv6)), eps),
+            );
+        }
+    }
+}
+
 /// Returns `m_frames` for PQMF-576 MDCT-36 if `m_sub_total` is long enough.
 fn pqmf_576_m_frames(m_sub_total: usize) -> Option<usize> {
     if m_sub_total < 36 {
@@ -1175,22 +1691,25 @@ fn pqmf_576_m_frames(m_sub_total: usize) -> Option<usize> {
 }
 
 /// Computes one subband's `|MDCT36(dec_all)|` stored as flat `[phase][f][sub_off][k]`
-/// (`32 * m_frames * 18 * 18` floats).
-fn compute_pqmf_576_subband(
+/// (`32 * m_frames * 18 * 18` floats) into a reusable output buffer `out`.
+fn compute_pqmf_576_subband_into(
     sb_row: &[f32],
     sb_idx: usize,
     m_sub_total: usize,
     m_frames: usize,
     dec_line: &mut [f32],
-) -> Vec<f32> {
+    out: &mut Vec<f32>,
+) {
     let n_avail = m_frames * 18;
     let sb_stride = n_avail * 18;
     let basis_t = mdct36_basis_t();
     let flip_odd = (sb_idx & 1) != 0;
-    let mut out = vec![0.0_f32; 32 * sb_stride];
+    out.resize(32 * sb_stride, 0.0_f32);
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let use_avx2 = crate::fft::cpu_has_avx2_fma();
+    #[cfg(target_arch = "aarch64")]
+    let use_neon = crate::fft::cpu_has_neon();
 
     for phase in 0..32 {
         if flip_odd {
@@ -1213,31 +1732,125 @@ fn compute_pqmf_576_subband(
             }
             continue;
         }
+        #[cfg(target_arch = "aarch64")]
+        if use_neon {
+            // SAFETY: guarded by runtime CPU feature detection (`neon`).
+            unsafe {
+                pqmf_mdct36_line_neon(dec_line, basis_t, out_slice, n_avail);
+            }
+            continue;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            // SAFETY: compile-time `target_feature = "simd128"` active.
+            unsafe {
+                pqmf_mdct36_line_wasm_simd128(dec_line, basis_t, out_slice, n_avail);
+            }
+            continue;
+        }
+        #[allow(unreachable_code)]
         pqmf_mdct36_line_scalar(dec_line, basis_t, out_slice, n_avail);
     }
-
-    out
 }
 
 /// Computes per-subband `|MDCT36(dec_all)|` buffers for a non-cached subband slice.
-fn compute_pqmf_576_coeffs_per_subband(
-    sb_mp3: &[Vec<f32>],
+fn compute_pqmf_576_coeffs_per_subband_into(
+    sb_sh_flat: &[f32],
+    sb_len: usize,
     mp3_sbs: &[usize],
     m_sub_total: usize,
-) -> Option<(Vec<Vec<f32>>, usize)> {
+    dec_line: &mut Vec<f32>,
+    out_bufs: &mut [Vec<f32>],
+) -> Option<usize> {
     let m_frames = pqmf_576_m_frames(m_sub_total)?;
-    let mut dec_line = vec![0.0_f32; m_sub_total];
-    let mut out = Vec::with_capacity(sb_mp3.len());
-    for (sb_row, &sb_idx) in sb_mp3.iter().zip(mp3_sbs.iter()) {
-        out.push(compute_pqmf_576_subband(
+    if dec_line.len() < m_sub_total {
+        dec_line.resize(m_sub_total, 0.0_f32);
+    }
+    for (b, &sb_idx) in mp3_sbs.iter().enumerate() {
+        let sb_row = &sb_sh_flat[b * sb_len..(b + 1) * sb_len];
+        compute_pqmf_576_subband_into(
             sb_row,
             sb_idx,
             m_sub_total,
             m_frames,
-            &mut dec_line,
-        ));
+            &mut dec_line[..m_sub_total],
+            &mut out_bufs[b],
+        );
     }
-    Some((out, m_frames))
+    Some(m_frames)
+}
+
+/// Reusable scratch arena shared across codec lattice probes within a track.
+struct LatticeWorkspace {
+    b8_1024: Dct4Batch8Scratch,
+    b8_256: Dct4Batch8Scratch,
+    b8_960: Dct4Batch8Scratch,
+    b8_2048: Dct4Batch8Scratch,
+    scratch_960: Dct4Scratch,
+    sp_bufs: [Vec<f32>; 4],
+    seg_pad: Vec<f32>,
+    seg_fft: Vec<Complex32>,
+    prod_buf: Vec<Complex32>,
+    conv_buf: Vec<f32>,
+    shifted_seg: Vec<Complex32>,
+    dec_line_buf: Vec<f32>,
+    sb_arr_bufs: [Vec<f32>; 32],
+    sb_arr_valid: [bool; 32],
+    sb_mdct_bufs: [Vec<f32>; 32],
+    sb_mdct_valid: [bool; 32],
+    sb_sh_flat: Vec<f32>,
+    sb_sh_mdct: Vec<Vec<f32>>,
+    rms_m: Vec<f32>,
+    anchor_m: Vec<f32>,
+    pre_celt: Vec<f32>,
+    drops_all: Vec<f32>,
+    pad_ref: Vec<f32>,
+    spec_ref: Vec<Complex32>,
+    shifted_spec: Vec<Complex32>,
+    ifft_out: Vec<f32>,
+    sp_ref: Vec<f32>,
+    mono_blk: Vec<f32>,
+    opp_blk: Vec<f32>,
+    mid_blk: Vec<f32>,
+    sec_mono: Vec<f32>,
+}
+
+impl LatticeWorkspace {
+    fn new() -> Self {
+        Self {
+            b8_1024: dct4_plan_1024().make_batch8_scratch(),
+            b8_256: dct4_plan_256().make_batch8_scratch(),
+            b8_960: dct4_plan_960().make_batch8_scratch(),
+            b8_2048: dct4_plan_2048().make_batch8_scratch(),
+            scratch_960: dct4_plan_960().make_scratch(),
+            sp_bufs: std::array::from_fn(|_| Vec::new()),
+            seg_pad: Vec::new(),
+            seg_fft: Vec::new(),
+            prod_buf: Vec::new(),
+            conv_buf: Vec::new(),
+            shifted_seg: Vec::new(),
+            dec_line_buf: Vec::new(),
+            sb_arr_bufs: std::array::from_fn(|_| Vec::new()),
+            sb_arr_valid: [false; 32],
+            sb_mdct_bufs: std::array::from_fn(|_| Vec::new()),
+            sb_mdct_valid: [false; 32],
+            sb_sh_flat: Vec::new(),
+            sb_sh_mdct: (0..32).map(|_| Vec::new()).collect(),
+            rms_m: Vec::new(),
+            anchor_m: Vec::new(),
+            pre_celt: Vec::new(),
+            drops_all: Vec::new(),
+            pad_ref: Vec::new(),
+            spec_ref: Vec::new(),
+            shifted_spec: Vec::new(),
+            ifft_out: Vec::new(),
+            sp_ref: Vec::new(),
+            mono_blk: Vec::new(),
+            opp_blk: Vec::new(),
+            mid_blk: Vec::new(),
+            sec_mono: Vec::new(),
+        }
+    }
 }
 
 // ─── CORE SINGLE-MODE EVALUATOR ──────────────────────────────────────────────
@@ -1249,6 +1862,7 @@ fn eval_lapped_codec_grid(
     skip_celt: bool,
     allow_half_probe: bool,
     allow_wma: bool,
+    ws: &mut LatticeWorkspace,
 ) -> LatticeResult {
     if !(41000..=48000).contains(&sr) {
         return LatticeResult::neutral();
@@ -1313,42 +1927,38 @@ fn eval_lapped_codec_grid(
 
         if !valid_slices_1024.is_empty() {
             let plan_1024 = dct4_plan_1024();
-            let mut b8 = plan_1024.make_batch8_scratch();
+            let n_bands_1024 = valid_slices_1024.len();
+            for b_idx in 0..n_bands_1024 {
+                ws.sp_bufs[b_idx].resize(n_all_1024, 0.0_f32);
+            }
+            if has_mid_slice {
+                ws.sp_bufs[2].resize(n_all_1024, 0.0_f32);
+            }
+            if has_sub_slice {
+                ws.sp_bufs[3].resize(n_all_1024, 0.0_f32);
+            }
 
             for win_kind in [Mdct1024Win::Vorbis, Mdct1024Win::Kbd, Mdct1024Win::Sine] {
                 let w = win_kind.slice();
-                let mut sp_by_band: Vec<Vec<f32>> = (0..valid_slices_1024.len())
-                    .map(|_| vec![0.0_f32; n_all_1024])
-                    .collect();
-                let mut sp_mid = if has_mid_slice {
-                    Some(vec![0.0_f32; n_all_1024])
-                } else {
-                    None
-                };
-                let mut sp_sub = if has_sub_slice {
-                    Some(vec![0.0_f32; n_all_1024])
-                } else {
-                    None
-                };
-
                 for i in (0..n_all_1024).step_by(8) {
-                    plan_1024.mdct_sliding_batch8(seg, i, w, &mut b8);
+                    plan_1024.mdct_sliding_batch8(seg, i, w, &mut ws.b8_1024);
                     for (b_idx, &(k_lo, k_hi)) in valid_slices_1024.iter().enumerate() {
-                        let sp = sparsity_batch8(&b8.out, k_lo, k_hi);
-                        sp_by_band[b_idx][i..i + 8].copy_from_slice(&sp);
+                        let sp = sparsity_batch8(&ws.b8_1024.out, k_lo, k_hi);
+                        ws.sp_bufs[b_idx][i..i + 8].copy_from_slice(&sp);
                     }
-                    if let Some(ref mut sm) = sp_mid {
-                        let sp = sparsity_batch8(&b8.out, k_lo_mid, k_hi_mid);
-                        sm[i..i + 8].copy_from_slice(&sp);
+                    if has_mid_slice {
+                        let sp = sparsity_batch8(&ws.b8_1024.out, k_lo_mid, k_hi_mid);
+                        ws.sp_bufs[2][i..i + 8].copy_from_slice(&sp);
                     }
-                    if let Some(ref mut ss) = sp_sub {
-                        let sp = sparsity_batch8(&b8.out, k_lo_sub, k_hi_sub);
-                        ss[i..i + 8].copy_from_slice(&sp);
+                    if has_sub_slice {
+                        let sp = sparsity_batch8(&ws.b8_1024.out, k_lo_sub, k_hi_sub);
+                        ws.sp_bufs[3][i..i + 8].copy_from_slice(&sp);
                     }
                 }
 
-                for (b_idx, sp_all) in sp_by_band.iter().enumerate() {
-                    let scores_1024 = fold_subgrid_scores(sp_all, n_blocks_1024, 8, 128);
+                for b_idx in 0..n_bands_1024 {
+                    let scores_1024 =
+                        fold_subgrid_scores(&ws.sp_bufs[b_idx][..n_all_1024], n_blocks_1024, 8, 128);
                     let (z_cand, med_c, mx_c) = robust_z_peak(&scores_1024, 1e-3);
                     if med_c < 0.55 && (mx_c - med_c) >= 0.008 {
                         z1024 = z1024.max(z_cand);
@@ -1378,8 +1988,9 @@ fn eval_lapped_codec_grid(
                 if z1024 >= 10.0 {
                     break;
                 }
-                if let Some(ref sm) = sp_mid {
-                    let scores_mid = fold_subgrid_scores(sm, n_blocks_1024, 8, 128);
+                if has_mid_slice {
+                    let scores_mid =
+                        fold_subgrid_scores(&ws.sp_bufs[2][..n_all_1024], n_blocks_1024, 8, 128);
                     let (z_m, med_m, mx_m) = robust_z_peak(&scores_mid, 1e-3);
                     if med_m < 0.55 && (mx_m - med_m) >= 0.008 {
                         z1024_mid = z1024_mid.max(z_m);
@@ -1403,8 +2014,9 @@ fn eval_lapped_codec_grid(
                         best_1024_mid_cand = Some((win_kind, (k_lo_mid, k_hi_mid)));
                     }
                 }
-                if let Some(ref ss) = sp_sub {
-                    let scores_sub = fold_subgrid_scores(ss, n_blocks_1024, 8, 128);
+                if has_sub_slice {
+                    let scores_sub =
+                        fold_subgrid_scores(&ws.sp_bufs[3][..n_all_1024], n_blocks_1024, 8, 128);
                     let (z_s, med_s, mx_s) = robust_z_peak(&scores_sub, 1e-3);
                     if med_s < 0.55 && (mx_s - med_s) >= 0.012 {
                         z1024_lo = z1024_lo.max(z_s);
@@ -1427,8 +2039,9 @@ fn eval_lapped_codec_grid(
     // 2. PQMF-576 (MP3 hybrid filterbank) & PQMF-32 (Musepack subband frames)
     let mut z576 = 0.0_f64;
     let mut z576_trig = 0.0_f64;
-    let mut best_576_cand: Option<(Vec<Vec<Complex32>>, Vec<usize>)> = None;
-    let mut seg_576_fft: Option<Vec<Complex32>> = None;
+    type Pqmf576GridCand = (Arc<Vec<Vec<Complex32>>>, usize, Vec<usize>);
+    let mut best_576_cand: Option<Pqmf576GridCand> = None;
+    let mut has_576_fft = false;
     let mut n_fft_576 = 0usize;
     let mut z_mpc = 0.0_f64;
 
@@ -1439,17 +2052,18 @@ fn eval_lapped_codec_grid(
         let n_fft = (needed_576 + 512).next_power_of_two();
         let owned_plan_576;
         let plan_576: &RealFftPlan = if n_fft == 32_768 {
-            rfft_plan_32768()
+            rfft_plan_32768().as_ref()
         } else {
-            owned_plan_576 = RealFftPlan::new(n_fft);
-            &owned_plan_576
+            owned_plan_576 = cached_rfft_plan(n_fft);
+            owned_plan_576.as_ref()
         };
         let mut scratch_576 = plan_576.make_scratch();
         let n_bins_576 = n_fft / 2 + 1;
-        let mut seg_pad = vec![0.0_f32; n_fft];
-        seg_pad[..needed_576].copy_from_slice(seg);
-        let mut seg_fft = vec![Complex32::default(); n_bins_576];
-        plan_576.process(&seg_pad, &mut seg_fft, &mut scratch_576);
+        ws.seg_pad.resize(n_fft, 0.0_f32);
+        ws.seg_pad[..needed_576].copy_from_slice(seg);
+        ws.seg_pad[needed_576..n_fft].fill(0.0_f32);
+        ws.seg_fft.resize(n_bins_576, Complex32::default());
+        plan_576.process(&ws.seg_pad[..n_fft], &mut ws.seg_fft[..n_bins_576], &mut scratch_576);
 
         let mut pqmf_sets: Vec<Vec<usize>> = Vec::new();
         if fullband_mode {
@@ -1473,53 +2087,59 @@ fn eval_lapped_codec_grid(
             }
         }
 
-        let mut prod_buf = vec![Complex32::default(); n_bins_576];
-        let mut conv_buf = vec![0.0_f32; n_fft];
+        ws.prod_buf.resize(n_bins_576, Complex32::default());
+        ws.conv_buf.resize(n_fft, 0.0_f32);
         let sb_len = needed_576 - 511;
         let m_sub_total = sb_len / 32;
         let m_frames_opt = pqmf_576_m_frames(m_sub_total);
-        let mut dec_line_buf = vec![0.0_f32; m_sub_total];
-        // Per-subband caches avoid repeating identical 32K IFFTs (8/8 at 48 kHz)
-        // and MDCT-36 passes (5/8 at 48 kHz) across overlapping `pqmf_sets`.
-        let mut sb_arr_cache: [Option<Vec<f32>>; 32] = std::array::from_fn(|_| None);
-        let mut sb_mdct_cache: [Option<Vec<f32>>; 32] = std::array::from_fn(|_| None);
+        ws.dec_line_buf.resize(m_sub_total, 0.0_f32);
+        ws.sb_arr_valid.fill(false);
+        ws.sb_mdct_valid.fill(false);
 
         for sb_set in &pqmf_sets {
             let bank_fft = pqmf_bank_fft(n_fft, sb_set);
             for (b, &sb_id) in sb_set.iter().enumerate() {
-                if sb_arr_cache[sb_id].is_none() {
-                    for k in 0..n_bins_576 {
-                        prod_buf[k] = seg_fft[k].mul(bank_fft[b][k]);
-                    }
-                    plan_576.process_inverse(&prod_buf, &mut conv_buf, &mut scratch_576);
-                    sb_arr_cache[sb_id] = Some(conv_buf[511..needed_576].to_vec());
+                if !ws.sb_arr_valid[sb_id] {
+                    complex_mul_slice(
+                        &ws.seg_fft[..n_bins_576],
+                        &bank_fft[b][..n_bins_576],
+                        &mut ws.prod_buf[..n_bins_576],
+                    );
+                    plan_576.process_inverse(
+                        &ws.prod_buf[..n_bins_576],
+                        &mut ws.conv_buf[..n_fft],
+                        &mut scratch_576,
+                    );
+                    ws.sb_arr_bufs[sb_id].resize(sb_len, 0.0_f32);
+                    ws.sb_arr_bufs[sb_id].copy_from_slice(&ws.conv_buf[511..needed_576]);
+                    ws.sb_arr_valid[sb_id] = true;
                 }
             }
 
-            let (mp3_sbs, bank_fft_mp3_slice): (&[usize], &[Vec<Complex32>]) =
-                if sb_set.len() == 11 {
-                    (&sb_set[3..11], &bank_fft[3..11])
-                } else {
-                    (&sb_set[..], &bank_fft[..])
-                };
+            let (mp3_sbs, bank_off): (&[usize], usize) = if sb_set.len() == 11 {
+                (&sb_set[3..11], 3)
+            } else {
+                (&sb_set[..], 0)
+            };
 
             if let Some(m_frames) = m_frames_opt {
                 for &sb_id in mp3_sbs {
-                    if sb_mdct_cache[sb_id].is_none() {
-                        let sb_row = sb_arr_cache[sb_id].as_deref().unwrap();
-                        sb_mdct_cache[sb_id] = Some(compute_pqmf_576_subband(
-                            sb_row,
+                    if !ws.sb_mdct_valid[sb_id] {
+                        compute_pqmf_576_subband_into(
+                            &ws.sb_arr_bufs[sb_id],
                             sb_id,
                             m_sub_total,
                             m_frames,
-                            &mut dec_line_buf,
-                        ));
+                            &mut ws.dec_line_buf[..m_sub_total],
+                            &mut ws.sb_mdct_bufs[sb_id],
+                        );
+                        ws.sb_mdct_valid[sb_id] = true;
                     }
                 }
                 let n_sb = mp3_sbs.len();
                 let sb_refs: Vec<&[f32]> = mp3_sbs
                     .iter()
-                    .map(|&sb_id| sb_mdct_cache[sb_id].as_deref().unwrap())
+                    .map(|&sb_id| ws.sb_mdct_bufs[sb_id].as_slice())
                     .collect();
                 let all_sbs: Vec<usize> = (0..n_sb).collect();
                 let (z_cur_full, z_tr_full, _, _) =
@@ -1527,7 +2147,7 @@ fn eval_lapped_codec_grid(
                 z576 = z576.max(z_cur_full);
                 if z_tr_full > z576_trig {
                     z576_trig = z_tr_full;
-                    best_576_cand = Some((bank_fft_mp3_slice.to_vec(), mp3_sbs.to_vec()));
+                    best_576_cand = Some((Arc::clone(&bank_fft), bank_off, mp3_sbs.to_vec()));
                 }
 
                 // Active-subband stopband slicing when 4..7 subbands are active.
@@ -1536,10 +2156,7 @@ fn eval_lapped_codec_grid(
                 let mut sub_rms = vec![0.0_f32; n_sb];
                 let mut max_sub_rms = 0.0_f64;
                 for s in 0..n_sb {
-                    let mut ss = 0.0_f32;
-                    for &v in sb_refs[s] {
-                        ss += v * v;
-                    }
+                    let ss = dot_f32(sb_refs[s], sb_refs[s]);
                     let r = (ss / denom_sb).sqrt();
                     sub_rms[s] = r;
                     if (r as f64) > max_sub_rms {
@@ -1557,7 +2174,7 @@ fn eval_lapped_codec_grid(
                         z576 = z576.max(z_cur_act);
                         if z_tr_act > z576_trig {
                             z576_trig = z_tr_act;
-                            best_576_cand = Some((bank_fft_mp3_slice.to_vec(), mp3_sbs.to_vec()));
+                            best_576_cand = Some((Arc::clone(&bank_fft), bank_off, mp3_sbs.to_vec()));
                         }
                     }
                 }
@@ -1579,51 +2196,46 @@ fn eval_lapped_codec_grid(
                 let n_frames_36 = nf_mpc / 36;
                 let half_36 = n_frames_36 / 2;
                 if n_frames_36 >= 8 && half_36 >= 4 {
-                    // Compute rms_m[phase][s][f * 36 + off]
+                    // `rms_m` laid out `[s][idx][phase]` so all 32 phases are unit-stride contiguous.
                     let n_fo = n_frames_36 * 36;
-                    let mut rms_m = vec![0.0_f32; 32 * n_sb_mpc * n_fo];
+                    let sb_rms_stride = n_fo * 32;
+                    ws.rms_m.resize(n_sb_mpc * sb_rms_stride, 0.0_f32);
                     for (s, &sb_id) in sb_set.iter().enumerate() {
-                        let row = sb_arr_cache[sb_id].as_deref().unwrap();
-                        for phase in 0..32 {
-                            let base = (phase * n_sb_mpc + s) * n_fo;
-                            for idx in 0..n_fo {
-                                let mut ss = 0.0_f32;
-                                for j in 0..6 {
-                                    let v = row[(idx + j) * 32 + phase];
-                                    ss += v * v;
-                                }
-                                rms_m[base + idx] = (ss / 6.0_f32).sqrt() + 1e-12_f32;
-                            }
-                        }
+                        let row = &ws.sb_arr_bufs[sb_id];
+                        let dst = &mut ws.rms_m[s * sb_rms_stride..(s + 1) * sb_rms_stride];
+                        pqmf32_rms32_subband(row, n_fo, dst);
                     }
 
                     let (anc_end, upp_start) = if n_sb_mpc == 11 { (3, 4) } else { (2, 2) };
                     let n_upp = n_sb_mpc - upp_start;
                     let inv_anc = 1.0_f32 / (anc_end as f32);
 
-                    // anchor_m[phase][idx]
-                    let mut anchor_m = vec![0.0_f32; 32 * n_fo];
-                    for phase in 0..32 {
-                        let a_base = phase * n_fo;
-                        for idx in 0..n_fo {
+                    // `anchor_m` laid out `[idx][phase]` (contiguous across 32 phases).
+                    ws.anchor_m.resize(sb_rms_stride, 0.0_f32);
+                    for idx in 0..n_fo {
+                        let a_off = idx * 32;
+                        for p in 0..32 {
                             let mut sum = 0.0_f32;
                             for s in 0..anc_end {
-                                sum += rms_m[(phase * n_sb_mpc + s) * n_fo + idx];
+                                sum += ws.rms_m[s * sb_rms_stride + a_off + p];
                             }
-                            anchor_m[a_base + idx] = sum * inv_anc;
+                            ws.anchor_m[a_off + p] = sum * inv_anc;
                         }
                     }
 
-                    let anc0_f64: Vec<f64> = anchor_m[0..n_fo].iter().map(|&v| v as f64).collect();
+                    let anc0_f64: Vec<f64> = (0..n_fo)
+                        .map(|idx| ws.anchor_m[idx * 32] as f64)
+                        .collect();
                     let p80_anc = percentile_linear(&anc0_f64, 80.0) + 1e-12;
 
                     let mut valid_u: Vec<(usize, f32)> = Vec::new();
+                    let mut u0_f64 = vec![0.0_f64; n_fo];
                     for u in 0..n_upp {
                         let s = upp_start + u;
-                        let u0_f64: Vec<f64> = rms_m[s * n_fo..(s + 1) * n_fo]
-                            .iter()
-                            .map(|&v| v as f64)
-                            .collect();
+                        let s_base = s * sb_rms_stride;
+                        for idx in 0..n_fo {
+                            u0_f64[idx] = ws.rms_m[s_base + idx * 32] as f64;
+                        }
                         let p80_u = percentile_linear(&u0_f64, 80.0);
                         let ratio = p80_u / p80_anc;
                         if p80_u > 1e-5 && ratio > 0.015 {
@@ -1633,35 +2245,49 @@ fn eval_lapped_codec_grid(
                     let n_valid = valid_u.len();
                     if n_valid >= 2 {
                         let act_thr = p80_anc * 0.15;
-                        let mut curves_36 = [[0.0_f64; 36]; 32];
-                        let mut best_off = 0usize;
-                        let mut best_span = -1.0_f64;
-
-                        for phase in 0..32 {
-                            let a_base = phase * n_fo;
-                            let mut act_cnt = [0usize; 36];
-                            let mut hole_cnt = [0usize; 36];
-                            for f in 0..n_frames_36 {
-                                let f_off = f * 36;
-                                for off in 0..36 {
-                                    let idx = f_off + off;
-                                    let a_val = anchor_m[a_base + idx];
-                                    if (a_val as f64) > act_thr {
-                                        act_cnt[off] += 1;
-                                        for &(s, sc) in &valid_u {
-                                            let u_val = rms_m[(phase * n_sb_mpc + s) * n_fo + idx];
-                                            if u_val < a_val * sc * 0.06_f32 {
-                                                hole_cnt[off] += 1;
+                        let mut act_cnt = [[0usize; 36]; 32];
+                        let mut hole_cnt = [[0usize; 36]; 32];
+                        for f in 0..n_frames_36 {
+                            let f_off = f * 36;
+                            for off in 0..36 {
+                                let idx = f_off + off;
+                                let a_row = &ws.anchor_m[idx * 32..idx * 32 + 32];
+                                let mut any_act = false;
+                                let mut active_mask = 0u32;
+                                for phase in 0..32 {
+                                    if (a_row[phase] as f64) > act_thr {
+                                        act_cnt[phase][off] += 1;
+                                        active_mask |= 1u32 << phase;
+                                        any_act = true;
+                                    }
+                                }
+                                if any_act {
+                                    for &(s, sc) in &valid_u {
+                                        let scale_thr = sc * 0.06_f32;
+                                        let u_row = &ws.rms_m
+                                            [s * sb_rms_stride + idx * 32..s * sb_rms_stride + idx * 32 + 32];
+                                        let mut m = active_mask;
+                                        while m != 0 {
+                                            let phase = m.trailing_zeros() as usize;
+                                            m &= m - 1;
+                                            if u_row[phase] < a_row[phase] * scale_thr {
+                                                hole_cnt[phase][off] += 1;
                                             }
                                         }
                                     }
                                 }
                             }
+                        }
+
+                        let mut curves_36 = [[0.0_f64; 36]; 32];
+                        let mut best_off = 0usize;
+                        let mut best_span = -1.0_f64;
+                        for phase in 0..32 {
                             let mut mx_c = f64::NEG_INFINITY;
                             let mut mn_c = f64::INFINITY;
                             for off in 0..36 {
-                                let denom = (n_valid as f64) * (act_cnt[off].max(1) as f64);
-                                let v = (hole_cnt[off] as f64) / denom;
+                                let denom = (n_valid as f64) * (act_cnt[phase][off].max(1) as f64);
+                                let v = (hole_cnt[phase][off] as f64) / denom;
                                 curves_36[phase][off] = v;
                                 if v > mx_c {
                                     mx_c = v;
@@ -1699,7 +2325,6 @@ fn eval_lapped_codec_grid(
                                 break;
                             } else if r3 >= 5.5 || z576 < 8.5 {
                                 let k_win = if dft_m[1] >= dft_m[3] { 1 } else { 3 };
-                                let a_base = best_off * n_fo;
                                 let mut act_h1 = [0usize; 36];
                                 let mut hole_h1 = [0usize; 36];
                                 let mut act_h2 = [0usize; 36];
@@ -1709,7 +2334,7 @@ fn eval_lapped_codec_grid(
                                     let in_h1 = f < half_36;
                                     for off in 0..36 {
                                         let idx = f_off + off;
-                                        let a_val = anchor_m[a_base + idx];
+                                        let a_val = ws.anchor_m[idx * 32 + best_off];
                                         if (a_val as f64) > act_thr {
                                             if in_h1 {
                                                 act_h1[off] += 1;
@@ -1717,8 +2342,8 @@ fn eval_lapped_codec_grid(
                                                 act_h2[off] += 1;
                                             }
                                             for &(s, sc) in &valid_u {
-                                                let u_val = rms_m
-                                                    [(best_off * n_sb_mpc + s) * n_fo + idx];
+                                                let u_val = ws.rms_m
+                                                    [s * sb_rms_stride + idx * 32 + best_off];
                                                 if u_val < a_val * sc * 0.06_f32 {
                                                     if in_h1 {
                                                         hole_h1[off] += 1;
@@ -1786,7 +2411,7 @@ fn eval_lapped_codec_grid(
             }
         }
 
-        seg_576_fft = Some(seg_fft);
+        has_576_fft = true;
         n_fft_576 = n_fft;
     }
 
@@ -1825,22 +2450,22 @@ fn eval_lapped_codec_grid(
             let n_all_512 = n_blocks_512 * 256;
             let w_512 = kbd_512_ac3();
             let plan_256 = dct4_plan_256();
-            let mut b8 = plan_256.make_batch8_scratch();
-
-            let mut sp_512_by_band: Vec<Vec<f32>> = (0..valid_slices_512.len())
-                .map(|_| vec![0.0_f32; n_all_512])
-                .collect();
+            let n_b5 = valid_slices_512.len();
+            for b_idx in 0..n_b5 {
+                ws.sp_bufs[b_idx].resize(n_all_512, 0.0_f32);
+            }
             for i in (0..n_all_512).step_by(8) {
-                plan_256.mdct_sliding_batch8(seg, i, w_512, &mut b8);
+                plan_256.mdct_sliding_batch8(seg, i, w_512, &mut ws.b8_256);
                 for (b_idx, &(k_lo_5, k_hi_5)) in valid_slices_512.iter().enumerate() {
-                    let sp = sparsity_batch8(&b8.out, k_lo_5, k_hi_5);
-                    sp_512_by_band[b_idx][i..i + 8].copy_from_slice(&sp);
+                    let sp = sparsity_batch8(&ws.b8_256.out, k_lo_5, k_hi_5);
+                    ws.sp_bufs[b_idx][i..i + 8].copy_from_slice(&sp);
                 }
             }
 
             let inv_b = 1.0_f32 / (n_blocks_512 as f32);
-            for (b_idx, sp_all_5) in sp_512_by_band.iter().enumerate() {
-                let mut scores_512 = vec![0.0_f64; 256];
+            let mut scores_512 = [0.0_f64; 256];
+            for b_idx in 0..n_b5 {
+                let sp_all_5 = &ws.sp_bufs[b_idx][..n_all_512];
                 for o in 0..256 {
                     let mut sum = 0.0_f32;
                     for b in 0..n_blocks_512 {
@@ -1898,7 +2523,6 @@ fn eval_lapped_codec_grid(
     {
         let w_celt = celt_1920();
         let plan_960 = dct4_plan_960();
-        let mut scratch = plan_960.make_scratch();
         let mut folded = [0.0_f32; 960];
         let mut mdct_out = [0.0_f32; 960];
         let req_len = n_blocks_opus * 960 + 1920;
@@ -1914,10 +2538,10 @@ fn eval_lapped_codec_grid(
             if mono_48.len() < req_len {
                 continue;
             }
-            let mut pre = vec![0.0_f32; mono_48.len()];
-            pre[0] = mono_48[0];
+            ws.pre_celt.resize(mono_48.len(), 0.0_f32);
+            ws.pre_celt[0] = mono_48[0];
             for i in 1..mono_48.len() {
-                pre[i] = mono_48[i] - 0.85_f32 * mono_48[i - 1];
+                ws.pre_celt[i] = mono_48[i] - 0.85_f32 * mono_48[i - 1];
             }
 
             // Fast coarse gate on 14 frames strided by 960.
@@ -1927,12 +2551,12 @@ fn eval_lapped_codec_grid(
             for b in 0..n_blocks_opus {
                 let off = b * 960;
                 fast_mdct_frame(
-                    &pre[off..off + 1920],
+                    &ws.pre_celt[off..off + 1920],
                     w_celt,
                     plan_960,
                     &mut folded,
                     &mut mdct_out,
-                    &mut scratch,
+                    &mut ws.scratch_960,
                 );
                 for k in 704..796 {
                     ep0_sum += mdct_out[k] * mdct_out[k];
@@ -1950,20 +2574,24 @@ fn eval_lapped_codec_grid(
 
             if 10.0 * (ep0 / es0).log10() >= 15.0 && ep0 > emid0 * 1e-4 && ep0 > 1e-9 {
                 let n_all = n_blocks_opus * 960;
-                let mut drops_all = vec![0.0_f32; n_all];
+                ws.drops_all.resize(n_all, 0.0_f32);
                 let inv_pass = 1.0_f32 / ((796 - 704) as f32);
                 let inv_stop = 1.0_f32 / ((870 - 802) as f32);
-                let mut b8_960 = plan_960.make_batch8_scratch();
                 for i in (0..n_all).step_by(8) {
-                    plan_960.mdct_sliding_batch8(&pre, i, w_celt, &mut b8_960);
+                    plan_960.mdct_sliding_batch8(
+                        &ws.pre_celt[..mono_48.len()],
+                        i,
+                        w_celt,
+                        &mut ws.b8_960,
+                    );
                     let mut p_s = [0.0_f32; 8];
-                    for row in &b8_960.out[704..796] {
+                    for row in &ws.b8_960.out[704..796] {
                         for l in 0..8 {
                             p_s[l] += row[l] * row[l];
                         }
                     }
                     let mut s_s = [0.0_f32; 8];
-                    for row in &b8_960.out[802..870] {
+                    for row in &ws.b8_960.out[802..870] {
                         for l in 0..8 {
                             s_s[l] += row[l] * row[l];
                         }
@@ -1971,10 +2599,10 @@ fn eval_lapped_codec_grid(
                     for l in 0..8 {
                         let e_pass = p_s[l] * inv_pass + 1e-28_f32;
                         let e_stop = s_s[l] * inv_stop + 1e-28_f32;
-                        drops_all[i + l] = 10.0_f32 * (e_pass / e_stop).log10();
+                        ws.drops_all[i + l] = 10.0_f32 * (e_pass / e_stop).log10();
                     }
                 }
-                let grid_d = fold_subgrid_scores(&drops_all, n_blocks_opus, 8, 120);
+                let grid_d = fold_subgrid_scores(&ws.drops_all[..n_all], n_blocks_opus, 8, 120);
                 let (z_cand_opus, med_d, mx_d) = robust_z_peak(&grid_d, 0.25);
                 if (mx_d >= 38.0 && (mx_d - med_d) >= 6.0)
                     || (mx_d >= 26.0 && (mx_d - med_d) >= 2.6 && z_cand_opus >= 6.2)
@@ -2031,28 +2659,29 @@ fn eval_lapped_codec_grid(
                 let n_all_2048 = n_blocks_2048 * 2048;
                 let w_2048 = sine_4096();
                 let plan_2048 = dct4_plan_2048();
-                let mut b8 = plan_2048.make_batch8_scratch();
-                let mut sp_2048_by_band: Vec<Vec<f32>> = (0..valid_slices_2048.len())
-                    .map(|_| vec![0.0_f32; n_all_2048])
-                    .collect();
+                let n_bw = valid_slices_2048.len();
+                for b_idx in 0..n_bw {
+                    ws.sp_bufs[b_idx].resize(n_all_2048, 0.0_f32);
+                }
 
                 for i in (0..n_all_2048).step_by(8) {
-                    plan_2048.mdct_sliding_batch8(seg_2048, i, w_2048, &mut b8);
+                    plan_2048.mdct_sliding_batch8(seg_2048, i, w_2048, &mut ws.b8_2048);
                     for (b_idx, &(k_lo_w, k_hi_w)) in valid_slices_2048.iter().enumerate() {
-                        let sp = sparsity_batch8(&b8.out, k_lo_w, k_hi_w);
-                        sp_2048_by_band[b_idx][i..i + 8].copy_from_slice(&sp);
+                        let sp = sparsity_batch8(&ws.b8_2048.out, k_lo_w, k_hi_w);
+                        ws.sp_bufs[b_idx][i..i + 8].copy_from_slice(&sp);
                     }
                 }
 
                 let mut z2048 = 0.0_f64;
                 let inv_b = 1.0_f32 / (n_blocks_2048 as f32);
-                for sp_all_w in &sp_2048_by_band {
+                let mut sc_raw = vec![0.0_f64; 2048];
+                for b_idx in 0..n_bw {
+                    let sp_all_w = &ws.sp_bufs[b_idx][..n_all_2048];
                     let sc_128 = fold_subgrid_scores(sp_all_w, n_blocks_2048, 16, 128);
                     let (z_w128, med_w128, mx_w128) = robust_z_peak(&sc_128, 1e-3);
                     if med_w128 < 0.55 && (mx_w128 - med_w128) >= 0.018 {
                         z2048 = z2048.max(z_w128);
                     }
-                    let mut sc_raw = vec![0.0_f64; 2048];
                     for o in 0..2048 {
                         let mut sum = 0.0_f32;
                         for b in 0..n_blocks_2048 {
@@ -2082,28 +2711,29 @@ fn eval_lapped_codec_grid(
             let need_ref = n_all_ref + 2048;
             let s_ref_base = &seg_1024_s[..need_ref];
             let n_fft_r = (need_ref + 256).max(2).next_power_of_two();
-            let plan_r = RealFftPlan::new(n_fft_r);
+            let plan_r = cached_rfft_plan(n_fft_r);
             let mut scratch_r = plan_r.make_scratch();
             let n_bins_r = n_fft_r / 2 + 1;
-            let mut pad_r = vec![0.0_f32; n_fft_r];
-            pad_r[..need_ref].copy_from_slice(s_ref_base);
-            let mut spec_r = vec![Complex32::default(); n_bins_r];
-            plan_r.process(&pad_r, &mut spec_r, &mut scratch_r);
-            let mut shifted_spec = vec![Complex32::default(); n_bins_r];
-            let mut ifft_out = vec![0.0_f32; n_fft_r];
+            ws.pad_ref.resize(n_fft_r, 0.0_f32);
+            ws.pad_ref[..need_ref].copy_from_slice(s_ref_base);
+            ws.pad_ref[need_ref..n_fft_r].fill(0.0_f32);
+            ws.spec_ref.resize(n_bins_r, Complex32::default());
+            plan_r.process(&ws.pad_ref[..n_fft_r], &mut ws.spec_ref[..n_bins_r], &mut scratch_r);
+            ws.shifted_spec.resize(n_bins_r, Complex32::default());
+            ws.ifft_out.resize(n_fft_r, 0.0_f32);
 
             let mut z1024_ref = 0.0_f64;
             if allow_half_probe {
                 // Step A: single +0.50 sample KBD probe at full 10-block SNR.
                 let s_half = shift_from_spec(
-                    &spec_r,
+                    &ws.spec_ref[..n_bins_r],
                     n_fft_r,
                     need_ref,
                     0.50,
                     &plan_r,
                     &mut scratch_r,
-                    &mut shifted_spec,
-                    &mut ifft_out,
+                    &mut ws.shifted_spec[..n_bins_r],
+                    &mut ws.ifft_out[..n_fft_r],
                 );
                 let (z_half, mut z_half_trig) = score_mdct1024_slice_ref(
                     &s_half,
@@ -2111,6 +2741,7 @@ fn eval_lapped_codec_grid(
                     k_lo_b,
                     k_hi_b,
                     n_blk_ref,
+                    ws,
                 );
                 if z_half >= 10.5 {
                     return LatticeResult::detected(z_half, FAM_MDCT_1024, celt_now);
@@ -2124,6 +2755,7 @@ fn eval_lapped_codec_grid(
                             k_lo_b,
                             k_hi_b,
                             n_blk_ref,
+                            ws,
                         );
                         z_half_trig = z_half_trig.max(z_alt_trig);
                         z1024_ref = z1024_ref.max(z_alt);
@@ -2142,14 +2774,14 @@ fn eval_lapped_codec_grid(
                     let mut best_sh_sig: Option<Vec<f32>> = None;
                     for &delta in &[-0.25_f64, 0.25_f64] {
                         let s_sh = shift_from_spec(
-                            &spec_r,
+                            &ws.spec_ref[..n_bins_r],
                             n_fft_r,
                             need_ref,
                             delta,
                             &plan_r,
                             &mut scratch_r,
-                            &mut shifted_spec,
-                            &mut ifft_out,
+                            &mut ws.shifted_spec[..n_bins_r],
+                            &mut ws.ifft_out[..n_fft_r],
                         );
                         for &w_try in &q_wins {
                             let (z_sh, _) = score_mdct1024_slice_ref(
@@ -2158,6 +2790,7 @@ fn eval_lapped_codec_grid(
                                 k_lo_b,
                                 k_hi_b,
                                 n_blk_ref,
+                                ws,
                             );
                             if z_sh > z_q_best {
                                 z_q_best = z_sh;
@@ -2187,6 +2820,7 @@ fn eval_lapped_codec_grid(
                                     k_lo_b,
                                     k_hi_b,
                                     n_blk_ref,
+                                    ws,
                                 );
                                 z1024_ref = z1024_ref.max(z_sh);
                                 if z1024_ref >= 10.5 {
@@ -2204,14 +2838,14 @@ fn eval_lapped_codec_grid(
                 let mut best_sh_sig: Option<Vec<f32>> = None;
                 for &delta in &frac_shifts {
                     let s_sh = shift_from_spec(
-                        &spec_r,
+                        &ws.spec_ref[..n_bins_r],
                         n_fft_r,
                         need_ref,
                         delta,
                         &plan_r,
                         &mut scratch_r,
-                        &mut shifted_spec,
-                        &mut ifft_out,
+                        &mut ws.shifted_spec[..n_bins_r],
+                        &mut ws.ifft_out[..n_fft_r],
                     );
                     let (z_sh, _) = score_mdct1024_slice_ref(
                         &s_sh,
@@ -2219,6 +2853,7 @@ fn eval_lapped_codec_grid(
                         k_lo_b,
                         k_hi_b,
                         n_blk_ref,
+                        ws,
                     );
                     if z_sh > z1024_ref {
                         z1024_ref = z_sh;
@@ -2240,6 +2875,7 @@ fn eval_lapped_codec_grid(
                                 k_lo_b,
                                 k_hi_b,
                                 n_blk_ref,
+                                ws,
                             );
                             z1024_ref = z1024_ref.max(z_sh);
                             if z1024_ref >= 10.5 {
@@ -2269,26 +2905,27 @@ fn eval_lapped_codec_grid(
             let need_mref = n_all_mref + 2048;
             let s_mref_base = &seg_1024_s[..need_mref];
             let n_fft_mr = (need_mref + 256).max(2).next_power_of_two();
-            let plan_mr = RealFftPlan::new(n_fft_mr);
+            let plan_mr = cached_rfft_plan(n_fft_mr);
             let mut scratch_mr = plan_mr.make_scratch();
             let n_bins_mr = n_fft_mr / 2 + 1;
-            let mut pad_mr = vec![0.0_f32; n_fft_mr];
-            pad_mr[..need_mref].copy_from_slice(s_mref_base);
-            let mut spec_mr = vec![Complex32::default(); n_bins_mr];
-            plan_mr.process(&pad_mr, &mut spec_mr, &mut scratch_mr);
-            let mut shifted_spec = vec![Complex32::default(); n_bins_mr];
-            let mut ifft_out = vec![0.0_f32; n_fft_mr];
+            ws.pad_ref.resize(n_fft_mr, 0.0_f32);
+            ws.pad_ref[..need_mref].copy_from_slice(s_mref_base);
+            ws.pad_ref[need_mref..n_fft_mr].fill(0.0_f32);
+            ws.spec_ref.resize(n_bins_mr, Complex32::default());
+            plan_mr.process(&ws.pad_ref[..n_fft_mr], &mut ws.spec_ref[..n_bins_mr], &mut scratch_mr);
+            ws.shifted_spec.resize(n_bins_mr, Complex32::default());
+            ws.ifft_out.resize(n_fft_mr, 0.0_f32);
 
             for &delta in &frac_shifts {
                 let s_msh = shift_from_spec(
-                    &spec_mr,
+                    &ws.spec_ref[..n_bins_mr],
                     n_fft_mr,
                     need_mref,
                     delta,
                     &plan_mr,
                     &mut scratch_mr,
-                    &mut shifted_spec,
-                    &mut ifft_out,
+                    &mut ws.shifted_spec[..n_bins_mr],
+                    &mut ws.ifft_out[..n_fft_mr],
                 );
                 let (z_msh, _) = score_mdct1024_slice_ref(
                     &s_msh,
@@ -2296,6 +2933,7 @@ fn eval_lapped_codec_grid(
                     k_lo_mb,
                     k_hi_mb,
                     n_blk_mref,
+                    ws,
                 );
                 if z_msh >= 11.0 {
                     return LatticeResult::detected(z_msh, FAM_MDCT_1024, celt_now);
@@ -2305,37 +2943,62 @@ fn eval_lapped_codec_grid(
     }
 
     // PQMF-576 fractional refinement.
-    if let (Some((bank_fft_mp3, mp3_sbs)), Some(ref seg_fft_576)) = (best_576_cand, seg_576_fft) {
+    if let (Some((bank_fft_arc, bank_off, mp3_sbs)), true) = (best_576_cand, has_576_fft) {
         if n_fft_576 > 0 && ((6.0..12.0).contains(&z576) || z576_trig >= 5.5) {
-            let plan_576 = RealFftPlan::new(n_fft_576);
+            let owned_plan_576;
+            let plan_576: &RealFftPlan = if n_fft_576 == 32_768 {
+                rfft_plan_32768().as_ref()
+            } else {
+                owned_plan_576 = cached_rfft_plan(n_fft_576);
+                owned_plan_576.as_ref()
+            };
             let mut scratch_576 = plan_576.make_scratch();
-            let n_bins_576 = seg_fft_576.len();
-            let mut shifted_seg = vec![Complex32::default(); n_bins_576];
-            let mut prod_buf = vec![Complex32::default(); n_bins_576];
-            let mut conv_buf = vec![0.0_f32; n_fft_576];
-            let all_sbs: Vec<usize> = (0..mp3_sbs.len()).collect();
+            let n_bins_576 = n_fft_576 / 2 + 1;
+            ws.shifted_seg.resize(n_bins_576, Complex32::default());
+            ws.prod_buf.resize(n_bins_576, Complex32::default());
+            ws.conv_buf.resize(n_fft_576, 0.0_f32);
+            let sb_len_sh = needed_576 - 511;
+            let n_mp3 = mp3_sbs.len();
+            ws.sb_sh_flat.resize(n_mp3 * sb_len_sh, 0.0_f32);
+            if ws.sb_sh_mdct.len() < n_mp3 {
+                ws.sb_sh_mdct.resize_with(n_mp3, Vec::new);
+            }
+            let all_sbs: Vec<usize> = (0..n_mp3).collect();
             let mut z576_ref = 0.0_f64;
+            let bank_fft_mp3_slice = &bank_fft_arc[bank_off..bank_off + n_mp3];
 
             for &delta in &frac_shifts {
                 let step = -2.0 * PI * delta / (n_fft_576 as f64);
                 for k in 0..n_bins_576 {
                     let ang = step * (k as f64);
                     let ph = Complex32::new(ang.cos() as f32, ang.sin() as f32);
-                    shifted_seg[k] = seg_fft_576[k].mul(ph);
+                    ws.shifted_seg[k] = ws.seg_fft[k].mul(ph);
                 }
-                let mut sb_sh: Vec<Vec<f32>> = Vec::with_capacity(bank_fft_mp3.len());
-                for b in 0..bank_fft_mp3.len() {
-                    for k in 0..n_bins_576 {
-                        prod_buf[k] = shifted_seg[k].mul(bank_fft_mp3[b][k]);
-                    }
-                    plan_576.process_inverse(&prod_buf, &mut conv_buf, &mut scratch_576);
-                    sb_sh.push(conv_buf[511..needed_576].to_vec());
+                for b in 0..n_mp3 {
+                    complex_mul_slice(
+                        &ws.shifted_seg[..n_bins_576],
+                        &bank_fft_mp3_slice[b][..n_bins_576],
+                        &mut ws.prod_buf[..n_bins_576],
+                    );
+                    plan_576.process_inverse(
+                        &ws.prod_buf[..n_bins_576],
+                        &mut ws.conv_buf[..n_fft_576],
+                        &mut scratch_576,
+                    );
+                    ws.sb_sh_flat[b * sb_len_sh..(b + 1) * sb_len_sh]
+                        .copy_from_slice(&ws.conv_buf[511..needed_576]);
                 }
-                let m_sub_sh = (needed_576 - 511) / 32;
-                if let Some((c_sh5, mf_sh)) =
-                    compute_pqmf_576_coeffs_per_subband(&sb_sh, &mp3_sbs, m_sub_sh)
-                {
-                    let sb_refs: Vec<&[f32]> = c_sh5.iter().map(Vec::as_slice).collect();
+                let m_sub_sh = sb_len_sh / 32;
+                if let Some(mf_sh) = compute_pqmf_576_coeffs_per_subband_into(
+                    &ws.sb_sh_flat,
+                    sb_len_sh,
+                    &mp3_sbs,
+                    m_sub_sh,
+                    &mut ws.dec_line_buf,
+                    &mut ws.sb_sh_mdct[..n_mp3],
+                ) {
+                    let sb_refs: Vec<&[f32]> =
+                        ws.sb_sh_mdct[..n_mp3].iter().map(Vec::as_slice).collect();
                     let (z_sh5, _, _, _) = score_pqmf_576_subbands(&sb_refs, &all_sbs, mf_sh);
                     if z_sh5 > 0.0 {
                         z576_ref = z576_ref.max(z_sh5);
@@ -2357,44 +3020,44 @@ fn eval_lapped_codec_grid(
             let need_5r = n_all_5r + 512;
             let s5_base = &seg_512_s[..need_5r];
             let n_fft_5r = (need_5r + 256).max(2).next_power_of_two();
-            let plan_5r = RealFftPlan::new(n_fft_5r);
+            let plan_5r = cached_rfft_plan(n_fft_5r);
             let mut scratch_5r = plan_5r.make_scratch();
             let n_bins_5r = n_fft_5r / 2 + 1;
-            let mut pad_5r = vec![0.0_f32; n_fft_5r];
-            pad_5r[..need_5r].copy_from_slice(s5_base);
-            let mut spec_5r = vec![Complex32::default(); n_bins_5r];
-            plan_5r.process(&pad_5r, &mut spec_5r, &mut scratch_5r);
-            let mut shifted_spec = vec![Complex32::default(); n_bins_5r];
-            let mut ifft_out = vec![0.0_f32; n_fft_5r];
+            ws.pad_ref.resize(n_fft_5r, 0.0_f32);
+            ws.pad_ref[..need_5r].copy_from_slice(s5_base);
+            ws.pad_ref[need_5r..n_fft_5r].fill(0.0_f32);
+            ws.spec_ref.resize(n_bins_5r, Complex32::default());
+            plan_5r.process(&ws.pad_ref[..n_fft_5r], &mut ws.spec_ref[..n_bins_5r], &mut scratch_5r);
+            ws.shifted_spec.resize(n_bins_5r, Complex32::default());
+            ws.ifft_out.resize(n_fft_5r, 0.0_f32);
 
             let w_512 = kbd_512_ac3();
             let plan_256 = dct4_plan_256();
-            let mut b8_256 = plan_256.make_batch8_scratch();
             let inv_b = 1.0_f32 / (n_blk_5r as f32);
             let mut z512_ref = 0.0_f64;
+            ws.sp_ref.resize(n_all_5r, 0.0_f32);
+            let mut sc5_sh = [0.0_f64; 256];
 
             for &delta in &frac_shifts {
                 let s5_sh = shift_from_spec(
-                    &spec_5r,
+                    &ws.spec_ref[..n_bins_5r],
                     n_fft_5r,
                     need_5r,
                     delta,
                     &plan_5r,
                     &mut scratch_5r,
-                    &mut shifted_spec,
-                    &mut ifft_out,
+                    &mut ws.shifted_spec[..n_bins_5r],
+                    &mut ws.ifft_out[..n_fft_5r],
                 );
-                let mut sp5_sh = vec![0.0_f32; n_all_5r];
                 for i in (0..n_all_5r).step_by(8) {
-                    plan_256.mdct_sliding_batch8(&s5_sh, i, w_512, &mut b8_256);
-                    let sp = sparsity_batch8(&b8_256.out, k_lo_5b, k_hi_5b);
-                    sp5_sh[i..i + 8].copy_from_slice(&sp);
+                    plan_256.mdct_sliding_batch8(&s5_sh, i, w_512, &mut ws.b8_256);
+                    let sp = sparsity_batch8(&ws.b8_256.out, k_lo_5b, k_hi_5b);
+                    ws.sp_ref[i..i + 8].copy_from_slice(&sp);
                 }
-                let mut sc5_sh = vec![0.0_f64; 256];
                 for o in 0..256 {
                     let mut sum = 0.0_f32;
                     for b in 0..n_blk_5r {
-                        sum += sp5_sh[b * 256 + o];
+                        sum += ws.sp_ref[b * 256 + o];
                     }
                     sc5_sh[o] = (sum * inv_b) as f64;
                 }
@@ -2440,6 +3103,7 @@ fn detect_lapped_codec_grid(
     skip_celt: bool,
     allow_half_probe: bool,
     allow_wma: bool,
+    ws: &mut LatticeWorkspace,
 ) -> LatticeResult {
     if !(41000..=48000).contains(&sr) {
         return LatticeResult::neutral();
@@ -2448,7 +3112,15 @@ fn detect_lapped_codec_grid(
         return LatticeResult::neutral();
     }
     if ceiling_hz.is_none_or(|c| c >= 17500.0) {
-        return eval_lapped_codec_grid(mono, sr, ceiling_hz, skip_celt, allow_half_probe, allow_wma);
+        return eval_lapped_codec_grid(
+            mono,
+            sr,
+            ceiling_hz,
+            skip_celt,
+            allow_half_probe,
+            allow_wma,
+            ws,
+        );
     }
     let eff_ceil = 9500.0_f64.max(ceiling_hz.unwrap_or(9500.0));
     let mut res_adapt = eval_lapped_codec_grid(
@@ -2458,11 +3130,12 @@ fn detect_lapped_codec_grid(
         skip_celt,
         allow_half_probe,
         allow_wma,
+        ws,
     );
     if res_adapt.detected {
         return res_adapt;
     }
-    let res_fb = eval_lapped_codec_grid(mono, sr, None, skip_celt, false, false);
+    let res_fb = eval_lapped_codec_grid(mono, sr, None, skip_celt, false, false, ws);
     if res_fb.detected {
         return res_fb;
     }
@@ -2475,11 +3148,12 @@ fn detect_lapped_codec_grid(
 
 // ─── CHANNEL EXTRACTION & POST-STFT PROBES ───────────────────────────────────
 
-fn extract_channel(blk: &SelectedBlock, ch: usize) -> Vec<f32> {
-    blk.audio
-        .chunks_exact(blk.channels)
-        .map(|f| f[ch])
-        .collect()
+fn extract_channel_into(blk: &SelectedBlock, ch: usize, dst: &mut Vec<f32>) {
+    dst.clear();
+    dst.reserve(blk.n_frames());
+    for f in blk.audio.chunks_exact(blk.channels) {
+        dst.push(f[ch]);
+    }
 }
 
 fn diff_energy(sig: &[f32]) -> f64 {
@@ -2523,27 +3197,32 @@ pub(crate) fn probe_lapped_codec_lattice(
     let best_blk = ranked[0];
     let ceil_opt = Some(ceiling_val as f64);
 
-    let (mono_blk, opp_blk, asym_ch) = if best_blk.channels > 1 && mc_pair.len() >= 2 {
+    let mut ws = LatticeWorkspace::new();
+    let mut has_opp = false;
+    let mut swapped_ch = false;
+    let asym_ch;
+    if best_blk.channels > 1 && mc_pair.len() >= 2 {
         let c0 = mc_pair[0];
         let c1 = mc_pair[1];
-        let ch0_vec = extract_channel(best_blk, c0);
-        let ch1_vec = extract_channel(best_blk, c1);
-        let el = diff_energy(&ch0_vec);
-        let er = diff_energy(&ch1_vec);
-        let asym = (el - er).abs() > 0.25 * el.max(er).max(1e-12);
-        if el >= er {
-            (ch0_vec, Some(ch1_vec), asym)
-        } else {
-            (ch1_vec, Some(ch0_vec), asym)
+        extract_channel_into(best_blk, c0, &mut ws.mono_blk);
+        extract_channel_into(best_blk, c1, &mut ws.opp_blk);
+        let el = diff_energy(&ws.mono_blk);
+        let er = diff_energy(&ws.opp_blk);
+        asym_ch = (el - er).abs() > 0.25 * el.max(er).max(1e-12);
+        if el < er {
+            std::mem::swap(&mut ws.mono_blk, &mut ws.opp_blk);
+            swapped_ch = true;
         }
+        has_opp = true;
     } else {
         let ch0 = if best_blk.channels > 1 && !mc_pair.is_empty() {
             mc_pair[0]
         } else {
             0
         };
-        (extract_channel(best_blk, ch0), None, false)
-    };
+        extract_channel_into(best_blk, ch0, &mut ws.mono_blk);
+        asym_ch = false;
+    }
 
     let mut best_celt_snr = 0.0_f64;
     let mut record = |res: &LatticeResult| {
@@ -2552,38 +3231,40 @@ pub(crate) fn probe_lapped_codec_lattice(
         }
     };
 
-    let mut lat = detect_lapped_codec_grid(&mono_blk, sr, ceil_opt, false, true, true);
+    let mono_slice = std::mem::take(&mut ws.mono_blk);
+    let mut lat = detect_lapped_codec_grid(&mono_slice, sr, ceil_opt, false, true, true, &mut ws);
+    ws.mono_blk = mono_slice;
     record(&lat);
 
-    if !lat.detected && (asym_ch || lat.snr >= 3.2) {
-        if let Some(ref opp) = opp_blk {
-            let lat_opp = detect_lapped_codec_grid(opp, sr, ceil_opt, false, false, false);
-            record(&lat_opp);
-            if lat_opp.detected || lat_opp.snr > lat.snr {
-                lat = lat_opp;
-            }
+    if !lat.detected && (asym_ch || lat.snr >= 3.2) && has_opp {
+        let opp_slice = std::mem::take(&mut ws.opp_blk);
+        let lat_opp = detect_lapped_codec_grid(&opp_slice, sr, ceil_opt, false, false, false, &mut ws);
+        ws.opp_blk = opp_slice;
+        record(&lat_opp);
+        if lat_opp.detected || lat_opp.snr > lat.snr {
+            lat = lat_opp;
         }
     }
 
-    if !lat.detected && best_blk.channels > 1 && mc_pair.len() >= 2 && (asym_ch || lat.snr >= 3.2) {
-        let c0 = mc_pair[0];
-        let c1 = mc_pair[1];
-        let ch0_vec = extract_channel(best_blk, c0);
-        let ch1_vec = extract_channel(best_blk, c1);
-        let mut mid_blk: Vec<f32> = ch0_vec
-            .iter()
-            .zip(ch1_vec.iter())
-            .map(|(&l, &r)| 0.5_f32 * (l + r))
-            .collect();
-        let max_ch_e = dot_f64(&ch0_vec).max(dot_f64(&ch1_vec)).max(0.0);
-        if dot_f64(&mid_blk) <= 1e-6 * max_ch_e {
-            mid_blk = ch0_vec
-                .iter()
-                .zip(ch1_vec.iter())
-                .map(|(&l, &r)| 0.5_f32 * (l - r))
-                .collect();
+    if !lat.detected && has_opp && (asym_ch || lat.snr >= 3.2) {
+        let (ch0_ref, ch1_ref): (&[f32], &[f32]) = if swapped_ch {
+            (&ws.opp_blk, &ws.mono_blk)
+        } else {
+            (&ws.mono_blk, &ws.opp_blk)
+        };
+        ws.mid_blk.resize(ch0_ref.len(), 0.0_f32);
+        for i in 0..ch0_ref.len() {
+            ws.mid_blk[i] = 0.5_f32 * (ch0_ref[i] + ch1_ref[i]);
         }
-        let lat_mid = detect_lapped_codec_grid(&mid_blk, sr, ceil_opt, false, false, false);
+        let max_ch_e = dot_f64(ch0_ref).max(dot_f64(ch1_ref)).max(0.0);
+        if dot_f64(&ws.mid_blk) <= 1e-6 * max_ch_e {
+            for i in 0..ch0_ref.len() {
+                ws.mid_blk[i] = 0.5_f32 * (ch0_ref[i] - ch1_ref[i]);
+            }
+        }
+        let mid_slice = std::mem::take(&mut ws.mid_blk);
+        let lat_mid = detect_lapped_codec_grid(&mid_slice, sr, ceil_opt, false, false, false, &mut ws);
+        ws.mid_blk = mid_slice;
         record(&lat_mid);
         if lat_mid.detected || lat_mid.snr > lat.snr {
             lat = lat_mid;
@@ -2597,13 +3278,11 @@ pub(crate) fn probe_lapped_codec_lattice(
         if sec_blk.n_frames() < 24576 {
             continue;
         }
-        let sec_mono = if sec_blk.channels > 1 && mc_pair.len() >= 2 {
-            let ch0_vec = extract_channel(sec_blk, mc_pair[0]);
-            let ch1_vec = extract_channel(sec_blk, mc_pair[1]);
-            if diff_energy(&ch0_vec) >= diff_energy(&ch1_vec) {
-                ch0_vec
-            } else {
-                ch1_vec
+        if sec_blk.channels > 1 && mc_pair.len() >= 2 {
+            extract_channel_into(sec_blk, mc_pair[0], &mut ws.sec_mono);
+            extract_channel_into(sec_blk, mc_pair[1], &mut ws.mid_blk);
+            if diff_energy(&ws.sec_mono) < diff_energy(&ws.mid_blk) {
+                std::mem::swap(&mut ws.sec_mono, &mut ws.mid_blk);
             }
         } else {
             let ch0 = if sec_blk.channels > 1 && !mc_pair.is_empty() {
@@ -2611,10 +3290,12 @@ pub(crate) fn probe_lapped_codec_lattice(
             } else {
                 0
             };
-            extract_channel(sec_blk, ch0)
-        };
+            extract_channel_into(sec_blk, ch0, &mut ws.sec_mono);
+        }
+        let sec_slice = std::mem::take(&mut ws.sec_mono);
         let lat_sec =
-            detect_lapped_codec_grid(&sec_mono, sr, ceil_opt, false, false, sec_idx == 0);
+            detect_lapped_codec_grid(&sec_slice, sr, ceil_opt, false, false, sec_idx == 0, &mut ws);
+        ws.sec_mono = sec_slice;
         record(&lat_sec);
         if lat_sec.detected && (sec_idx == 0 || lat_sec.family == Some(FAM_CELT_960)) {
             lat = lat_sec;
@@ -2625,27 +3306,30 @@ pub(crate) fn probe_lapped_codec_lattice(
         if let Some((u_audio, u_channels)) = unclipped_block {
             let u_frames = u_audio.len() / u_channels.max(1);
             if u_frames >= 24576 {
-                let u_chans: Vec<Vec<f32>> = if u_channels > 1 && mc_pair.len() >= 2 {
-                    vec![
-                        u_audio
-                            .chunks_exact(u_channels)
-                            .map(|f| f[mc_pair[0]])
-                            .collect(),
-                        u_audio
-                            .chunks_exact(u_channels)
-                            .map(|f| f[mc_pair[1]])
-                            .collect(),
-                    ]
+                let ch_indices: &[usize] = if u_channels > 1 && mc_pair.len() >= 2 {
+                    &mc_pair[..2]
+                } else if u_channels > 1 && !mc_pair.is_empty() {
+                    &mc_pair[..1]
                 } else {
-                    let ch0 = if u_channels > 1 && !mc_pair.is_empty() {
-                        mc_pair[0]
-                    } else {
-                        0
-                    };
-                    vec![u_audio.chunks_exact(u_channels).map(|f| f[ch0]).collect()]
+                    &[0]
                 };
-                for u_mono in &u_chans {
-                    let lat_u = detect_lapped_codec_grid(u_mono, sr, ceil_opt, false, false, false);
+                for &ch in ch_indices {
+                    ws.sec_mono.clear();
+                    ws.sec_mono.reserve(u_frames);
+                    for f in u_audio.chunks_exact(u_channels) {
+                        ws.sec_mono.push(f[ch]);
+                    }
+                    let u_slice = std::mem::take(&mut ws.sec_mono);
+                    let lat_u = detect_lapped_codec_grid(
+                        &u_slice,
+                        sr,
+                        ceil_opt,
+                        false,
+                        false,
+                        false,
+                        &mut ws,
+                    );
+                    ws.sec_mono = u_slice;
                     record(&lat_u);
                     if lat_u.detected {
                         lat = lat_u;
@@ -2721,27 +3405,30 @@ pub(crate) fn probe_hires_lapped_codec_lattice(
     let best_blk = ranked[0];
     let best_start = best_blk.start;
 
-    let (mono_blk, opp_blk, asym_ch) = if best_blk.channels > 1 && mc_pair.len() >= 2 {
+    let mut ws = LatticeWorkspace::new();
+    let mut has_opp = false;
+    let asym_ch;
+    if best_blk.channels > 1 && mc_pair.len() >= 2 {
         let c0 = mc_pair[0];
         let c1 = mc_pair[1];
-        let ch0_vec = extract_channel(best_blk, c0);
-        let ch1_vec = extract_channel(best_blk, c1);
-        let el = diff_energy(&ch0_vec);
-        let er = diff_energy(&ch1_vec);
-        let asym = el.min(er) < 0.25 * el.max(er).max(1e-12);
-        if el >= er {
-            (ch0_vec, Some(ch1_vec), asym)
-        } else {
-            (ch1_vec, Some(ch0_vec), asym)
+        extract_channel_into(best_blk, c0, &mut ws.mono_blk);
+        extract_channel_into(best_blk, c1, &mut ws.opp_blk);
+        let el = diff_energy(&ws.mono_blk);
+        let er = diff_energy(&ws.opp_blk);
+        asym_ch = el.min(er) < 0.25 * el.max(er).max(1e-12);
+        if el < er {
+            std::mem::swap(&mut ws.mono_blk, &mut ws.opp_blk);
         }
+        has_opp = true;
     } else {
         let ch0 = if best_blk.channels > 1 && !mc_pair.is_empty() {
             mc_pair[0]
         } else {
             0
         };
-        (extract_channel(best_blk, ch0), None, false)
-    };
+        extract_channel_into(best_blk, ch0, &mut ws.mono_blk);
+        asym_ch = false;
+    }
 
     let eff_ceil = if ceiling_val >= 16500 {
         None
@@ -2749,7 +3436,7 @@ pub(crate) fn probe_hires_lapped_codec_lattice(
         Some(ceiling_val as f64)
     };
 
-    let probe_channel = |ch_blk: &[f32]| -> LatticeResult {
+    let probe_channel = |ch_blk: &[f32], ws: &mut LatticeWorkspace| -> LatticeResult {
         let mut best_res = LatticeResult::neutral();
         for &tgt_sr in &target_rates {
             let sig_dec = decimate_hires_to_target(ch_blk, sr, tgt_sr, best_start);
@@ -2757,7 +3444,8 @@ pub(crate) fn probe_hires_lapped_codec_lattice(
                 continue;
             }
             let skip_celt = tgt_sr == 44100 && target_rates.contains(&48000);
-            let cand = detect_lapped_codec_grid(&sig_dec, tgt_sr, eff_ceil, skip_celt, false, true);
+            let cand =
+                detect_lapped_codec_grid(&sig_dec, tgt_sr, eff_ceil, skip_celt, false, true, ws);
             if better_hires_lattice(&cand, &best_res) {
                 best_res = cand.clone();
             }
@@ -2768,15 +3456,18 @@ pub(crate) fn probe_hires_lapped_codec_lattice(
         best_res
     };
 
-    let mut lat = probe_channel(&mono_blk);
+    let mono_slice = std::mem::take(&mut ws.mono_blk);
+    let mut lat = probe_channel(&mono_slice, &mut ws);
+    ws.mono_blk = mono_slice;
     if !(lat.detected && is_high_selectivity_family(lat.family))
         && (asym_ch || lat.snr >= 6.5)
+        && has_opp
     {
-        if let Some(ref opp) = opp_blk {
-            let lat_opp = probe_channel(opp);
-            if better_hires_lattice(&lat_opp, &lat) {
-                lat = lat_opp;
-            }
+        let opp_slice = std::mem::take(&mut ws.opp_blk);
+        let lat_opp = probe_channel(&opp_slice, &mut ws);
+        ws.opp_blk = opp_slice;
+        if better_hires_lattice(&lat_opp, &lat) {
+            lat = lat_opp;
         }
     }
 
@@ -2959,5 +3650,86 @@ mod tests {
             pqmf_mdct36_line_avx2(&ok_dec, basis_t, &mut short_out, 16);
         }));
         assert!(res_out.is_err(), "expected runtime panic on undersized out_slice");
+    }
+
+    #[test]
+    fn rfft_36_zero_mean_matches_direct_trig_reference() {
+        let mut c36 = [0.0_f64; 36];
+        for (i, slot) in c36.iter_mut().enumerate() {
+            *slot = ((i as f64) * 0.41).sin() + 0.25 * ((i as f64) * 1.13).cos() + 0.7;
+        }
+        let got = rfft_36_zero_mean_f64(&c36);
+        let mean = c36.iter().sum::<f64>() / 36.0;
+        for k in 0..19 {
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            let step = -2.0 * PI * (k as f64) / 36.0;
+            for t in 0..36 {
+                let v = c36[t] - mean;
+                let ang = step * (t as f64);
+                re += v * ang.cos();
+                im += v * ang.sin();
+            }
+            assert!((got[k].0 - re).abs() < 1e-12, "k={k} re mismatch");
+            assert!((got[k].1 - im).abs() < 1e-12, "k={k} im mismatch");
+        }
+    }
+
+    #[test]
+    fn lattice_simd_helpers_match_scalar_on_boundary_and_unaligned_lengths() {
+        let mut seed = 0xDEAD_BEEFu32;
+        let mut rng_f32 = || -> f32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32) / 16777216.0 - 0.5
+        };
+
+        for &len in &[0usize, 1, 3, 7, 8, 15, 17, 65] {
+            for &unalign in &[0usize, 1] {
+                let a: Vec<Complex32> = (0..len + unalign)
+                    .map(|_| Complex32::new(rng_f32(), rng_f32()))
+                    .collect();
+                let b: Vec<Complex32> = (0..len + unalign)
+                    .map(|_| Complex32::new(rng_f32(), rng_f32()))
+                    .collect();
+                let mut d_simd = vec![Complex32::default(); len + unalign];
+                let mut d_scal = vec![Complex32::default(); len + unalign];
+                complex_mul_slice(&a[unalign..], &b[unalign..], &mut d_simd[unalign..]);
+                complex_mul_slice_scalar(&a[unalign..], &b[unalign..], &mut d_scal[unalign..]);
+                for i in 0..len {
+                    let gs = d_simd[unalign + i];
+                    let es = d_scal[unalign + i];
+                    assert!((gs.re - es.re).abs() < 1e-6 && (gs.im - es.im).abs() < 1e-6);
+                }
+            }
+        }
+
+        // count_lt_18 exactness
+        let mut arr = [0.0_f32; 18];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = (i as f32) * 0.1;
+        }
+        for &thr in &[-0.1_f32, 0.0, 0.55, 1.65, 2.0] {
+            let expected = arr.iter().filter(|&&v| v < thr).count();
+            assert_eq!(count_lt_18(&arr, thr), expected, "thr={thr}");
+        }
+
+        // pqmf32_rms32_subband SIMD vs scalar on boundary n_fo & unaligned slice
+        for &n_fo in &[1usize, 3, 7, 8, 15, 17] {
+            for &unalign in &[0usize, 1] {
+                let row: Vec<f32> = (0..(n_fo + 5) * 32 + unalign)
+                    .map(|_| rng_f32())
+                    .collect();
+                let mut dst_simd = vec![0.0_f32; n_fo * 32 + unalign];
+                let mut dst_scal = vec![0.0_f32; n_fo * 32 + unalign];
+                pqmf32_rms32_subband(&row[unalign..], n_fo, &mut dst_simd[unalign..]);
+                pqmf32_rms32_subband_scalar(&row[unalign..], n_fo, &mut dst_scal[unalign..]);
+                for i in 0..n_fo * 32 {
+                    assert!(
+                        (dst_simd[unalign + i] - dst_scal[unalign + i]).abs() < 1e-6,
+                        "n_fo={n_fo} unalign={unalign} i={i}"
+                    );
+                }
+            }
+        }
     }
 }

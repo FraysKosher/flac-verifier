@@ -6,6 +6,7 @@
 //! Exports:
 //! - `fv_engine_version_ptr` / `fv_engine_version_len`
 //! - `fv_alloc` / `fv_dealloc`
+//! - `fv_ensure_input_buf` / `fv_input_buf_release` / `fv_input_buf_cap`
 //! - `fv_result_ptr` / `fv_result_len` / `fv_result_clear`
 //! - `fv_analyze_flac`           -> full Engine 17.6 forensic JSON (16/24/32-bit RFC 9639)
 //! - `fv_analyze_and_spectrogram`-> single-pass forensic JSON + `[height, width]` u8 dBFS grid
@@ -15,6 +16,7 @@
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
+use std::io::Write;
 use std::slice;
 
 use flac_verifier_core::diagnostic::{
@@ -28,23 +30,35 @@ use flac_verifier_core::{
 };
 use serde_json::{json, Value};
 
+/// Maximum reusable input scratch capacity retained across calls per worker (8 MiB).
+/// Larger tracks shrink the buffer immediately after analysis so multi-worker pools
+/// do not permanently pin large allocations in WASM linear memory.
+const MAX_RETAINED_WASM_INPUT_BYTES: usize = 8 * 1024 * 1024;
+
 thread_local! {
     static RESULT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static INPUT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-fn store_result(bytes: Vec<u8>) -> usize {
-    let len = bytes.len();
+fn with_result_buf<F>(f: F) -> usize
+where
+    F: FnOnce(&mut Vec<u8>),
+{
     RESULT_BUF.with(|cell| {
-        *cell.borrow_mut() = bytes;
-    });
-    len
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        f(&mut buf);
+        buf.len()
+    })
 }
 
 fn store_json(val: &Value) -> usize {
-    let bytes = serde_json::to_vec(val).unwrap_or_else(|e| {
-        format!(r#"{{"error":"serialization failed: {e}"}}"#).into_bytes()
-    });
-    store_result(bytes)
+    with_result_buf(|out| {
+        if let Err(e) = serde_json::to_writer(&mut *out, val) {
+            out.clear();
+            let _ = out.write_all(format!(r#"{{"error":"serialization failed: {e}"}}"#).as_bytes());
+        }
+    })
 }
 
 #[no_mangle]
@@ -103,6 +117,42 @@ pub extern "C" fn fv_result_clear() {
         buf.clear();
         buf.shrink_to_fit();
     });
+}
+
+/// Ensures the reusable thread-local input buffer has at least `len` bytes of
+/// capacity and returns its writable linear-memory pointer (or null if `len == 0`).
+#[no_mangle]
+pub extern "C" fn fv_ensure_input_buf(len: usize) -> *mut u8 {
+    if len == 0 || len > (isize::MAX as usize) {
+        return core::ptr::null_mut();
+    }
+    INPUT_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        if buf.capacity() < len {
+            buf.reserve_exact(len);
+        }
+        buf.as_mut_ptr()
+    })
+}
+
+/// Shrinks the reusable input buffer when its capacity exceeds
+/// `MAX_RETAINED_WASM_INPUT_BYTES` (8 MiB) so large tracks do not stay pinned.
+#[no_mangle]
+pub extern "C" fn fv_input_buf_release() {
+    INPUT_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        if buf.capacity() > MAX_RETAINED_WASM_INPUT_BYTES {
+            buf.shrink_to_fit();
+        }
+    });
+}
+
+/// Returns the current retained capacity of the reusable input buffer in bytes.
+#[no_mangle]
+pub extern "C" fn fv_input_buf_cap() -> usize {
+    INPUT_BUF.with(|cell| cell.borrow().capacity())
 }
 
 /// Runs full Engine 17.6 forensic analysis over in-memory FLAC bytes.
@@ -210,26 +260,27 @@ pub unsafe extern "C" fn fv_analyze_and_spectrogram(
 
     let (result, spec_opt) =
         analyze_flac_bytes_with_spectrogram(bytes, &filename, mode, sec_opt, safe_w, safe_h);
-    let json_bytes = serde_json::to_vec(&result).unwrap_or_else(|e| {
-        format!(r#"{{"error":"serialization failed: {e}"}}"#).into_bytes()
-    });
-    let extra = spec_opt
-        .as_ref()
-        .map_or(0, |g| 28 + g.grid_bytes.len());
-    let mut out = Vec::with_capacity(8 + json_bytes.len() + extra);
-    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(if spec_opt.is_some() { 1u32 } else { 0u32 }).to_le_bytes());
-    out.extend_from_slice(&json_bytes);
-    if let Some(grid) = spec_opt {
-        out.extend_from_slice(&(grid.width as u32).to_le_bytes());
-        out.extend_from_slice(&(grid.height as u32).to_le_bytes());
-        out.extend_from_slice(&grid.sample_rate.to_le_bytes());
-        out.extend_from_slice(&grid.duration_s.to_le_bytes());
-        out.extend_from_slice(&grid.min_db.to_le_bytes());
-        out.extend_from_slice(&grid.max_db.to_le_bytes());
-        out.extend_from_slice(&grid.grid_bytes);
-    }
-    store_result(out)
+    with_result_buf(|out| {
+        out.resize(8, 0);
+        if let Err(e) = serde_json::to_writer(&mut *out, &result) {
+            out.truncate(8);
+            let _ = out.write_all(format!(r#"{{"error":"serialization failed: {e}"}}"#).as_bytes());
+        }
+        let json_len = (out.len() - 8) as u32;
+        let spec_status = if spec_opt.is_some() { 1u32 } else { 0u32 };
+        out[0..4].copy_from_slice(&json_len.to_le_bytes());
+        out[4..8].copy_from_slice(&spec_status.to_le_bytes());
+        if let Some(grid) = spec_opt {
+            out.reserve(28 + grid.grid_bytes.len());
+            out.extend_from_slice(&(grid.width as u32).to_le_bytes());
+            out.extend_from_slice(&(grid.height as u32).to_le_bytes());
+            out.extend_from_slice(&grid.sample_rate.to_le_bytes());
+            out.extend_from_slice(&grid.duration_s.to_le_bytes());
+            out.extend_from_slice(&grid.min_db.to_le_bytes());
+            out.extend_from_slice(&grid.max_db.to_le_bytes());
+            out.extend_from_slice(&grid.grid_bytes);
+        }
+    })
 }
 
 /// Applies album-level coherence to a UTF-8 JSON array of track result objects.
@@ -248,10 +299,16 @@ pub unsafe extern "C" fn fv_apply_album_coherence(json_ptr: *const u8, json_len:
     match serde_json::from_slice::<Value>(raw) {
         Ok(Value::Array(mut arr)) => {
             let updated = apply_album_coherence(&mut arr);
-            store_json(&json!({
-                "updated": updated,
-                "results": arr,
-            }))
+            with_result_buf(|out| {
+                let _ = write!(out, r#"{{"updated":{updated},"results":"#);
+                if let Err(e) = serde_json::to_writer(&mut *out, &arr) {
+                    out.clear();
+                    let _ = out
+                        .write_all(format!(r#"{{"error":"serialization failed: {e}"}}"#).as_bytes());
+                    return;
+                }
+                out.push(b'}');
+            })
         }
         Ok(_) => store_json(&json!({"error": "expected JSON array of track results"})),
         Err(e) => store_json(&json!({"error": format!("invalid JSON: {e}")})),
@@ -292,8 +349,8 @@ pub unsafe extern "C" fn fv_spectrogram_grid(
     let safe_h = (height as usize).clamp(16, 4096);
 
     match compute_spectrogram_grid_bytes(bytes, safe_w, safe_h) {
-        Ok(grid) => {
-            let mut out = Vec::with_capacity(32 + grid.grid_bytes.len());
+        Ok(grid) => with_result_buf(|out| {
+            out.reserve(32 + grid.grid_bytes.len());
             out.extend_from_slice(&(grid.width as u32).to_le_bytes());
             out.extend_from_slice(&(grid.height as u32).to_le_bytes());
             out.extend_from_slice(&grid.sample_rate.to_le_bytes());
@@ -302,14 +359,12 @@ pub unsafe extern "C" fn fv_spectrogram_grid(
             out.extend_from_slice(&grid.min_db.to_le_bytes());
             out.extend_from_slice(&grid.max_db.to_le_bytes());
             out.extend_from_slice(&grid.grid_bytes);
-            store_result(out)
-        }
-        Err(msg) => {
-            let mut out = Vec::with_capacity(16 + msg.len());
+        }),
+        Err(msg) => with_result_buf(|out| {
+            out.reserve(16 + msg.len());
             out.extend_from_slice(&[0u8; 16]);
             out.extend_from_slice(msg.as_bytes());
-            store_result(out)
-        }
+        }),
     }
 }
 

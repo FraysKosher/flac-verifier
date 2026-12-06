@@ -5,6 +5,9 @@
 import { cacheKey } from './cache.js';
 
 const TIMEOUT_MESSAGE = 'File took too long to analyze. Re-analyze it, or use the desktop app.';
+const MAX_PREFETCH_FILES = 2;
+const MAX_PREFETCH_BYTES = 64 * 1024 * 1024;
+const MAX_ACTIVE_ALBUMS = 2;
 const basename = (p) => p.slice(p.lastIndexOf('/') + 1);
 
 export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, base, fileTimeoutMs = 600000 }) {
@@ -21,8 +24,19 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
   function makeRun() {
     const run = {
       alive: true, limit: poolSize, workers: [], waiters: [], nextId: 1,
+      prefetchFiles: 0, prefetchBytes: 0, prefetchWaiters: [],
     };
     run.emit = (event) => { if (run.alive) onEvent(event); };
+
+    function drainPrefetchWaiters() {
+      while (run.alive && run.prefetchWaiters.length > 0) {
+        if (run.prefetchFiles >= MAX_PREFETCH_FILES) break;
+        const next = run.prefetchWaiters[0];
+        if (run.prefetchBytes + next.size > MAX_PREFETCH_BYTES) break;
+        run.prefetchWaiters.shift();
+        next.start();
+      }
+    }
 
     function drop(w) {
       const i = run.workers.indexOf(w);
@@ -110,9 +124,102 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
       }
     }
 
+    // Send an analyze request with bounded main-thread file.arrayBuffer() prefetch
+    // (<= 2 files and <= 64 MiB total queued) and zero-copy ArrayBuffer transfer.
+    async function requestAnalyze(file, vpath, mode, seconds) {
+      const size = Number(file?.size) || 0;
+      const canPrefetch = typeof file?.arrayBuffer === 'function'
+        && size > 0
+        && size <= MAX_PREFETCH_BYTES;
+
+      let bufPromise = null;
+      let reserved = false;
+      let waiterEntry = null;
+
+      const releasePrefetch = () => {
+        if (waiterEntry) {
+          const idx = run.prefetchWaiters.indexOf(waiterEntry);
+          if (idx >= 0) run.prefetchWaiters.splice(idx, 1);
+          waiterEntry = null;
+        }
+        if (reserved) {
+          reserved = false;
+          run.prefetchFiles = Math.max(0, run.prefetchFiles - 1);
+          run.prefetchBytes = Math.max(0, run.prefetchBytes - size);
+          drainPrefetchWaiters();
+        }
+      };
+
+      const startPrefetch = () => {
+        if (reserved || bufPromise || !run.alive) return;
+        reserved = true;
+        run.prefetchFiles += 1;
+        run.prefetchBytes += size;
+        bufPromise = file.arrayBuffer().then(
+          (buf) => ({ buf }),
+          (err) => {
+            releasePrefetch();
+            return { err };
+          },
+        );
+      };
+
+      const hasIdleNow = run.workers.some((w) => !w.busy);
+      if (canPrefetch && !hasIdleNow) {
+        if (run.prefetchFiles < MAX_PREFETCH_FILES && run.prefetchBytes + size <= MAX_PREFETCH_BYTES) {
+          startPrefetch();
+        } else {
+          waiterEntry = { size, start: startPrefetch };
+          run.prefetchWaiters.push(waiterEntry);
+        }
+      }
+
+      let w;
+      try {
+        w = await acquire();
+      } catch (err) {
+        releasePrefetch();
+        throw err;
+      }
+
+      let timer;
+      try {
+        let bytes = null;
+        let transfer = [];
+        if (bufPromise) {
+          const prefetched = await bufPromise;
+          releasePrefetch();
+          if (prefetched.err) throw prefetched.err;
+          bytes = prefetched.buf;
+          if (bytes instanceof ArrayBuffer) {
+            transfer = [bytes];
+          }
+        } else if (waiterEntry) {
+          const idx = run.prefetchWaiters.indexOf(waiterEntry);
+          if (idx >= 0) run.prefetchWaiters.splice(idx, 1);
+          waiterEntry = null;
+        }
+
+        if (!run.alive) throw new Error('stopped');
+        const id = run.nextId++;
+        const reply = new Promise((resolve, reject) => w.pending.set(id, { resolve, reject }));
+        timer = setTimeout(() => w.fail(new Error(TIMEOUT_MESSAGE)), fileTimeoutMs);
+        timer.unref?.();
+        const msg = bytes
+          ? { type: 'analyze', id, file, bytes, vpath, mode, seconds }
+          : { type: 'analyze', id, file, vpath, mode, seconds };
+        w.postMessage(msg, transfer);
+        return await reply;
+      } finally {
+        releasePrefetch();
+        clearTimeout(timer);
+        release(w);
+      }
+    }
+
     run.call = async (fn, ...args) => (await request({ type: 'call', fn, args })).value;
     run.analyze = (file, vpath, mode, seconds) =>
-      request({ type: 'analyze', file, vpath, mode, seconds });
+      requestAnalyze(file, vpath, mode, seconds);
     return run;
   }
 
@@ -134,10 +241,15 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
       const fromCache = !!entry;
       if (!entry) {
         const r = await run.analyze(track.file, track.vpath, opts.mode, opts.seconds ?? null);
-        entry = { json: r.json, png: r.png ?? null, spec: r.spec ?? null };
+        entry = {
+          json: r.json,
+          png: r.png ?? null,
+          spec: r.spec ?? null,
+          disposition: r.disposition,
+        };
         try { await cache.put(key, entry); } catch { /* ignore */ }
       }
-      const kind = await run.call('disposition', entry.json);
+      const kind = entry.disposition || (await run.call('disposition', entry.json));
       return { track, json: entry.json, png: entry.png ?? null, spec: entry.spec ?? null, fromCache, kind };
     } catch (err) {
       if (err.fatal) throw err;
@@ -148,7 +260,7 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
     }
   }
 
-  async function processAlbum(run, album, opts) {
+  async function processAlbum(run, album, opts, albumIdx = 0, turnCtrl = null) {
     const order = await sorted(run, album.tracks.map((t) => basename(t.vpath)));
     const orderIndex = new Map(order.map((name, idx) => [name, idx]));
     const byName = new Map(album.tracks.map((t) => [basename(t.vpath), t]));
@@ -159,9 +271,26 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
       const sb = Number(byName.get(b)?.file?.size) || 0;
       return sb - sa;
     });
+    const buffered = [];
+    const flushBuffered = () => {
+      if (!buffered.length) return;
+      for (const ev of buffered) run.emit(ev);
+      buffered.length = 0;
+    };
+    if (turnCtrl) turnCtrl.registerFlusher(albumIdx, flushBuffered);
+
+    const emitOrBuffer = (ev) => {
+      if (!turnCtrl || turnCtrl.getTurn() === albumIdx) {
+        flushBuffered();
+        run.emit(ev);
+      } else {
+        buffered.push(ev);
+      }
+    };
+
     const held = [];
     const ok = [];
-    const emitTrack = (r, result, extra = {}) => run.emit({
+    const emitTrack = (r, result, extra = {}) => emitOrBuffer({
       type: 'track', album: album.key, relPath: r.track.relPath,
       result, png: r.png, spec: r.spec ?? null, fromCache: r.fromCache, ...extra,
     });
@@ -174,12 +303,12 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
     }));
     if (held.length) {
       ok.sort((a, b) => orderIndex.get(basename(a.track.vpath)) - orderIndex.get(basename(b.track.vpath)));
-      const results = ok.map((r) => JSON.parse(r.json));
+      const payloadJson = `[${ok.map((r) => r.json).join(',')}]`;
       const coherent = new Map();
       let failed = true;
       for (let attempt = 0; attempt < 2 && failed; attempt++) {
         try {
-          const out = JSON.parse(await run.call('album_coherence', JSON.stringify(results)));
+          const out = JSON.parse(await run.call('album_coherence', payloadJson));
           for (const res of out) coherent.set(res.ruta, res);
           failed = false;
         } catch (err) {
@@ -191,13 +320,16 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
         emitTrack(r, coherent.get(r.track.vpath) ?? JSON.parse(r.json), failed ? { coherence_failed: true } : {});
       }
       if (failed) {
-        run.emit({
+        emitOrBuffer({
           type: 'album-warning', album: album.key,
           message: 'Album consistency check failed. Re-analyze this album.',
         });
       }
     }
+    if (turnCtrl) await turnCtrl.waitTurn(albumIdx);
+    flushBuffered();
     run.emit({ type: 'album-done', album: album.key });
+    if (turnCtrl) turnCtrl.advanceTurn();
   }
 
   async function runAll(albums, opts) {
@@ -208,7 +340,41 @@ export function createScheduler({ workerFactory, poolSize = 2, cache, onEvent, b
       run.emit({ type: 'start', total: albums.reduce((n, a) => n + a.tracks.length, 0) });
       const keys = await sorted(run, albums.map((a) => a.key));
       const byKey = new Map(albums.map((a) => [a.key, a]));
-      for (const key of keys) await processAlbum(run, byKey.get(key), opts);
+      const maxActive = run.limit > 1 ? Math.min(MAX_ACTIVE_ALBUMS, keys.length) : 1;
+
+      if (maxActive <= 1) {
+        for (const key of keys) await processAlbum(run, byKey.get(key), opts);
+      } else {
+        let emitTurn = 0;
+        const turnWaiters = new Map();
+        const flushers = new Map();
+        const turnCtrl = {
+          getTurn: () => emitTurn,
+          registerFlusher: (idx, fn) => flushers.set(idx, fn),
+          waitTurn: (idx) => (idx === emitTurn
+            ? Promise.resolve()
+            : new Promise((resolve) => turnWaiters.set(idx, resolve))),
+          advanceTurn: () => {
+            flushers.delete(emitTurn);
+            emitTurn += 1;
+            const flushNext = flushers.get(emitTurn);
+            if (flushNext) flushNext();
+            const wake = turnWaiters.get(emitTurn);
+            if (wake) {
+              turnWaiters.delete(emitTurn);
+              wake();
+            }
+          },
+        };
+        let nextAlbum = 0;
+        await Promise.all(Array.from({ length: maxActive }, async () => {
+          while (run.alive) {
+            const idx = nextAlbum++;
+            if (idx >= keys.length) break;
+            await processAlbum(run, byKey.get(keys[idx]), opts, idx, turnCtrl);
+          }
+        }));
+      }
       run.emit({ type: 'done' });
     } catch (err) {
       if (run.alive) {

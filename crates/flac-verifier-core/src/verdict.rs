@@ -8,6 +8,7 @@
 //! - Insertion-order tie-breaking matching Python `collections.Counter.most_common(1)`;
 //! - Exact `finding_codes`, `problemas`, `notes`, and `evidencias_forenses` contracts.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Serialize;
@@ -453,6 +454,12 @@ fn get_str_list(map: &Map<String, Value>, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn is_str_list_empty(map: &Map<String, Value>, key: &str) -> bool {
+    map.get(key)
+        .and_then(|v| v.as_array())
+        .is_none_or(|arr| !arr.iter().any(|item| item.is_string()))
+}
+
 /// Formats a `serde_json::Value` the same way Python's `f"{val}"` does.
 fn fmt_py_value(val: Option<&Value>, missing: &str) -> String {
     match val {
@@ -765,9 +772,7 @@ pub fn calculate_score(
 
     if !get_bool(spectrum, "error") {
         let ceiling = get_f64_or(spectrum, "techo_hz", 0.0);
-        let category = get_str(spectrum, "clase_corte")
-            .unwrap_or("no_cutoff")
-            .to_string();
+        let category = get_str(spectrum, "clase_corte").unwrap_or("no_cutoff");
         let rel_cutoff = get_f64_opt(spectrum, "distancia_nyquist");
         let rel_ceiling = match get_f64_opt(spectrum, "techo_rel_nyquist") {
             Some(v) => v,
@@ -832,7 +837,7 @@ pub fn calculate_score(
 
         // 2. High band.
         let bits_ok_acoustic = !get_bool(bdi, "aplica") || has_clean_active_24bit_lattice(Some(bdi));
-        let codec_clean_core = is_codec_clean_core(spectrum, &category, rel_cutoff);
+        let codec_clean_core = is_codec_clean_core(spectrum, category, rel_cutoff);
         let without_signatures_lossy = codec_clean_core
             && !get_bool(spectrum, "clipping_reconstruccion_lossy")
             && !get_bool(spectrum, "islas_mdct_sfb21")
@@ -1711,14 +1716,21 @@ pub fn calculate_score(
 /// Applies `calculate_score` plus the facade post-notes (`DoP 1.0`, `es_estacionario`),
 /// rounds `score` to 4 decimals, and computes `evidencias_forenses` in place.
 pub fn finalize_track_verdict(result: &mut Map<String, Value>) {
-    let meta = get_obj(result, "meta").cloned().unwrap_or_default();
-    let bdi = get_obj(result, "bdi").cloned().unwrap_or_default();
-    let mut esp = get_obj(result, "esp").cloned().unwrap_or_default();
+    let mut esp = match result.get_mut("esp") {
+        Some(Value::Object(m)) => std::mem::take(m),
+        _ => Map::new(),
+    };
 
-    let eval = calculate_score(&meta, &mut esp, &bdi);
+    let (eval, is_dop) = {
+        let empty = Map::new();
+        let meta = get_obj(result, "meta").unwrap_or(&empty);
+        let bdi = get_obj(result, "bdi").unwrap_or(&empty);
+        let eval = calculate_score(meta, &mut esp, bdi);
+        let is_dop = get_obj(bdi, "forense_bits").is_some_and(|f| get_bool(f, "es_flujo_dop"));
+        (eval, is_dop)
+    };
+
     let mut notes = eval.notes;
-
-    let is_dop = get_obj(&bdi, "forense_bits").is_some_and(|f| get_bool(f, "es_flujo_dop"));
     if is_dop {
         notes.push(
             "DSD over PCM (DoP 1.0) stream: 0x05/0xFA framing markers detected in top byte"
@@ -1736,7 +1748,11 @@ pub fn finalize_track_verdict(result: &mut Map<String, Value>) {
         );
     }
 
-    result.insert("esp".to_string(), Value::Object(esp));
+    if let Some(Value::Object(slot)) = result.get_mut("esp") {
+        *slot = esp;
+    } else {
+        result.insert("esp".to_string(), Value::Object(esp));
+    }
     result.insert("score".to_string(), json!(round_half_even(eval.score, 4)));
     result.insert("veredicto".to_string(), json!(eval.verdict.as_str()));
     result.insert("problemas".to_string(), json!(eval.problems));
@@ -1819,10 +1835,13 @@ pub fn deserves_album_coherence(result: &Map<String, Value>) -> bool {
     }
 
     let allow_24b_dark_vhs = allows_24b_dark_vhs_rescue(sr, bits, Some(bdi), spectrum);
-    let problems = get_str_list(result, "problemas");
+    let problems_arr = result.get("problemas").and_then(|v| v.as_array());
+    let problems_str_count = problems_arr
+        .map(|arr| arr.iter().filter(|item| item.as_str().is_some()).count())
+        .unwrap_or(0);
 
     if let Some(Value::Array(codes)) = spectrum.get("finding_codes") {
-        if codes.len() == problems.len() {
+        if codes.len() == problems_str_count {
             let hires_clean_bits =
                 !get_bool(bdi, "aplica") || get_str(bdi, "lsbs") == Some("active");
             for raw_code in codes {
@@ -1877,23 +1896,28 @@ pub fn deserves_album_coherence(result: &Map<String, Value>) -> bool {
         allowed.push("below the cd band");
         allowed.push("not backed by content");
     }
-    for problem in &problems {
-        let low = problem.to_lowercase();
-        if allowed.iter().any(|t| low.contains(t)) {
-            continue;
+    if let Some(arr) = problems_arr {
+        for item in arr {
+            let Some(problem) = item.as_str() else {
+                continue;
+            };
+            let low = problem.to_lowercase();
+            if allowed.iter().any(|t| low.contains(t)) {
+                continue;
+            }
+            if allow_24b_dark_vhs
+                && (low.contains("not backed by the content")
+                    || low.contains("not backed by spectral bandwidth"))
+            {
+                continue;
+            }
+            if dark_sparse_iqr_ok
+                && (low.contains("cut-off jitters") || low.contains("cut-off shifts"))
+            {
+                continue;
+            }
+            return false;
         }
-        if allow_24b_dark_vhs
-            && (low.contains("not backed by the content")
-                || low.contains("not backed by spectral bandwidth"))
-        {
-            continue;
-        }
-        if dark_sparse_iqr_ok
-            && (low.contains("cut-off jitters") || low.contains("cut-off shifts"))
-        {
-            continue;
-        }
-        return false;
     }
     true
 }
@@ -2024,8 +2048,7 @@ pub fn is_clean_quorum_track(result: &Map<String, Value>) -> bool {
             || get_f64_or(spectrum, "techo_rel_nyquist", 0.0) >= 0.88
     };
     let score = get_f64_or(result, "score", 0.0);
-    let fams = get_str_list(spectrum, "familias_evidencia_lossy");
-    full_band && score >= 0.60 && fams.is_empty()
+    full_band && score >= 0.60 && is_str_list_empty(spectrum, "familias_evidencia_lossy")
 }
 
 fn format_key(result: &Map<String, Value>) -> (Option<i64>, Option<i64>) {
@@ -2056,7 +2079,7 @@ fn is_clean_album_support_track(
     }
     let empty = Map::new();
     let spectrum = get_obj(result, "esp").unwrap_or(&empty);
-    if !get_str_list(spectrum, "familias_evidencia_lossy").is_empty() {
+    if !is_str_list_empty(spectrum, "familias_evidencia_lossy") {
         return false;
     }
     if get_f64_or(result, "score", 0.0) < 0.64 {
@@ -2082,7 +2105,7 @@ fn is_clean_batch_track(result: &Map<String, Value>) -> bool {
     if get_bool(spectrum, "error") {
         return false;
     }
-    if !get_str_list(spectrum, "familias_evidencia_lossy").is_empty() {
+    if !is_str_list_empty(spectrum, "familias_evidencia_lossy") {
         return false;
     }
     if get_bool(spectrum, "corte_artificial")
@@ -2172,7 +2195,7 @@ fn evaluate_album_quorum(valid_tracks: &[(usize, &Map<String, Value>)]) -> Quoru
                 || (md5_state == Some("absent")
                     && get_f64_or(r, "score", 0.0) >= 0.70
                     && get_f64_or(esp, "techo_rel_nyquist", 0.0) >= 0.90
-                    && get_str_list(esp, "familias_evidencia_lossy").is_empty())
+                    && is_str_list_empty(esp, "familias_evidencia_lossy"))
         });
 
         let support_ratio = (support_ref_count as f64) / (valid_tracks.len() as f64);
@@ -2295,12 +2318,15 @@ fn evaluate_album_quorum(valid_tracks: &[(usize, &Map<String, Value>)]) -> Quoru
                     }
                     let empty = Map::new();
                     let esp = get_obj(r, "esp").unwrap_or(&empty);
-                    let codes = get_str_list(esp, "finding_codes");
-                    if !codes.is_empty()
-                        && codes
-                            .iter()
-                            .any(|c| c != FindingCode::LowSpectralCeiling.as_str())
-                    {
+                    let has_other_code = esp
+                        .get("finding_codes")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter().filter_map(|item| item.as_str()).any(|c| {
+                                c != FindingCode::LowSpectralCeiling.as_str()
+                            })
+                        });
+                    if has_other_code {
                         continue;
                     }
                     if deserves_album_coherence(r) {
@@ -2378,13 +2404,12 @@ fn evaluate_album_quorum(valid_tracks: &[(usize, &Map<String, Value>)]) -> Quoru
         return QuorumDecision::none();
     }
 
-    let explicit_families: Vec<String> = lattice_ref
+    let explicit_families: Vec<&str> = lattice_ref
         .iter()
         .filter_map(|r| {
             get_obj(r, "esp")
                 .and_then(|e| get_str(e, "mdct_lattice_family"))
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
         })
         .collect();
     let neural_count = lattice_ref
@@ -2396,7 +2421,7 @@ fn evaluate_album_quorum(valid_tracks: &[(usize, &Map<String, Value>)]) -> Quoru
         })
         .count();
     let dominant_family = if !explicit_families.is_empty() {
-        most_common_first(explicit_families)
+        most_common_first(explicit_families).map(str::to_string)
     } else if neural_count * 2 >= lattice_ref.len() {
         Some("neural vocoder/BWE".to_string())
     } else {
@@ -2476,8 +2501,8 @@ fn track_album_coherence_tag(obj: &Map<String, Value>) -> String {
 /// albums never cross-contaminate coherence quorums. Tracks lacking an `ALBUM`
 /// tag are grouped together only with other untagged tracks in the same folder.
 pub fn apply_album_coherence(results: &mut [Value]) -> usize {
-    // Preserve album group insertion order deterministically.
-    let mut group_keys: Vec<String> = Vec::new();
+    // Preserve album group insertion order deterministically using O(1) HashMap indexing.
+    let mut group_map: HashMap<String, usize> = HashMap::new();
     let mut groups: Vec<Vec<usize>> = Vec::new();
 
     for (idx, val) in results.iter().enumerate() {
@@ -2497,10 +2522,11 @@ pub fn apply_album_coherence(results: &mut [Value]) -> usize {
         } else {
             format!("{folder_key}\0album:{album_tag}")
         };
-        if let Some(pos) = group_keys.iter().position(|k| k == &key) {
+        if let Some(&pos) = group_map.get(&key) {
             groups[pos].push(idx);
         } else {
-            group_keys.push(key);
+            let pos = groups.len();
+            group_map.insert(key, pos);
             groups.push(vec![idx]);
         }
     }
@@ -2533,7 +2559,7 @@ pub fn apply_album_coherence(results: &mut [Value]) -> usize {
                         continue;
                     };
                     let old_score = get_f64_or(r, "score", 0.0);
-                    let had_old_problems = !get_str_list(r, "problemas").is_empty();
+                    let had_old_problems = !is_str_list_empty(r, "problemas");
                     let mut notes = get_str_list(r, "notes");
                     if had_old_problems {
                         let pre_note = {
@@ -3081,5 +3107,45 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v.as_str().unwrap().contains("Stationary harmonic/tonal")));
+    }
+
+    #[test]
+    fn apply_album_coherence_hashmap_grouping_preserves_group_isolation_and_order() {
+        let make_track = |ruta: &str, album_tag: Option<&str>, ceiling: i64, rel: f64| -> Value {
+            let mut esp = perfect_spectrum();
+            esp.insert("techo_hz".into(), json!(ceiling));
+            esp.insert("techo_rel_nyquist".into(), json!(rel));
+            let mut meta = perfect_cd_meta();
+            if let Some(tag) = album_tag {
+                meta.insert("album_tag".into(), json!(tag));
+            }
+            let mut obj = Map::new();
+            obj.insert("archivo".into(), json!(ruta));
+            obj.insert("ruta".into(), json!(ruta));
+            obj.insert("meta".into(), Value::Object(meta));
+            obj.insert("esp".into(), Value::Object(esp));
+            obj.insert("bdi".into(), json!({"aplica": false}));
+            obj.insert("md5".into(), json!({"estado": "match"}));
+            finalize_track_verdict(&mut obj);
+            Value::Object(obj)
+        };
+
+        // Interleaved albums inside one flat folder + untagged tracks + second folder
+        let mut results = vec![
+            make_track("/flat/a1.flac", Some("Album A"), 22050, 1.0),
+            make_track("/flat/b1.flac", Some("Album B"), 14000, 0.635),
+            make_track("/flat/a2.flac", Some("Album A"), 22050, 1.0),
+            make_track("/flat/u1.flac", None, 14000, 0.635),
+            make_track("/flat/a3.flac", Some("Album A"), 22050, 1.0),
+            make_track("/flat/a4.flac", Some("Album A"), 14000, 0.635),
+        ];
+
+        let updated = apply_album_coherence(&mut results);
+        assert_eq!(updated, 1, "only Album A's low-ceiling track must be rescued");
+        assert_eq!(results[5]["veredicto"], "PROBABLY LOSSLESS");
+        assert_eq!(results[5]["coherencia_album"], true);
+        // Album B (1 track) and untagged (1 track) must remain untouched
+        assert_eq!(results[1]["veredicto"], "SUSPICIOUS");
+        assert_eq!(results[3]["veredicto"], "SUSPICIOUS");
     }
 }

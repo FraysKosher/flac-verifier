@@ -13,13 +13,17 @@
 //! - `--phase2-score`             Finalize verdict on stdin JSON lines.
 //! - `--phase2-coherence`         Apply album coherence to a stdin JSON array.
 
+use std::collections::HashMap;
 use std::env;
-use std::io::{self, BufRead, Read, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{mpsc, Mutex};
+use std::thread;
 
 use flac_verifier_core::batch::{
-    analyze_files_parallel, collect_flac_files, run_batch_two_phase,
+    analyze_files_parallel, collect_flac_files, default_workers, run_batch_two_phase_with_options,
+    BatchOptions,
 };
 use flac_verifier_core::cache::to_json_line;
 use flac_verifier_core::report_pdf::{generate_pdf_report_with_options, PathPrivacyOptions};
@@ -33,8 +37,6 @@ use flac_verifier_core::{
     analyze_file_phase1, analyze_file_phase3a, RUST_PORT_PHASE,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CliMode {
@@ -257,15 +259,24 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, String> {
     })
 }
 
+#[inline]
+fn write_line_buf(out: &mut impl Write, val: Value) {
+    let line = to_json_line(val);
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.write_all(b"\n");
+}
+
 fn emit_line(val: Value) {
     let line = to_json_line(val);
-    let mut out = io::stdout().lock();
-    let _ = writeln!(out, "{line}");
+    let mut out = BufWriter::with_capacity(8 * 1024, io::stdout().lock());
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.write_all(b"\n");
     let _ = out.flush();
 }
 
 fn run_phase2_score() -> ExitCode {
     let stdin = io::stdin();
+    let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     for line_res in stdin.lock().lines() {
         let Ok(line) = line_res else {
             eprintln!("error reading stdin");
@@ -287,8 +298,9 @@ fn run_phase2_score() -> ExitCode {
             return ExitCode::FAILURE;
         };
         finalize_track_verdict(obj);
-        emit_line(val);
+        write_line_buf(&mut out, val);
     }
+    let _ = out.flush();
     ExitCode::SUCCESS
 }
 
@@ -317,6 +329,36 @@ fn run_phase2_coherence() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+struct PngJob {
+    orig_idx: usize,
+    item: Value,
+    grid: Option<SpectrogramGrid>,
+}
+
+struct NdjsonOutState {
+    writer: BufWriter<io::Stdout>,
+    emitted: usize,
+}
+
+impl NdjsonOutState {
+    fn emit_immediate(&mut self, val: Value) {
+        write_line_buf(&mut self.writer, val);
+        let _ = self.writer.flush();
+    }
+
+    fn emit_result(&mut self, mut item: Value, total: usize) {
+        self.emitted += 1;
+        let idx_1based = self.emitted;
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("tipo".into(), json!("resultado"));
+            obj.insert("indice".into(), json!(idx_1based));
+            obj.insert("total".into(), json!(total));
+        }
+        write_line_buf(&mut self.writer, item);
+        let _ = self.writer.flush();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_ndjson_path(
     target: PathBuf,
@@ -341,84 +383,182 @@ fn run_ndjson_path(
     };
 
     let total = files.len();
-    let mut emitted = 0usize;
-    let mut cached_grids: HashMap<String, SpectrogramGrid> = HashMap::new();
+    let capture_spec = (save_png || generate_pdf).then_some((DEFAULT_GRID_WIDTH, DEFAULT_GRID_HEIGHT));
+    let batch_opts = BatchOptions {
+        capture_spectrogram: capture_spec,
+        capture_header_bundle: false,
+        capture_picture: false,
+    };
 
-    let summary = run_batch_two_phase(
-        &files,
-        mode,
-        seconds,
-        workers,
-        use_cache,
-        |n_total, eff_workers, cache_enabled| {
-            emit_line(json!({
-                "tipo": "inicio",
-                "total": n_total,
-                "workers": eff_workers,
-                "paralelo": eff_workers > 1,
-                "cache": cache_enabled,
-            }));
-        },
-        |res| {
-            emitted += 1;
-            let mut item = res.clone();
-            if save_png && item.get("error").is_none_or(|v| v.is_null()) {
-                if let Some(ruta) = item.get("ruta").and_then(|v| v.as_str()).map(str::to_string) {
-                    let p = Path::new(&ruta);
-                    match compute_spectrogram_grid_file(
-                        p,
-                        DEFAULT_GRID_WIDTH,
-                        DEFAULT_GRID_HEIGHT,
-                        None,
-                    ) {
-                        Ok(Some(grid)) => {
-                            match save_spectrogram_png(p, Some(&item), Some(&grid)) {
-                                Ok(png_path) => {
-                                    if let Some(esp) =
-                                        item.get_mut("esp").and_then(|v| v.as_object_mut())
-                                    {
-                                        esp.insert(
-                                            "espectrograma".into(),
-                                            json!(png_path.to_string_lossy()),
-                                        );
+    let out_state = Mutex::new(NdjsonOutState {
+        writer: BufWriter::with_capacity(64 * 1024, io::stdout()),
+        emitted: 0,
+    });
+    let cached_grids: Mutex<HashMap<usize, SpectrogramGrid>> = Mutex::new(HashMap::new());
+
+    let summary = if save_png {
+        let png_workers = if workers > 0 {
+            workers.min(total).max(1)
+        } else {
+            default_workers(total)
+        };
+        let (png_tx, png_rx) = mpsc::channel::<PngJob>();
+        let png_rx = Mutex::new(png_rx);
+        let out_ref = &out_state;
+        let grids_ref = &cached_grids;
+
+        thread::scope(|scope| {
+            for _ in 0..png_workers {
+                let rx_ref = &png_rx;
+                scope.spawn(move || loop {
+                    let job = {
+                        let guard = rx_ref.lock().unwrap();
+                        guard.recv()
+                    };
+                    let Ok(PngJob {
+                        orig_idx,
+                        mut item,
+                        grid,
+                    }) = job
+                    else {
+                        break;
+                    };
+
+                    if item.get("error").is_none_or(|v| v.is_null()) {
+                        if let Some(ruta) =
+                            item.get("ruta").and_then(|v| v.as_str()).map(str::to_string)
+                        {
+                            let p = Path::new(&ruta);
+                            let grid_res = match grid {
+                                Some(g) => Ok(Some(g)),
+                                None => compute_spectrogram_grid_file(
+                                    p,
+                                    DEFAULT_GRID_WIDTH,
+                                    DEFAULT_GRID_HEIGHT,
+                                    None,
+                                ),
+                            };
+                            match grid_res {
+                                Ok(Some(g)) => {
+                                    match save_spectrogram_png(p, Some(&item), Some(&g)) {
+                                        Ok(png_path) => {
+                                            if let Some(esp) =
+                                                item.get_mut("esp").and_then(|v| v.as_object_mut())
+                                            {
+                                                esp.insert(
+                                                    "espectrograma".into(),
+                                                    json!(png_path.to_string_lossy()),
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let msg = format!(
+                                                "could not save PNG spectrogram for {}: {err}",
+                                                item.get("archivo")
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or(&ruta)
+                                            );
+                                            out_ref.lock().unwrap().emit_immediate(json!({
+                                                "tipo": "aviso",
+                                                "mensaje": msg,
+                                            }));
+                                        }
+                                    }
+                                    if generate_pdf {
+                                        let mut g_map = grids_ref.lock().unwrap();
+                                        if g_map.len() < 128 {
+                                            g_map.insert(orig_idx, g);
+                                        }
                                     }
                                 }
+                                Ok(None) => {}
                                 Err(err) => {
-                                    emit_line(json!({
+                                    let msg = format!(
+                                        "could not compute spectrogram for {}: {err}",
+                                        item.get("archivo")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or(&ruta)
+                                    );
+                                    out_ref.lock().unwrap().emit_immediate(json!({
                                         "tipo": "aviso",
-                                        "mensaje": format!(
-                                            "could not save PNG spectrogram for {}: {err}",
-                                            item.get("archivo").and_then(|v| v.as_str()).unwrap_or(&ruta)
-                                        ),
+                                        "mensaje": msg,
                                     }));
                                 }
                             }
-                            // Cap in-memory grid reuse at 64 tracks (~15 MB) so huge batches stay bounded.
-                            if generate_pdf && cached_grids.len() < 64 {
-                                cached_grids.insert(ruta, grid);
-                            }
                         }
-                        Ok(None) => {}
-                        Err(err) => {
-                            emit_line(json!({
-                                "tipo": "aviso",
-                                "mensaje": format!(
-                                    "could not compute spectrogram for {}: {err}",
-                                    item.get("archivo").and_then(|v| v.as_str()).unwrap_or(&ruta)
-                                ),
-                            }));
+                    }
+
+                    out_ref.lock().unwrap().emit_result(item, total);
+                });
+            }
+
+            let pending_item: std::cell::RefCell<Option<Value>> = std::cell::RefCell::new(None);
+            let sum = run_batch_two_phase_with_options(
+                &files,
+                mode,
+                seconds,
+                workers,
+                use_cache,
+                None,
+                &batch_opts,
+                |n_total, eff_workers, cache_enabled| {
+                    out_ref.lock().unwrap().emit_immediate(json!({
+                        "tipo": "inicio",
+                        "total": n_total,
+                        "workers": eff_workers,
+                        "paralelo": eff_workers > 1,
+                        "cache": cache_enabled,
+                    }));
+                },
+                |res| {
+                    *pending_item.borrow_mut() = Some(res.clone());
+                },
+                |orig_idx, extra| {
+                    if let Some(item) = pending_item.borrow_mut().take() {
+                        let _ = png_tx.send(PngJob {
+                            orig_idx,
+                            item,
+                            grid: extra.spectrogram,
+                        });
+                    }
+                },
+            );
+            drop(png_tx);
+            sum
+        })
+    } else {
+        run_batch_two_phase_with_options(
+            &files,
+            mode,
+            seconds,
+            workers,
+            use_cache,
+            None,
+            &batch_opts,
+            |n_total, eff_workers, cache_enabled| {
+                out_state.lock().unwrap().emit_immediate(json!({
+                    "tipo": "inicio",
+                    "total": n_total,
+                    "workers": eff_workers,
+                    "paralelo": eff_workers > 1,
+                    "cache": cache_enabled,
+                }));
+            },
+            |res| {
+                out_state.lock().unwrap().emit_result(res.clone(), total);
+            },
+            |orig_idx, extra| {
+                if generate_pdf {
+                    if let Some(grid) = extra.spectrogram {
+                        let mut g_map = cached_grids.lock().unwrap();
+                        if g_map.len() < 128 {
+                            g_map.insert(orig_idx, grid);
                         }
                     }
                 }
-            }
-            if let Some(obj) = item.as_object_mut() {
-                obj.insert("tipo".into(), json!("resultado"));
-                obj.insert("indice".into(), json!(emitted));
-                obj.insert("total".into(), json!(total));
-            }
-            emit_line(item);
-        },
-    );
+            },
+        )
+    };
 
     if generate_pdf {
         let from_cache = summary
@@ -426,19 +566,20 @@ fn run_ndjson_path(
             .iter()
             .filter(|r| r.get("desde_cache").and_then(|v| v.as_bool()).unwrap_or(false))
             .count();
+        let mut grids_map = cached_grids.into_inner().unwrap();
         let report = generate_pdf_report_with_options(
             &target,
             &summary.results,
             output_dir.as_deref(),
             pdf_privacy,
             |r| {
-                r.get("ruta")
-                    .and_then(|v| v.as_str())
-                    .and_then(|k| cached_grids.remove(k))
+                r.get("indice_original")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|idx| grids_map.remove(&(idx as usize)))
             },
         );
         if report.ok {
-            emit_line(json!({
+            out_state.lock().unwrap().emit_immediate(json!({
                 "tipo": "informe",
                 "ruta": report.ruta,
                 "paginas": report.paginas,
@@ -446,7 +587,7 @@ fn run_ndjson_path(
                 "desde_cache": from_cache,
             }));
         } else {
-            emit_line(json!({
+            out_state.lock().unwrap().emit_immediate(json!({
                 "tipo": "aviso",
                 "mensaje": format!(
                     "could not generate the PDF report: {}",
@@ -456,7 +597,7 @@ fn run_ndjson_path(
         }
     }
 
-    emit_line(json!({
+    out_state.lock().unwrap().emit_immediate(json!({
         "tipo": "fin",
     }));
     ExitCode::SUCCESS
@@ -547,27 +688,35 @@ fn main() -> ExitCode {
         CliMode::FullTrack => {
             let results =
                 analyze_files_parallel(&parsed.files, parsed.mode, parsed.seconds, req_workers);
+            let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
             for result in results {
-                emit_line(result);
+                write_line_buf(&mut out, result);
             }
+            let _ = out.flush();
         }
         CliMode::Phase3Metrics => {
+            let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
             for path in parsed.files {
                 let result = analyze_file_phase3a(&path, parsed.mode, parsed.seconds);
-                emit_line(result);
+                write_line_buf(&mut out, result);
             }
+            let _ = out.flush();
         }
         CliMode::Phase1 => {
+            let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
             for path in parsed.files {
                 let result = analyze_file_phase1(&path);
-                match serde_json::to_string(&result) {
-                    Ok(line) => println!("{line}"),
+                match serde_json::to_writer(&mut out, &result) {
+                    Ok(()) => {
+                        let _ = out.write_all(b"\n");
+                    }
                     Err(err) => {
                         eprintln!("serialization error for {}: {err}", path.display());
                         return ExitCode::FAILURE;
                     }
                 }
             }
+            let _ = out.flush();
         }
         CliMode::NdjsonPath | CliMode::Phase2Score | CliMode::Phase2Coherence => unreachable!(),
     }

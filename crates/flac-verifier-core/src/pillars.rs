@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use serde_json::{json, Map, Value};
 
 use crate::bits::{round_half_even, FRAMES_BY_BLOCK};
-use crate::fft::{Complex32, RealFftPlan};
+use crate::fft::{cached_rfft_plan, Complex32};
 use crate::spectral::{
     freq_slice, median_f64, percentile_linear, periodic_hann_f32, SelectedBlock,
 };
@@ -110,23 +110,185 @@ fn std_ddof0_f32(values: &[f32]) -> f64 {
     (ss / nf).sqrt()
 }
 
-/// Sliding median with `mode="edge"` padding for odd `k_med`.
+/// Indexed dual-heap O(N log k) sliding median with `mode="edge"` padding,
+/// bit-exact with `win.select_nth_unstable_by(k_med / 2, f64::total_cmp)` including
+/// ties, even/odd `k_med`, `-0.0`/`+0.0`, and `NaN`s.
 fn sliding_median_edge(data: &[f64], k_med: usize) -> Vec<f64> {
     let n = data.len();
-    if n == 0 {
+    if n == 0 || k_med == 0 {
         return Vec::new();
     }
+    if k_med == 1 {
+        return data.to_vec();
+    }
     let half = k_med / 2;
-    let mut win = vec![0.0_f64; k_med];
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        for j in 0..k_med {
-            let src = (i as isize) + (j as isize) - (half as isize);
-            let clamped = src.clamp(0, (n - 1) as isize) as usize;
-            win[j] = data[clamped];
+    let lo_cap = half + 1;
+    let hi_cap = k_med - lo_cap;
+
+    let mut vals = vec![0.0_f64; k_med];
+    for j in 0..k_med {
+        let src = (j as isize) - (half as isize);
+        let clamped = src.clamp(0, (n - 1) as isize) as usize;
+        vals[j] = data[clamped];
+    }
+
+    let mut order: Vec<usize> = (0..k_med).collect();
+    order.sort_by(|&a, &b| vals[a].total_cmp(&vals[b]));
+
+    let mut lo = vec![0usize; lo_cap];
+    let mut hi = vec![0usize; hi_cap];
+    let mut in_lo = vec![false; k_med];
+    let mut heap_pos = vec![0usize; k_med];
+
+    for k in 0..lo_cap {
+        let slot = order[lo_cap - 1 - k];
+        lo[k] = slot;
+        in_lo[slot] = true;
+        heap_pos[slot] = k;
+    }
+    for k in 0..hi_cap {
+        let slot = order[lo_cap + k];
+        hi[k] = slot;
+        in_lo[slot] = false;
+        heap_pos[slot] = k;
+    }
+
+    #[inline(always)]
+    fn sift_up_lo(vals: &[f64], lo: &mut [usize], heap_pos: &mut [usize], mut p: usize) -> bool {
+        let slot = lo[p];
+        let v = vals[slot];
+        let mut moved = false;
+        while p > 0 {
+            let parent = (p - 1) >> 1;
+            let p_slot = lo[parent];
+            if v.total_cmp(&vals[p_slot]).is_gt() {
+                lo[p] = p_slot;
+                heap_pos[p_slot] = p;
+                p = parent;
+                moved = true;
+            } else {
+                break;
+            }
         }
-        win.select_nth_unstable_by(half, f64::total_cmp);
-        out.push(win[half]);
+        if moved {
+            lo[p] = slot;
+            heap_pos[slot] = p;
+        }
+        moved
+    }
+
+    #[inline(always)]
+    fn sift_down_lo(vals: &[f64], lo: &mut [usize], heap_pos: &mut [usize], mut p: usize) {
+        let len = lo.len();
+        let slot = lo[p];
+        let v = vals[slot];
+        loop {
+            let left = p * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut best = left;
+            if right < len && vals[lo[right]].total_cmp(&vals[lo[left]]).is_gt() {
+                best = right;
+            }
+            let b_slot = lo[best];
+            if vals[b_slot].total_cmp(&v).is_gt() {
+                lo[p] = b_slot;
+                heap_pos[b_slot] = p;
+                p = best;
+            } else {
+                break;
+            }
+        }
+        lo[p] = slot;
+        heap_pos[slot] = p;
+    }
+
+    #[inline(always)]
+    fn sift_up_hi(vals: &[f64], hi: &mut [usize], heap_pos: &mut [usize], mut p: usize) -> bool {
+        let slot = hi[p];
+        let v = vals[slot];
+        let mut moved = false;
+        while p > 0 {
+            let parent = (p - 1) >> 1;
+            let p_slot = hi[parent];
+            if v.total_cmp(&vals[p_slot]).is_lt() {
+                hi[p] = p_slot;
+                heap_pos[p_slot] = p;
+                p = parent;
+                moved = true;
+            } else {
+                break;
+            }
+        }
+        if moved {
+            hi[p] = slot;
+            heap_pos[slot] = p;
+        }
+        moved
+    }
+
+    #[inline(always)]
+    fn sift_down_hi(vals: &[f64], hi: &mut [usize], heap_pos: &mut [usize], mut p: usize) {
+        let len = hi.len();
+        let slot = hi[p];
+        let v = vals[slot];
+        loop {
+            let left = p * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut best = left;
+            if right < len && vals[hi[right]].total_cmp(&vals[hi[left]]).is_lt() {
+                best = right;
+            }
+            let b_slot = hi[best];
+            if vals[b_slot].total_cmp(&v).is_lt() {
+                hi[p] = b_slot;
+                heap_pos[b_slot] = p;
+                p = best;
+            } else {
+                break;
+            }
+        }
+        hi[p] = slot;
+        heap_pos[slot] = p;
+    }
+
+    let mut out = Vec::with_capacity(n);
+    out.push(vals[lo[0]]);
+
+    let tail_off = k_med - 1 - half;
+    for i in 1..n {
+        let slot = (i - 1) % k_med;
+        let in_idx = (i + tail_off).min(n - 1);
+        vals[slot] = data[in_idx];
+
+        let p = heap_pos[slot];
+        if in_lo[slot] {
+            if !sift_up_lo(&vals, &mut lo, &mut heap_pos, p) {
+                sift_down_lo(&vals, &mut lo, &mut heap_pos, p);
+            }
+        } else if !sift_up_hi(&vals, &mut hi, &mut heap_pos, p) {
+            sift_down_hi(&vals, &mut hi, &mut heap_pos, p);
+        }
+
+        if !hi.is_empty() && vals[lo[0]].total_cmp(&vals[hi[0]]).is_gt() {
+            let a = lo[0];
+            let b = hi[0];
+            lo[0] = b;
+            hi[0] = a;
+            in_lo[b] = true;
+            heap_pos[b] = 0;
+            in_lo[a] = false;
+            heap_pos[a] = 0;
+            sift_down_lo(&vals, &mut lo, &mut heap_pos, 0);
+            sift_down_hi(&vals, &mut hi, &mut heap_pos, 0);
+        }
+
+        out.push(vals[lo[0]]);
     }
     out
 }
@@ -239,6 +401,115 @@ unsafe fn fir_phase_accum_avx2(lane: &[f32], taps: &[f32], y: &mut [f32]) {
     }
 }
 
+/// Accumulates `y[m] += sum_q taps[q] * lane[m + q]` using runtime aarch64 NEON (16 outputs per block).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fir_phase_accum_neon(lane: &[f32], taps: &[f32], y: &mut [f32]) {
+    use std::arch::aarch64::*;
+
+    let n_out = y.len();
+    if n_out == 0 || taps.is_empty() {
+        return;
+    }
+    assert!(
+        lane.len() >= n_out + taps.len() - 1,
+        "fir_phase_accum_neon lane buffer too small"
+    );
+    let l_ptr = lane.as_ptr();
+    let y_ptr = y.as_mut_ptr();
+
+    let mut m = 0usize;
+    while m + 16 <= n_out {
+        let mut a0 = vld1q_f32(y_ptr.add(m));
+        let mut a1 = vld1q_f32(y_ptr.add(m + 4));
+        let mut a2 = vld1q_f32(y_ptr.add(m + 8));
+        let mut a3 = vld1q_f32(y_ptr.add(m + 12));
+        for (q, &tap) in taps.iter().enumerate() {
+            let tv = vdupq_n_f32(tap);
+            let base = m + q;
+            a0 = vfmaq_f32(a0, vld1q_f32(l_ptr.add(base)), tv);
+            a1 = vfmaq_f32(a1, vld1q_f32(l_ptr.add(base + 4)), tv);
+            a2 = vfmaq_f32(a2, vld1q_f32(l_ptr.add(base + 8)), tv);
+            a3 = vfmaq_f32(a3, vld1q_f32(l_ptr.add(base + 12)), tv);
+        }
+        vst1q_f32(y_ptr.add(m), a0);
+        vst1q_f32(y_ptr.add(m + 4), a1);
+        vst1q_f32(y_ptr.add(m + 8), a2);
+        vst1q_f32(y_ptr.add(m + 12), a3);
+        m += 16;
+    }
+    while m + 4 <= n_out {
+        let mut a0 = vld1q_f32(y_ptr.add(m));
+        for (q, &tap) in taps.iter().enumerate() {
+            let tv = vdupq_n_f32(tap);
+            a0 = vfmaq_f32(a0, vld1q_f32(l_ptr.add(m + q)), tv);
+        }
+        vst1q_f32(y_ptr.add(m), a0);
+        m += 4;
+    }
+    for i in m..n_out {
+        let mut acc = y[i];
+        for (q, &tap) in taps.iter().enumerate() {
+            acc += lane[i + q] * tap;
+        }
+        y[i] = acc;
+    }
+}
+
+/// Accumulates `y[m] += sum_q taps[q] * lane[m + q]` using compile-time wasm32 SIMD128 (16 outputs per block).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn fir_phase_accum_wasm_simd128(lane: &[f32], taps: &[f32], y: &mut [f32]) {
+    use core::arch::wasm32::*;
+
+    let n_out = y.len();
+    if n_out == 0 || taps.is_empty() {
+        return;
+    }
+    assert!(
+        lane.len() >= n_out + taps.len() - 1,
+        "fir_phase_accum_wasm_simd128 lane buffer too small"
+    );
+    let l_ptr = lane.as_ptr();
+    let y_ptr = y.as_mut_ptr();
+
+    let mut m = 0usize;
+    while m + 16 <= n_out {
+        let mut a0 = v128_load(y_ptr.add(m) as *const v128);
+        let mut a1 = v128_load(y_ptr.add(m + 4) as *const v128);
+        let mut a2 = v128_load(y_ptr.add(m + 8) as *const v128);
+        let mut a3 = v128_load(y_ptr.add(m + 12) as *const v128);
+        for (q, &tap) in taps.iter().enumerate() {
+            let tv = f32x4_splat(tap);
+            let base = m + q;
+            a0 = f32x4_add(a0, f32x4_mul(v128_load(l_ptr.add(base) as *const v128), tv));
+            a1 = f32x4_add(a1, f32x4_mul(v128_load(l_ptr.add(base + 4) as *const v128), tv));
+            a2 = f32x4_add(a2, f32x4_mul(v128_load(l_ptr.add(base + 8) as *const v128), tv));
+            a3 = f32x4_add(a3, f32x4_mul(v128_load(l_ptr.add(base + 12) as *const v128), tv));
+        }
+        v128_store(y_ptr.add(m) as *mut v128, a0);
+        v128_store(y_ptr.add(m + 4) as *mut v128, a1);
+        v128_store(y_ptr.add(m + 8) as *mut v128, a2);
+        v128_store(y_ptr.add(m + 12) as *mut v128, a3);
+        m += 16;
+    }
+    while m + 4 <= n_out {
+        let mut a0 = v128_load(y_ptr.add(m) as *const v128);
+        for (q, &tap) in taps.iter().enumerate() {
+            let tv = f32x4_splat(tap);
+            a0 = f32x4_add(a0, f32x4_mul(v128_load(l_ptr.add(m + q) as *const v128), tv));
+        }
+        v128_store(y_ptr.add(m) as *mut v128, a0);
+        m += 4;
+    }
+    for i in m..n_out {
+        let mut acc = y[i];
+        for (q, &tap) in taps.iter().enumerate() {
+            acc += lane[i + q] * tap;
+        }
+        y[i] = acc;
+    }
+}
+
 /// Portable 8-wide tiled phase accumulator (auto-vectorizes cleanly on NEON and WASM SIMD128).
 fn fir_phase_accum_scalar(lane: &[f32], taps: &[f32], y: &mut [f32]) {
     let n_out = y.len();
@@ -301,6 +572,8 @@ pub fn decimate_int_f32(x: &[f32], factor: usize, trim_edges: bool) -> Vec<f32> 
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let use_avx2 = crate::fft::cpu_has_avx2_fma();
+    #[cfg(target_arch = "aarch64")]
+    let use_neon = crate::fft::cpu_has_neon();
 
     // `x_pad` has `half` leading zeros followed by `x[0..n]` followed by zeros.
     // Phase `p` reads `x_pad[j * factor + p]` for `j = 0..n_out + taps_p.len()`.
@@ -327,6 +600,23 @@ pub fn decimate_int_f32(x: &[f32], factor: usize, trim_edges: bool) -> Vec<f32> 
             }
             continue;
         }
+        #[cfg(target_arch = "aarch64")]
+        if use_neon {
+            // SAFETY: guarded by runtime CPU feature detection (`neon`).
+            unsafe {
+                fir_phase_accum_neon(&lane, taps, &mut y_dec);
+            }
+            continue;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            // SAFETY: compile-time `target_feature = "simd128"` active.
+            unsafe {
+                fir_phase_accum_wasm_simd128(&lane, taps, &mut y_dec);
+            }
+            continue;
+        }
+        #[allow(unreachable_code)]
         fir_phase_accum_scalar(&lane, taps, &mut y_dec);
     }
 
@@ -405,20 +695,168 @@ fn extract_mid_and_decimate_for_probe(
     Some((sig, sr))
 }
 
+#[inline]
+pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if n >= 8 && crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: `n <= min(a.len(), b.len())` and runtime `avx2` + `fma` verified.
+        return unsafe { dot_f32_avx2(&a[..n], &b[..n]) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if n >= 4 && crate::fft::cpu_has_neon() {
+        // SAFETY: `n <= min(a.len(), b.len())` and runtime `neon` verified.
+        return unsafe { dot_f32_neon(&a[..n], &b[..n]) };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if n >= 4 {
+        // SAFETY: `n <= min(a.len(), b.len())` and `simd128` active.
+        return unsafe { dot_f32_wasm_simd128(&a[..n], &b[..n]) };
+    }
+    dot_f32_scalar(&a[..n], &b[..n])
+}
+
+#[inline]
+fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = 0.0_f32;
+    for i in 0..a.len().min(b.len()) {
+        s += a[i] * b[i];
+    }
+    s
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), acc0);
+        acc1 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(ap.add(i + 8)),
+            _mm256_loadu_ps(bp.add(i + 8)),
+            acc1,
+        );
+        i += 16;
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    while i + 8 <= n {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), acc0);
+        i += 8;
+    }
+    let mut tmp = [0.0_f32; 8];
+    _mm256_storeu_ps(tmp.as_mut_ptr(), acc0);
+    let mut sum = tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+    while i < n {
+        sum += *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = vdupq_n_f32(0.0_f32);
+    let mut acc1 = vdupq_n_f32(0.0_f32);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
+        i += 8;
+    }
+    acc0 = vaddq_f32(acc0, acc1);
+    while i + 4 <= n {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+        i += 4;
+    }
+    let mut sum = vaddvq_f32(acc0);
+    while i < n {
+        sum += *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn dot_f32_wasm_simd128(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::wasm32::*;
+    let n = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = f32x4_splat(0.0_f32);
+    let mut acc1 = f32x4_splat(0.0_f32);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        acc0 = f32x4_add(
+            acc0,
+            f32x4_mul(
+                v128_load(ap.add(i) as *const v128),
+                v128_load(bp.add(i) as *const v128),
+            ),
+        );
+        acc1 = f32x4_add(
+            acc1,
+            f32x4_mul(
+                v128_load(ap.add(i + 4) as *const v128),
+                v128_load(bp.add(i + 4) as *const v128),
+            ),
+        );
+        i += 8;
+    }
+    acc0 = f32x4_add(acc0, acc1);
+    while i + 4 <= n {
+        acc0 = f32x4_add(
+            acc0,
+            f32x4_mul(
+                v128_load(ap.add(i) as *const v128),
+                v128_load(bp.add(i) as *const v128),
+            ),
+        );
+        i += 4;
+    }
+    let mut sum = f32x4_extract_lane::<0>(acc0)
+        + f32x4_extract_lane::<1>(acc0)
+        + f32x4_extract_lane::<2>(acc0)
+        + f32x4_extract_lane::<3>(acc0);
+    while i < n {
+        sum += *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+    sum
+}
+
 /// Asymmetric edge-padded moving average (`pad=(w/2, w/2+1)`, `cs[w:] - cs[:-w]`)
-/// matching Python's SBR-QMF and 2D Spectral Folding residual computation verbatim.
-fn subtract_asym_moving_avg_and_normalize(p_db_rows: &[Vec<f32>], w_bins: usize) -> Vec<Vec<f32>> {
-    let n_frames = p_db_rows.len();
-    let k_max = p_db_rows[0].len();
+/// returning a flat column-major `[bin * n_frames + frame]` buffer.
+fn subtract_asym_moving_avg_and_normalize_flat(
+    p_db_flat: &[f32],
+    n_frames: usize,
+    k_max: usize,
+    w_bins: usize,
+) -> Vec<f32> {
     let pad_lo = w_bins / 2;
     let inv_w = 1.0_f32 / (w_bins as f32);
 
-    let mut resid = vec![vec![0.0_f32; k_max]; n_frames];
+    let mut resid = vec![0.0_f32; n_frames * k_max];
     let mut padded = vec![0.0_f32; k_max + w_bins];
     let mut cs = vec![0.0_f32; k_max + w_bins];
 
     for f in 0..n_frames {
-        let row = &p_db_rows[f];
+        let row = &p_db_flat[f * k_max..(f + 1) * k_max];
+        let r_dst = &mut resid[f * k_max..(f + 1) * k_max];
         for i in 0..pad_lo {
             padded[i] = row[0];
         }
@@ -431,38 +869,38 @@ fn subtract_asym_moving_avg_and_normalize(p_db_rows: &[Vec<f32>], w_bins: usize)
             run += padded[i];
             cs[i] = run;
         }
-        // Note: Python computes `cs = cumsum(padded)` of length `k_max + w_bins`,
-        // then `smooth = (cs[w_bins:] - cs[:-w_bins]) / w_bins` of length `k_max`.
         let mut row_mean = 0.0_f32;
         for k in 0..k_max {
             let smooth = (cs[k + w_bins] - cs[k]) * inv_w;
             let r = row[k] - smooth;
-            resid[f][k] = r;
+            r_dst[k] = r;
             row_mean += r;
         }
         row_mean /= k_max as f32;
         for k in 0..k_max {
-            resid[f][k] -= row_mean;
+            r_dst[k] -= row_mean;
         }
     }
 
-    // Subtract per-bin mean across frames and divide by L2 norm + 1e-9; return column-major [bin][frame].
-    let mut cols = vec![vec![0.0_f32; n_frames]; k_max];
+    // Subtract per-bin mean across frames and divide by L2 norm + 1e-9; return flat column-major [bin][frame].
+    let mut cols = vec![0.0_f32; k_max * n_frames];
+    let inv_nf = 1.0_f32 / (n_frames as f32);
     for k in 0..k_max {
         let mut col_mean = 0.0_f32;
         for f in 0..n_frames {
-            col_mean += resid[f][k];
+            col_mean += resid[f * k_max + k];
         }
-        col_mean /= n_frames as f32;
+        col_mean *= inv_nf;
         let mut norm_sq = 0.0_f32;
+        let col_dst = &mut cols[k * n_frames..(k + 1) * n_frames];
         for f in 0..n_frames {
-            let v = resid[f][k] - col_mean;
-            cols[k][f] = v;
+            let v = resid[f * k_max + k] - col_mean;
+            col_dst[f] = v;
             norm_sq += v * v;
         }
         let inv_norm = 1.0_f32 / (norm_sq.sqrt() + 1e-9_f32);
         for f in 0..n_frames {
-            cols[k][f] *= inv_norm;
+            col_dst[f] *= inv_norm;
         }
     }
     cols
@@ -525,44 +963,48 @@ pub fn detect_sbr_qmf_replication(blocks: &[Vec<f32>], sr: u32) -> Map<String, V
     let n_bins = n_fft / 2 + 1;
     let k_max = n_bins.min((20200.0 / df) as usize);
 
-    let plan = RealFftPlan::new(n_fft);
+    let plan = cached_rfft_plan(n_fft);
     let mut fft_in = vec![0.0_f32; n_fft];
     let mut fft_out = vec![Complex32::default(); n_bins];
     let mut scratch = plan.make_scratch();
 
-    let mut all_p_db: Vec<Vec<f32>> = Vec::with_capacity(frame_refs.len());
-    let mut frame_e: Vec<f32> = Vec::with_capacity(frame_refs.len());
+    let n_raw = frame_refs.len();
+    let mut all_p_db = vec![0.0_f32; n_raw * k_max];
+    let mut frame_e = Vec::with_capacity(n_raw);
     let k_fe_lo = (1000.0 / df) as usize;
     let k_fe_hi = (9000.0 / df) as usize;
 
-    for &(b_idx, start) in &frame_refs {
+    for (f_idx, &(b_idx, start)) in frame_refs.iter().enumerate() {
         let seg = &blocks[b_idx][start..start + n_fft];
         for k in 0..n_fft {
             fft_in[k] = seg[k] * win[k];
         }
         plan.process(&fft_in, &mut fft_out, &mut scratch);
-        let mut row = Vec::with_capacity(k_max);
+        let row = &mut all_p_db[f_idx * k_max..(f_idx + 1) * k_max];
         for k in 0..k_max {
             let c = fft_out[k];
             let p = c.re * c.re + c.im * c.im + 1e-24_f32;
-            row.push(10.0_f32 * p.log10());
+            row[k] = 10.0_f32 * p.log10();
         }
         let fe: f32 = row[k_fe_lo..k_fe_hi].iter().copied().sum::<f32>()
             / ((k_fe_hi - k_fe_lo).max(1) as f32);
         frame_e.push(fe);
-        all_p_db.push(row);
     }
 
     let max_fe = frame_e.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let active_rows: Vec<Vec<f32>> = all_p_db
-        .into_iter()
-        .zip(frame_e.iter())
-        .filter(|(_, &fe)| fe > (max_fe - 35.0_f32))
-        .map(|(row, _)| row)
-        .collect();
-    if active_rows.len() < 20 {
+    let mut n_active = 0usize;
+    for (f_idx, &fe) in frame_e.iter().enumerate() {
+        if fe > (max_fe - 35.0_f32) {
+            if n_active != f_idx {
+                all_p_db.copy_within(f_idx * k_max..(f_idx + 1) * k_max, n_active * k_max);
+            }
+            n_active += 1;
+        }
+    }
+    if n_active < 20 {
         return neutral;
     }
+    let active_flat = &all_p_db[..n_active * k_max];
 
     let k_115 = (11500.0 / df) as usize;
     let k_185 = k_max.min((18500.0 / df) as usize);
@@ -574,19 +1016,20 @@ pub fn detect_sbr_qmf_replication(blocks: &[Vec<f32>], sr: u32) -> Map<String, V
 
     let mean_band = |k0: usize, k1: usize| -> f64 {
         let mut s = 0.0_f64;
-        for row in &active_rows {
+        for f in 0..n_active {
+            let row = &active_flat[f * k_max..(f + 1) * k_max];
             for k in k0..k1 {
                 s += row[k] as f64;
             }
         }
-        s / ((active_rows.len() * (k1 - k0)) as f64)
+        s / ((n_active * (k1 - k0)) as f64)
     };
     if mean_band(k_115, k_185) < mean_band(k_40, k_100) - 45.0 {
         return neutral;
     }
 
     let w_bins = (((1100.0 / df).round_ties_even() as usize) | 1).max(9);
-    let cols = subtract_asym_moving_avg_and_normalize(&active_rows, w_bins);
+    let cols = subtract_asym_moving_avg_and_normalize_flat(active_flat, n_active, k_max, w_bins);
 
     let dk_min = (3500.0 / df) as usize;
     let dk_max = (k_115.saturating_sub(4)).min((9500.0 / df) as usize);
@@ -603,13 +1046,12 @@ pub fn detect_sbr_qmf_replication(blocks: &[Vec<f32>], sr: u32) -> Map<String, V
 
     for dk in dk_min..=dk_max {
         for b in 0..b_len {
-            let tc = &cols[k_115 + b];
-            let sc = &cols[k_115 + b - dk];
-            let mut dot = 0.0_f32;
-            for f in 0..tc.len() {
-                dot += tc[f] * sc[f];
-            }
-            corr_buf[b] = dot;
+            let t_off = (k_115 + b) * n_active;
+            let s_off = (k_115 + b - dk) * n_active;
+            corr_buf[b] = dot_f32(
+                &cols[t_off..t_off + n_active],
+                &cols[s_off..s_off + n_active],
+            );
         }
         let mut run: f32 = corr_buf[..patch_bins].iter().copied().sum();
         let mut best_mean = run * inv_patch;
@@ -732,7 +1174,7 @@ fn comb_quefrency_z(p_db: &[f32], freqs: &[f64], f_lo: f64, f_hi: f64) -> (f64, 
         padded[i] = (r_raw[i] - r_mean) * hann[i];
     }
 
-    let plan = RealFftPlan::new(n_q);
+    let plan = cached_rfft_plan(n_q);
     let mut scratch = plan.make_scratch();
     let mut q_fft = vec![Complex32::default(); n_q / 2 + 1];
     plan.process(&padded, &mut q_fft, &mut scratch);
@@ -778,7 +1220,7 @@ fn detect_encodec_48k_comb_1200(arr: &[f32], sr: u32) -> (bool, f64) {
     }
     let win = periodic_hann_f32(n_w);
     let n_bins = n_w / 2 + 1;
-    let plan = RealFftPlan::new(n_w);
+    let plan = cached_rfft_plan(n_w);
     let mut scratch = plan.make_scratch();
     let mut fft_in = vec![0.0_f32; n_w];
     let mut fft_out = vec![Complex32::default(); n_bins];
@@ -910,13 +1352,15 @@ pub fn detect_neural_vocoder_artifacts(
     }
     let win_m = periodic_hann_f32(n_m);
     let n_bins_m = n_m / 2 + 1;
-    let plan_m = RealFftPlan::new(n_m);
+    let plan_m = cached_rfft_plan(n_m);
     let mut scratch_m = plan_m.make_scratch();
     let mut in_m = vec![0.0_f32; n_m];
     let mut out_m = vec![Complex32::default(); n_bins_m];
 
-    let mut mag_m = vec![vec![0.0_f32; n_bins_m]; n_frames_m];
-    let mut unit_m = vec![vec![Complex32::default(); n_bins_m]; n_frames_m];
+    // Bin-major flat contiguous buffers `[b * n_frames_m + f]` so band coherence
+    // scans across `f = 0..n_tri` run unit-stride in L1 cache with 2 total allocations.
+    let mut mag_m = vec![0.0_f32; n_bins_m * n_frames_m];
+    let mut unit_m = vec![Complex32::default(); n_bins_m * n_frames_m];
 
     for f in 0..n_frames_m {
         let s0 = f * hop_m;
@@ -928,8 +1372,9 @@ pub fn detect_neural_vocoder_artifacts(
             let c = out_m[b];
             let mag = (c.re * c.re + c.im * c.im).sqrt();
             let denom = mag.max(1e-12_f32);
-            mag_m[f][b] = mag;
-            unit_m[f][b] = Complex32::new(c.re / denom, c.im / denom);
+            let idx = b * n_frames_m + f;
+            mag_m[idx] = mag;
+            unit_m[idx] = Complex32::new(c.re / denom, c.im / denom);
         }
     }
 
@@ -944,9 +1389,10 @@ pub fn detect_neural_vocoder_artifacts(
             return (0.0, 0.0);
         }
         let mut max_wb = 0.0_f32;
-        for f in 0..n_tri {
-            for b in b0..b1 {
-                let w = mag_m[f][b].min(mag_m[f + 1][b]).min(mag_m[f + 2][b]);
+        for b in b0..b1 {
+            let m_row = &mag_m[b * n_frames_m..(b + 1) * n_frames_m];
+            for f in 0..n_tri {
+                let w = m_row[f].min(m_row[f + 1]).min(m_row[f + 2]);
                 if w > max_wb {
                     max_wb = w;
                 }
@@ -956,15 +1402,17 @@ pub fn detect_neural_vocoder_artifacts(
         let mut active_bins = 0usize;
         let mut cb_sum = 0.0_f64;
         for b in b0..b1 {
+            let m_row = &mag_m[b * n_frames_m..(b + 1) * n_frames_m];
+            let u_row = &unit_m[b * n_frames_m..(b + 1) * n_frames_m];
             let mut ws = 0.0_f64;
             let mut sum_re = 0.0_f64;
             let mut sum_im = 0.0_f64;
             for f in 0..n_tri {
-                let w = mag_m[f][b].min(mag_m[f + 1][b]).min(mag_m[f + 2][b]);
+                let w = m_row[f].min(m_row[f + 1]).min(m_row[f + 2]);
                 if w > fl {
-                    let u0 = unit_m[f][b];
-                    let u1c = unit_m[f + 1][b].conj();
-                    let u2 = unit_m[f + 2][b];
+                    let u0 = u_row[f];
+                    let u1c = u_row[f + 1].conj();
+                    let u2 = u_row[f + 2];
                     let pd2 = u2.mul(u0).mul(u1c.mul(u1c));
                     let wf = w as f64;
                     ws += wf;
@@ -1002,7 +1450,7 @@ pub fn detect_neural_vocoder_artifacts(
     let n_frames_w = (arr.len() - n_psd) / hop_w + 1;
     let win_w = periodic_hann_f32(n_psd);
     let n_bins_w = n_psd / 2 + 1;
-    let plan_w = RealFftPlan::new(n_psd);
+    let plan_w = cached_rfft_plan(n_psd);
     let mut scratch_w = plan_w.make_scratch();
     let mut in_w = vec![0.0_f32; n_psd];
     let mut out_w = vec![Complex32::default(); n_bins_w];
@@ -1155,43 +1603,47 @@ pub fn detect_spectral_folding_2d(mono: &[f32], sr: u32) -> Map<String, Value> {
     let n_bins = n_fft / 2 + 1;
     let k_max = n_bins.min((20500.0 / df) as usize);
 
-    let plan = RealFftPlan::new(n_fft);
+    let plan = cached_rfft_plan(n_fft);
     let mut scratch = plan.make_scratch();
     let mut fft_in = vec![0.0_f32; n_fft];
     let mut fft_out = vec![Complex32::default(); n_bins];
 
     let k_fe_lo = (1000.0 / df) as usize;
     let k_fe_hi = (7500.0 / df) as usize;
-    let mut all_p_db = Vec::with_capacity(frame_starts.len());
-    let mut frame_e = Vec::with_capacity(frame_starts.len());
+    let n_raw = frame_starts.len();
+    let mut all_p_db = vec![0.0_f32; n_raw * k_max];
+    let mut frame_e = Vec::with_capacity(n_raw);
 
-    for &s0 in &frame_starts {
+    for (f_idx, &s0) in frame_starts.iter().enumerate() {
         for k in 0..n_fft {
             fft_in[k] = mono[s0 + k] * win[k];
         }
         plan.process(&fft_in, &mut fft_out, &mut scratch);
-        let mut row = Vec::with_capacity(k_max);
+        let row = &mut all_p_db[f_idx * k_max..(f_idx + 1) * k_max];
         for k in 0..k_max {
             let c = fft_out[k];
             let p = c.re * c.re + c.im * c.im + 1e-24_f32;
-            row.push(10.0_f32 * p.log10());
+            row[k] = 10.0_f32 * p.log10();
         }
         let fe: f32 = row[k_fe_lo..k_fe_hi].iter().copied().sum::<f32>()
             / ((k_fe_hi - k_fe_lo).max(1) as f32);
         frame_e.push(fe);
-        all_p_db.push(row);
     }
 
     let max_fe = frame_e.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let active_rows: Vec<Vec<f32>> = all_p_db
-        .into_iter()
-        .zip(frame_e.iter())
-        .filter(|(_, &fe)| fe > (max_fe - 35.0_f32))
-        .map(|(row, _)| row)
-        .collect();
-    if active_rows.len() < 20 {
+    let mut n_active = 0usize;
+    for (f_idx, &fe) in frame_e.iter().enumerate() {
+        if fe > (max_fe - 35.0_f32) {
+            if n_active != f_idx {
+                all_p_db.copy_within(f_idx * k_max..(f_idx + 1) * k_max, n_active * k_max);
+            }
+            n_active += 1;
+        }
+    }
+    if n_active < 20 {
         return neutral;
     }
+    let active_flat = &all_p_db[..n_active * k_max];
 
     let k_lo_a = (2500.0 / df) as usize;
     let k_hi_a = (7500.0 / df) as usize;
@@ -1202,19 +1654,20 @@ pub fn detect_spectral_folding_2d(mono: &[f32], sr: u32) -> Map<String, Value> {
     }
     let mean_band = |k0: usize, k1: usize| -> f64 {
         let mut s = 0.0_f64;
-        for row in &active_rows {
+        for f in 0..n_active {
+            let row = &active_flat[f * k_max..(f + 1) * k_max];
             for k in k0..k1 {
                 s += row[k] as f64;
             }
         }
-        s / ((active_rows.len() * (k1 - k0)) as f64)
+        s / ((n_active * (k1 - k0)) as f64)
     };
     if mean_band(k_lo_u, k_hi_u) < mean_band(k_lo_a, k_hi_a) - 62.0 {
         return neutral;
     }
 
     let w_bins = (((900.0 / df).round_ties_even() as usize) | 1).max(9);
-    let cols = subtract_asym_moving_avg_and_normalize(&active_rows, w_bins);
+    let cols = subtract_asym_moving_avg_and_normalize_flat(active_flat, n_active, k_max, w_bins);
 
     let gap_b = ((250.0 / df).round_ties_even() as usize).max(3);
     let span_b = ((3800.0 / df).round_ties_even() as usize).max(48);
@@ -1234,13 +1687,12 @@ pub fn detect_spectral_folding_2d(mono: &[f32], sr: u32) -> Map<String, Value> {
 
     for piv in k_lo_piv..=k_hi_piv {
         for d in 0..span_b {
-            let ca = &cols[piv - gap_b - 1 - d];
-            let cb = &cols[piv + gap_b + d];
-            let mut dot = 0.0_f32;
-            for f in 0..ca.len() {
-                dot += ca[f] * cb[f];
-            }
-            c_row[d] = dot;
+            let a_off = (piv - gap_b - 1 - d) * n_active;
+            let b_off = (piv + gap_b + d) * n_active;
+            c_row[d] = dot_f32(
+                &cols[a_off..a_off + n_active],
+                &cols[b_off..b_off + n_active],
+            );
         }
         let mut run: f32 = c_row[..p_w].iter().copied().sum();
         let mut best_m = run * inv_pw;
@@ -1486,40 +1938,42 @@ pub(crate) fn compute_preecho_and_mgd(
             true,
         );
         if h1 >= h0 + 8 {
-            let plan = RealFftPlan::new(n_fft);
+            let plan = cached_rfft_plan(n_fft);
             let mut scratch = plan.make_scratch();
             let mut fft_in = vec![0.0_f32; n_fft];
             let mut fft_out = vec![Complex32::default(); n_bins];
-            let mut z_frames: Vec<Vec<Complex32>> = Vec::with_capacity(starts.len());
+            let slice_len = h1 - h0;
+            let mut z_frames = vec![Complex32::default(); starts.len() * slice_len];
             let mut p_hf = Vec::with_capacity(starts.len());
 
-            for &s0 in &starts {
+            for (f_idx, &s0) in starts.iter().enumerate() {
                 for k in 0..n_fft {
                     fft_in[k] = sig[s0 + k] * win[k];
                 }
                 plan.process(&fft_in, &mut fft_out, &mut scratch);
-                let slice = fft_out[h0..h1].to_vec();
-                let mean_p: f32 = slice
-                    .iter()
-                    .map(|c| c.re * c.re + c.im * c.im)
-                    .sum::<f32>()
-                    / (slice.len() as f32);
-                p_hf.push(mean_p as f64);
-                z_frames.push(slice);
+                let src = &fft_out[h0..h1];
+                let dst = &mut z_frames[f_idx * slice_len..(f_idx + 1) * slice_len];
+                dst.copy_from_slice(src);
+                let mut sum_p = 0.0_f32;
+                for c in src {
+                    sum_p += c.re * c.re + c.im * c.im;
+                }
+                p_hf.push((sum_p / (slice_len as f32)) as f64);
             }
             let max_p = p_hf.iter().copied().fold(0.0_f64, f64::max);
             if max_p > 1e-12 {
                 let thr = (max_p * 1e-4).max(1e-12);
-                let mut frame_stds = Vec::new();
-                for (zf, &pf) in z_frames.iter().zip(p_hf.iter()) {
+                let n_d = slice_len - 1;
+                let mut dphi = vec![0.0_f64; n_d];
+                let mut frame_stds = Vec::with_capacity(starts.len());
+                for (f_idx, &pf) in p_hf.iter().enumerate() {
                     if pf < thr {
                         continue;
                     }
-                    let n_d = zf.len() - 1;
-                    let mut dphi = Vec::with_capacity(n_d);
+                    let zf = &z_frames[f_idx * slice_len..(f_idx + 1) * slice_len];
                     for i in 0..n_d {
                         let cross = zf[i + 1].mul(zf[i].conj());
-                        dphi.push((cross.im as f64).atan2(cross.re as f64));
+                        dphi[i] = (cross.im as f64).atan2(cross.re as f64);
                     }
                     // Population std (ddof = 0) matching np.std(dphi, axis=1).
                     let m = dphi.iter().sum::<f64>() / (n_d as f64);
@@ -1545,6 +1999,7 @@ pub(crate) fn compute_preecho_and_mgd(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fft::RealFftPlan;
 
     #[test]
     fn kaiser_window_is_symmetric_and_peaks_at_center() {
@@ -1656,5 +2111,85 @@ mod tests {
             fir_phase_accum_avx2(&short_lane, &taps, &mut y);
         }));
         assert!(res.is_err(), "expected runtime panic on undersized lane buffer");
+    }
+
+    fn sliding_median_edge_reference(data: &[f64], k_med: usize) -> Vec<f64> {
+        let n = data.len();
+        if n == 0 || k_med == 0 {
+            return Vec::new();
+        }
+        let half = k_med / 2;
+        let mut win = vec![0.0_f64; k_med];
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            for j in 0..k_med {
+                let src = (i as isize) + (j as isize) - (half as isize);
+                let clamped = src.clamp(0, (n - 1) as isize) as usize;
+                win[j] = data[clamped];
+            }
+            win.select_nth_unstable_by(half, f64::total_cmp);
+            out.push(win[half]);
+        }
+        out
+    }
+
+    #[test]
+    fn sliding_median_edge_is_bit_exact_with_ties_even_k_nan_and_signed_zero() {
+        let mut seed = 0x51A0_1234u32;
+        let mut rng = || -> f64 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed % 19) as f64) - 9.0
+        };
+
+        for &n in &[0usize, 1, 3, 7, 8, 15, 17, 64, 150] {
+            let mut data: Vec<f64> = (0..n).map(|_| rng()).collect();
+            if n >= 8 {
+                data[1] = -0.0;
+                data[2] = 0.0;
+                data[3] = f64::NAN;
+                data[4] = f64::NEG_INFINITY;
+                data[5] = f64::INFINITY;
+                data[6] = -f64::NAN;
+                data[7] = 0.0;
+            }
+            for &k in &[1usize, 2, 3, 4, 7, 8, 15, 33, 34] {
+                let got = sliding_median_edge(&data, k);
+                let exp = sliding_median_edge_reference(&data, k);
+                assert_eq!(got.len(), exp.len(), "n={n} k={k}");
+                for (i, (a, b)) in got.iter().zip(exp.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "bit mismatch at i={i} n={n} k={k}: got={a:?} exp={b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dot_f32_and_decimate_int_boundary_lengths_and_unaligned() {
+        let mut seed = 0x9988_7766u32;
+        let mut next = || -> f32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32) / 16777216.0 - 0.5
+        };
+        for &len in &[0usize, 1, 3, 7, 8, 15, 17, 160] {
+            for &unalign in &[0usize, 1] {
+                let a: Vec<f32> = (0..len + unalign).map(|_| next()).collect();
+                let b: Vec<f32> = (0..len + unalign).map(|_| next()).collect();
+                let d_simd = dot_f32(&a[unalign..], &b[unalign..]);
+                let d_scal = dot_f32_scalar(&a[unalign..], &b[unalign..]);
+                assert!(
+                    (d_simd - d_scal).abs() < 1e-5,
+                    "dot_f32 mismatch len={len} unalign={unalign}: simd={d_simd} scal={d_scal}"
+                );
+            }
+            let x: Vec<f32> = (0..len).map(|_| next()).collect();
+            let y2 = decimate_int_f32(&x, 2, false);
+            assert_eq!(y2.len(), len.div_ceil(2));
+            let y4 = decimate_int_f32(&x, 4, false);
+            assert_eq!(y4.len(), len.div_ceil(4));
+        }
     }
 }

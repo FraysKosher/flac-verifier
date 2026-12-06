@@ -58,7 +58,7 @@ async function handleAnalyze({ id, file, bytes, vpath, filename, mode = 'full', 
 
   const transfer = spec && spec.gridBytes && spec.gridBytes.buffer ? [spec.gridBytes.buffer] : [];
   postMessage(
-    { type: 'result', id, json: JSON.stringify(result), png: null, spec },
+    { type: 'result', id, json: JSON.stringify(result), png: null, spec, disposition: 'deferred' },
     transfer,
   );
 }
@@ -76,9 +76,10 @@ function handleCall({ id, fn, args }) {
     return;
   }
   if (fn === 'album_coherence') {
-    const tracks = JSON.parse(args[0]);
-    const out = engine.applyAlbumCoherence(tracks);
-    postMessage({ type: 'return', id, value: JSON.stringify(out.results || tracks) });
+    const out = typeof engine.applyAlbumCoherenceJson === 'function'
+      ? engine.applyAlbumCoherenceJson(args[0])
+      : engine.applyAlbumCoherence(JSON.parse(args[0]));
+    postMessage({ type: 'return', id, value: out.results ? JSON.stringify(out.results) : args[0] });
     return;
   }
   throw new Error(`Unknown worker call: ${fn}`);

@@ -14,8 +14,10 @@
 #![allow(clippy::needless_range_loop)]
 
 use std::f64::consts::PI;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub const MAX_CACHED_FFT_PLANS: usize = 32;
+pub const MAX_CACHED_FFT_SIZE: usize = 131_072;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
@@ -24,6 +26,120 @@ pub(crate) fn cpu_has_avx2_fma() -> bool {
     *FLAG.get_or_init(|| {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
     })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn cpu_has_neon() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::arch::is_aarch64_feature_detected!("neon"))
+}
+
+struct CachedPlanEntry<T> {
+    n: usize,
+    last_used: u64,
+    plan: Arc<T>,
+}
+
+struct BoundedPlanCache<T> {
+    tick: u64,
+    entries: Vec<CachedPlanEntry<T>>,
+}
+
+impl<T> BoundedPlanCache<T> {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            entries: Vec::with_capacity(MAX_CACHED_FFT_PLANS),
+        }
+    }
+
+    fn get(&mut self, n: usize) -> Option<Arc<T>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        for entry in &mut self.entries {
+            if entry.n == n {
+                entry.last_used = tick;
+                return Some(Arc::clone(&entry.plan));
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, n: usize, plan: Arc<T>) -> Arc<T> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        for entry in &mut self.entries {
+            if entry.n == n {
+                entry.last_used = tick;
+                return Arc::clone(&entry.plan);
+            }
+        }
+        if self.entries.len() >= MAX_CACHED_FFT_PLANS {
+            let mut lru_idx = 0usize;
+            let mut lru_tick = self.entries[0].last_used;
+            for (idx, entry) in self.entries.iter().enumerate().skip(1) {
+                if entry.last_used < lru_tick {
+                    lru_tick = entry.last_used;
+                    lru_idx = idx;
+                }
+            }
+            self.entries[lru_idx] = CachedPlanEntry {
+                n,
+                last_used: tick,
+                plan: Arc::clone(&plan),
+            };
+        } else {
+            self.entries.push(CachedPlanEntry {
+                n,
+                last_used: tick,
+                plan: Arc::clone(&plan),
+            });
+        }
+        plan
+    }
+}
+
+fn get_or_insert_cached<T, F>(
+    cell: &OnceLock<Mutex<BoundedPlanCache<T>>>,
+    n: usize,
+    build: F,
+) -> Arc<T>
+where
+    F: FnOnce(usize) -> T,
+{
+    if n > MAX_CACHED_FFT_SIZE {
+        return Arc::new(build(n));
+    }
+    let cache = cell.get_or_init(|| Mutex::new(BoundedPlanCache::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(hit) = guard.get(n) {
+            return hit;
+        }
+    }
+    let built = Arc::new(build(n));
+    if let Ok(mut guard) = cache.lock() {
+        return guard.insert(n, built);
+    }
+    built
+}
+
+/// Returns a bounded thread-safe cached `RealFftPlan` for `n` (`n <= 131_072` cached, up to 32 sizes).
+pub fn cached_rfft_plan(n: usize) -> Arc<RealFftPlan> {
+    static CACHE: OnceLock<Mutex<BoundedPlanCache<RealFftPlan>>> = OnceLock::new();
+    get_or_insert_cached(&CACHE, n, RealFftPlan::new)
+}
+
+/// Returns a bounded thread-safe cached `Dct4Plan` for `n` (`n <= 131_072` cached, up to 32 sizes).
+pub fn cached_dct4_plan(n: usize) -> Arc<Dct4Plan> {
+    static CACHE: OnceLock<Mutex<BoundedPlanCache<Dct4Plan>>> = OnceLock::new();
+    get_or_insert_cached(&CACHE, n, Dct4Plan::new)
+}
+
+/// Returns a bounded thread-safe cached `Radix2Plan` for `n` (`n <= 131_072` cached, up to 32 sizes).
+pub fn cached_radix2_plan(n: usize) -> Arc<Radix2Plan> {
+    static CACHE: OnceLock<Mutex<BoundedPlanCache<Radix2Plan>>> = OnceLock::new();
+    get_or_insert_cached(&CACHE, n, Radix2Plan::new)
 }
 
 #[repr(C)]
@@ -165,6 +281,16 @@ impl Radix2Plan {
         }
     }
 
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
     pub fn process_in_place(&self, buf: &mut [Complex32], inverse: bool) {
         let n = self.n;
         assert_eq!(buf.len(), n, "Radix2Plan::process_in_place buffer length mismatch");
@@ -176,6 +302,14 @@ impl Radix2Plan {
             // SAFETY: `buf.len() == self.n` checked above and runtime CPU features (`avx2` + `fma`) verified.
             unsafe {
                 self.process_in_place_avx2(buf, inverse);
+            }
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if n >= 8 && cpu_has_neon() {
+            // SAFETY: `buf.len() == self.n` checked above and runtime CPU feature (`neon`) verified.
+            unsafe {
+                self.process_in_place_neon(buf, inverse);
             }
             return;
         }
@@ -445,6 +579,144 @@ impl Radix2Plan {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn process_in_place_neon(&self, buf: &mut [Complex32], inverse: bool) {
+        use std::arch::aarch64::*;
+
+        #[inline(always)]
+        unsafe fn cmul2(v: float32x4_t, w: float32x4_t, neg_even_mask: uint32x4_t) -> float32x4_t {
+            let wr = vtrn1q_f32(w, w);
+            let wi = vtrn2q_f32(w, w);
+            let v_swap = vrev64q_f32(v);
+            let wi_signed = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(wi), neg_even_mask));
+            vfmaq_f32(vmulq_f32(v, wr), v_swap, wi_signed)
+        }
+
+        let n = self.n;
+        for i in 0..n {
+            let j = *self.bitrev.get_unchecked(i);
+            if i < j {
+                buf.swap(i, j);
+            }
+        }
+
+        for base in (0..n).step_by(2) {
+            let u = *buf.get_unchecked(base);
+            let v = *buf.get_unchecked(base + 1);
+            *buf.get_unchecked_mut(base) = u.add(v);
+            *buf.get_unchecked_mut(base + 1) = u.sub(v);
+        }
+
+        if inverse {
+            for base in (0..n).step_by(4) {
+                let u0 = *buf.get_unchecked(base);
+                let v0 = *buf.get_unchecked(base + 2);
+                *buf.get_unchecked_mut(base) = u0.add(v0);
+                *buf.get_unchecked_mut(base + 2) = u0.sub(v0);
+
+                let u1 = *buf.get_unchecked(base + 1);
+                let v1 = *buf.get_unchecked(base + 3);
+                let rot = Complex32::new(-v1.im, v1.re);
+                *buf.get_unchecked_mut(base + 1) = u1.add(rot);
+                *buf.get_unchecked_mut(base + 3) = u1.sub(rot);
+            }
+        } else {
+            for base in (0..n).step_by(4) {
+                let u0 = *buf.get_unchecked(base);
+                let v0 = *buf.get_unchecked(base + 2);
+                *buf.get_unchecked_mut(base) = u0.add(v0);
+                *buf.get_unchecked_mut(base + 2) = u0.sub(v0);
+
+                let u1 = *buf.get_unchecked(base + 1);
+                let v1 = *buf.get_unchecked(base + 3);
+                let rot = Complex32::new(v1.im, -v1.re);
+                *buf.get_unchecked_mut(base + 1) = u1.add(rot);
+                *buf.get_unchecked_mut(base + 3) = u1.sub(rot);
+            }
+        }
+
+        let tw = if inverse {
+            &self.twiddles_inv
+        } else {
+            &self.twiddles_fwd
+        };
+        let neg_even_arr: [u32; 4] = [0x8000_0000, 0, 0x8000_0000, 0];
+        let neg_even_mask = vld1q_u32(neg_even_arr.as_ptr());
+        let rot_arr: [u32; 4] = if inverse {
+            [0x8000_0000, 0, 0x8000_0000, 0]
+        } else {
+            [0, 0x8000_0000, 0, 0x8000_0000]
+        };
+        let rot_mask = vld1q_u32(rot_arr.as_ptr());
+        let buf_ptr = buf.as_mut_ptr() as *mut f32;
+        let tw_ptr = tw.as_ptr() as *const f32;
+
+        let mut tw_off = 1usize + 2usize;
+        let mut len = 8usize;
+        while len * 2 <= n {
+            let q = len >> 1;
+            let len4 = len << 1;
+            let tw1_base = tw_ptr.add(tw_off * 2);
+            let tw2_base = tw_ptr.add((tw_off + q) * 2);
+
+            let mut base = 0usize;
+            while base < n {
+                let mut k = 0usize;
+                while k < q {
+                    let i0 = (base + k) * 2;
+                    let i1 = i0 + q * 2;
+                    let i2 = i1 + q * 2;
+                    let i3 = i2 + q * 2;
+
+                    let w1 = vld1q_f32(tw1_base.add(k * 2));
+                    let w2 = vld1q_f32(tw2_base.add(k * 2));
+                    let w2_swap = vrev64q_f32(w2);
+                    let w2_q = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(w2_swap), rot_mask));
+
+                    let x0 = vld1q_f32(buf_ptr.add(i0));
+                    let t1 = cmul2(vld1q_f32(buf_ptr.add(i1)), w1, neg_even_mask);
+                    let a0 = vaddq_f32(x0, t1);
+                    let a1 = vsubq_f32(x0, t1);
+
+                    let x2 = vld1q_f32(buf_ptr.add(i2));
+                    let t3 = cmul2(vld1q_f32(buf_ptr.add(i3)), w1, neg_even_mask);
+                    let a2 = vaddq_f32(x2, t3);
+                    let a3 = vsubq_f32(x2, t3);
+
+                    let p2 = cmul2(a2, w2, neg_even_mask);
+                    let p3 = cmul2(a3, w2_q, neg_even_mask);
+
+                    vst1q_f32(buf_ptr.add(i0), vaddq_f32(a0, p2));
+                    vst1q_f32(buf_ptr.add(i2), vsubq_f32(a0, p2));
+                    vst1q_f32(buf_ptr.add(i1), vaddq_f32(a1, p3));
+                    vst1q_f32(buf_ptr.add(i3), vsubq_f32(a1, p3));
+
+                    k += 2;
+                }
+                base += len4;
+            }
+            tw_off += q + len;
+            len <<= 2;
+        }
+
+        if len == n {
+            let half = len >> 1;
+            let stw_base = tw_ptr.add(tw_off * 2);
+            let mut k = 0usize;
+            while k < half {
+                let i0 = k * 2;
+                let i1 = (k + half) * 2;
+                let u = vld1q_f32(buf_ptr.add(i0));
+                let w = vld1q_f32(stw_base.add(k * 2));
+                let v = cmul2(vld1q_f32(buf_ptr.add(i1)), w, neg_even_mask);
+                vst1q_f32(buf_ptr.add(i0), vaddq_f32(u, v));
+                vst1q_f32(buf_ptr.add(i1), vsubq_f32(u, v));
+                k += 2;
+            }
+        }
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     unsafe fn process_in_place_wasm_simd128(&self, buf: &mut [Complex32], inverse: bool) {
         use core::arch::wasm32::*;
@@ -582,8 +854,610 @@ impl Radix2Plan {
 
     /// Forward FFT across 8 independent frames simultaneously in SoA `[f32; 8]` lanes,
     /// using multiplication-free len=2/4 stages and fused Radix-4 butterflies for len>=8.
-    #[inline(always)]
+    #[inline]
     pub fn process_batch8_fwd(&self, re: &mut [[f32; 8]], im: &mut [[f32; 8]]) {
+        self.process_batch8_fwd_mode::<false>(re, im);
+    }
+
+    /// FMA-matched variant of `process_batch8_fwd` matching `Radix2Plan::process_in_place`
+    /// bit-for-bit on AVX2+FMA and NEON so batched `RealFftPlan` paths preserve exact parity.
+    #[inline]
+    pub(crate) fn process_batch8_fwd_fma(&self, re: &mut [[f32; 8]], im: &mut [[f32; 8]]) {
+        self.process_batch8_fwd_mode::<true>(re, im);
+    }
+
+    #[inline]
+    fn process_batch8_fwd_mode<const USE_FMA: bool>(
+        &self,
+        re: &mut [[f32; 8]],
+        im: &mut [[f32; 8]],
+    ) {
+        let n = self.n;
+        assert_eq!(re.len(), n, "Radix2Plan::process_batch8_fwd re length mismatch");
+        assert_eq!(im.len(), n, "Radix2Plan::process_batch8_fwd im length mismatch");
+        if n <= 1 {
+            return;
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if cpu_has_avx2_fma() {
+            // SAFETY: `re.len() == im.len() == self.n` verified above and runtime `avx2` + `fma` verified.
+            unsafe {
+                self.process_batch8_fwd_avx2::<USE_FMA>(re, im);
+            }
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if cpu_has_neon() {
+            // SAFETY: `re.len() == im.len() == self.n` verified above and runtime `neon` verified.
+            unsafe {
+                self.process_batch8_fwd_neon::<USE_FMA>(re, im);
+            }
+            return;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            // SAFETY: `re.len() == im.len() == self.n` verified above and `simd128` active.
+            unsafe {
+                self.process_batch8_fwd_wasm_simd128(re, im);
+            }
+            return;
+        }
+        #[allow(unreachable_code)]
+        self.process_batch8_fwd_scalar(re, im);
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn process_batch8_fwd_avx2<const USE_FMA: bool>(
+        &self,
+        re: &mut [[f32; 8]],
+        im: &mut [[f32; 8]],
+    ) {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        #[inline(always)]
+        unsafe fn cmul_s8_avx2<const USE_FMA: bool>(
+            ar: __m256,
+            ai: __m256,
+            tr: __m256,
+            ti: __m256,
+        ) -> (__m256, __m256) {
+            if USE_FMA {
+                let rr = _mm256_fmsub_ps(ar, tr, _mm256_mul_ps(ai, ti));
+                let ri = _mm256_fmadd_ps(ai, tr, _mm256_mul_ps(ar, ti));
+                (rr, ri)
+            } else {
+                let rr = _mm256_sub_ps(_mm256_mul_ps(ar, tr), _mm256_mul_ps(ai, ti));
+                let ri = _mm256_add_ps(_mm256_mul_ps(ar, ti), _mm256_mul_ps(ai, tr));
+                (rr, ri)
+            }
+        }
+
+        let n = self.n;
+        for i in 0..n {
+            let j = *self.bitrev.get_unchecked(i);
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+
+        let re_ptr = re.as_mut_ptr() as *mut f32;
+        let im_ptr = im.as_mut_ptr() as *mut f32;
+
+        // Stage len = 2 (twiddle = 1).
+        let mut base = 0usize;
+        while base < n {
+            let p0 = base * 8;
+            let p1 = (base + 1) * 8;
+            let ur = _mm256_loadu_ps(re_ptr.add(p0));
+            let ui = _mm256_loadu_ps(im_ptr.add(p0));
+            let vr = _mm256_loadu_ps(re_ptr.add(p1));
+            let vi = _mm256_loadu_ps(im_ptr.add(p1));
+            _mm256_storeu_ps(re_ptr.add(p0), _mm256_add_ps(ur, vr));
+            _mm256_storeu_ps(im_ptr.add(p0), _mm256_add_ps(ui, vi));
+            _mm256_storeu_ps(re_ptr.add(p1), _mm256_sub_ps(ur, vr));
+            _mm256_storeu_ps(im_ptr.add(p1), _mm256_sub_ps(ui, vi));
+            base += 2;
+        }
+        if n == 2 {
+            return;
+        }
+
+        // Stage len = 4 (twiddles = 1, -i).
+        base = 0;
+        while base < n {
+            let p0 = base * 8;
+            let p1 = (base + 1) * 8;
+            let p2 = (base + 2) * 8;
+            let p3 = (base + 3) * 8;
+
+            let u0r = _mm256_loadu_ps(re_ptr.add(p0));
+            let u0i = _mm256_loadu_ps(im_ptr.add(p0));
+            let v0r = _mm256_loadu_ps(re_ptr.add(p2));
+            let v0i = _mm256_loadu_ps(im_ptr.add(p2));
+            _mm256_storeu_ps(re_ptr.add(p0), _mm256_add_ps(u0r, v0r));
+            _mm256_storeu_ps(im_ptr.add(p0), _mm256_add_ps(u0i, v0i));
+            _mm256_storeu_ps(re_ptr.add(p2), _mm256_sub_ps(u0r, v0r));
+            _mm256_storeu_ps(im_ptr.add(p2), _mm256_sub_ps(u0i, v0i));
+
+            let u1r = _mm256_loadu_ps(re_ptr.add(p1));
+            let u1i = _mm256_loadu_ps(im_ptr.add(p1));
+            let v1r = _mm256_loadu_ps(re_ptr.add(p3));
+            let v1i = _mm256_loadu_ps(im_ptr.add(p3));
+            _mm256_storeu_ps(re_ptr.add(p1), _mm256_add_ps(u1r, v1i));
+            _mm256_storeu_ps(im_ptr.add(p1), _mm256_sub_ps(u1i, v1r));
+            _mm256_storeu_ps(re_ptr.add(p3), _mm256_sub_ps(u1r, v1i));
+            _mm256_storeu_ps(im_ptr.add(p3), _mm256_add_ps(u1i, v1r));
+
+            base += 4;
+        }
+        if n == 4 {
+            return;
+        }
+
+        // Stages len >= 8: fused Radix-4 butterflies across all 8 lanes in AVX2+FMA.
+        let tw = &self.twiddles_fwd;
+        let mut tw_off = 1usize + 2usize;
+        let mut len = 8usize;
+        while len * 2 <= n {
+            let q = len >> 1;
+            let len4 = len << 1;
+            let tw1 = &tw[tw_off..tw_off + q];
+            let tw2 = &tw[tw_off + q..tw_off + q + len];
+            let mut base = 0usize;
+            while base < n {
+                for k in 0..q {
+                    let i0 = (base + k) * 8;
+                    let i1 = i0 + q * 8;
+                    let i2 = i1 + q * 8;
+                    let i3 = i2 + q * 8;
+
+                    let w1 = *tw1.get_unchecked(k);
+                    let w2 = *tw2.get_unchecked(k);
+                    let w1r = _mm256_set1_ps(w1.re);
+                    let w1i = _mm256_set1_ps(w1.im);
+                    let w2r = _mm256_set1_ps(w2.re);
+                    let w2i = _mm256_set1_ps(w2.im);
+                    let w2qr = w2i;
+                    let w2qi = _mm256_set1_ps(-w2.re);
+
+                    let x0r = _mm256_loadu_ps(re_ptr.add(i0));
+                    let x0i = _mm256_loadu_ps(im_ptr.add(i0));
+                    let (t1r, t1i) = cmul_s8_avx2::<USE_FMA>(
+                        _mm256_loadu_ps(re_ptr.add(i1)),
+                        _mm256_loadu_ps(im_ptr.add(i1)),
+                        w1r,
+                        w1i,
+                    );
+                    let a0r = _mm256_add_ps(x0r, t1r);
+                    let a0i = _mm256_add_ps(x0i, t1i);
+                    let a1r = _mm256_sub_ps(x0r, t1r);
+                    let a1i = _mm256_sub_ps(x0i, t1i);
+
+                    let x2r = _mm256_loadu_ps(re_ptr.add(i2));
+                    let x2i = _mm256_loadu_ps(im_ptr.add(i2));
+                    let (t3r, t3i) = cmul_s8_avx2::<USE_FMA>(
+                        _mm256_loadu_ps(re_ptr.add(i3)),
+                        _mm256_loadu_ps(im_ptr.add(i3)),
+                        w1r,
+                        w1i,
+                    );
+                    let a2r = _mm256_add_ps(x2r, t3r);
+                    let a2i = _mm256_add_ps(x2i, t3i);
+                    let a3r = _mm256_sub_ps(x2r, t3r);
+                    let a3i = _mm256_sub_ps(x2i, t3i);
+
+                    let (p2r, p2i) = cmul_s8_avx2::<USE_FMA>(a2r, a2i, w2r, w2i);
+                    let (p3r, p3i) = cmul_s8_avx2::<USE_FMA>(a3r, a3i, w2qr, w2qi);
+
+                    _mm256_storeu_ps(re_ptr.add(i0), _mm256_add_ps(a0r, p2r));
+                    _mm256_storeu_ps(im_ptr.add(i0), _mm256_add_ps(a0i, p2i));
+                    _mm256_storeu_ps(re_ptr.add(i2), _mm256_sub_ps(a0r, p2r));
+                    _mm256_storeu_ps(im_ptr.add(i2), _mm256_sub_ps(a0i, p2i));
+
+                    _mm256_storeu_ps(re_ptr.add(i1), _mm256_add_ps(a1r, p3r));
+                    _mm256_storeu_ps(im_ptr.add(i1), _mm256_add_ps(a1i, p3i));
+                    _mm256_storeu_ps(re_ptr.add(i3), _mm256_sub_ps(a1r, p3r));
+                    _mm256_storeu_ps(im_ptr.add(i3), _mm256_sub_ps(a1i, p3i));
+                }
+                base += len4;
+            }
+            tw_off += q + len;
+            len <<= 2;
+        }
+
+        if len == n {
+            let half = len >> 1;
+            let stage_tw = &tw[tw_off..tw_off + half];
+            for k in 0..half {
+                let i0 = k * 8;
+                let i1 = (k + half) * 8;
+                let ur = _mm256_loadu_ps(re_ptr.add(i0));
+                let ui = _mm256_loadu_ps(im_ptr.add(i0));
+                let w = *stage_tw.get_unchecked(k);
+                let wr = _mm256_set1_ps(w.re);
+                let wi = _mm256_set1_ps(w.im);
+                let (vr, vi) = cmul_s8_avx2::<USE_FMA>(
+                    _mm256_loadu_ps(re_ptr.add(i1)),
+                    _mm256_loadu_ps(im_ptr.add(i1)),
+                    wr,
+                    wi,
+                );
+                _mm256_storeu_ps(re_ptr.add(i0), _mm256_add_ps(ur, vr));
+                _mm256_storeu_ps(im_ptr.add(i0), _mm256_add_ps(ui, vi));
+                _mm256_storeu_ps(re_ptr.add(i1), _mm256_sub_ps(ur, vr));
+                _mm256_storeu_ps(im_ptr.add(i1), _mm256_sub_ps(ui, vi));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn process_batch8_fwd_neon<const USE_FMA: bool>(
+        &self,
+        re: &mut [[f32; 8]],
+        im: &mut [[f32; 8]],
+    ) {
+        use std::arch::aarch64::*;
+
+        #[inline(always)]
+        unsafe fn cmul_s4_neon<const USE_FMA: bool>(
+            ar: float32x4_t,
+            ai: float32x4_t,
+            tr: float32x4_t,
+            ti: float32x4_t,
+        ) -> (float32x4_t, float32x4_t) {
+            if USE_FMA {
+                let rr = vfmsq_f32(vmulq_f32(ar, tr), ai, ti);
+                let ri = vfmaq_f32(vmulq_f32(ai, tr), ar, ti);
+                (rr, ri)
+            } else {
+                let rr = vsubq_f32(vmulq_f32(ar, tr), vmulq_f32(ai, ti));
+                let ri = vaddq_f32(vmulq_f32(ai, tr), vmulq_f32(ar, ti));
+                (rr, ri)
+            }
+        }
+
+        let n = self.n;
+        for i in 0..n {
+            let j = *self.bitrev.get_unchecked(i);
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+
+        let re_ptr = re.as_mut_ptr() as *mut f32;
+        let im_ptr = im.as_mut_ptr() as *mut f32;
+
+        let mut base = 0usize;
+        while base < n {
+            for half_off in [0usize, 4usize] {
+                let p0 = base * 8 + half_off;
+                let p1 = (base + 1) * 8 + half_off;
+                let ur = vld1q_f32(re_ptr.add(p0));
+                let ui = vld1q_f32(im_ptr.add(p0));
+                let vr = vld1q_f32(re_ptr.add(p1));
+                let vi = vld1q_f32(im_ptr.add(p1));
+                vst1q_f32(re_ptr.add(p0), vaddq_f32(ur, vr));
+                vst1q_f32(im_ptr.add(p0), vaddq_f32(ui, vi));
+                vst1q_f32(re_ptr.add(p1), vsubq_f32(ur, vr));
+                vst1q_f32(im_ptr.add(p1), vsubq_f32(ui, vi));
+            }
+            base += 2;
+        }
+        if n == 2 {
+            return;
+        }
+
+        base = 0;
+        while base < n {
+            for half_off in [0usize, 4usize] {
+                let p0 = base * 8 + half_off;
+                let p1 = (base + 1) * 8 + half_off;
+                let p2 = (base + 2) * 8 + half_off;
+                let p3 = (base + 3) * 8 + half_off;
+
+                let u0r = vld1q_f32(re_ptr.add(p0));
+                let u0i = vld1q_f32(im_ptr.add(p0));
+                let v0r = vld1q_f32(re_ptr.add(p2));
+                let v0i = vld1q_f32(im_ptr.add(p2));
+                vst1q_f32(re_ptr.add(p0), vaddq_f32(u0r, v0r));
+                vst1q_f32(im_ptr.add(p0), vaddq_f32(u0i, v0i));
+                vst1q_f32(re_ptr.add(p2), vsubq_f32(u0r, v0r));
+                vst1q_f32(im_ptr.add(p2), vsubq_f32(u0i, v0i));
+
+                let u1r = vld1q_f32(re_ptr.add(p1));
+                let u1i = vld1q_f32(im_ptr.add(p1));
+                let v1r = vld1q_f32(re_ptr.add(p3));
+                let v1i = vld1q_f32(im_ptr.add(p3));
+                vst1q_f32(re_ptr.add(p1), vaddq_f32(u1r, v1i));
+                vst1q_f32(im_ptr.add(p1), vsubq_f32(u1i, v1r));
+                vst1q_f32(re_ptr.add(p3), vsubq_f32(u1r, v1i));
+                vst1q_f32(im_ptr.add(p3), vaddq_f32(u1i, v1r));
+            }
+            base += 4;
+        }
+        if n == 4 {
+            return;
+        }
+
+        let tw = &self.twiddles_fwd;
+        let mut tw_off = 1usize + 2usize;
+        let mut len = 8usize;
+        while len * 2 <= n {
+            let q = len >> 1;
+            let len4 = len << 1;
+            let tw1 = &tw[tw_off..tw_off + q];
+            let tw2 = &tw[tw_off + q..tw_off + q + len];
+            let mut base = 0usize;
+            while base < n {
+                for k in 0..q {
+                    let w1 = *tw1.get_unchecked(k);
+                    let w2 = *tw2.get_unchecked(k);
+                    let w1r = vdupq_n_f32(w1.re);
+                    let w1i = vdupq_n_f32(w1.im);
+                    let w2r = vdupq_n_f32(w2.re);
+                    let w2i = vdupq_n_f32(w2.im);
+                    let w2qr = w2i;
+                    let w2qi = vdupq_n_f32(-w2.re);
+                    for half_off in [0usize, 4usize] {
+                        let i0 = (base + k) * 8 + half_off;
+                        let i1 = i0 + q * 8;
+                        let i2 = i1 + q * 8;
+                        let i3 = i2 + q * 8;
+
+                        let x0r = vld1q_f32(re_ptr.add(i0));
+                        let x0i = vld1q_f32(im_ptr.add(i0));
+                        let (t1r, t1i) = cmul_s4_neon::<USE_FMA>(
+                            vld1q_f32(re_ptr.add(i1)),
+                            vld1q_f32(im_ptr.add(i1)),
+                            w1r,
+                            w1i,
+                        );
+                        let a0r = vaddq_f32(x0r, t1r);
+                        let a0i = vaddq_f32(x0i, t1i);
+                        let a1r = vsubq_f32(x0r, t1r);
+                        let a1i = vsubq_f32(x0i, t1i);
+
+                        let x2r = vld1q_f32(re_ptr.add(i2));
+                        let x2i = vld1q_f32(im_ptr.add(i2));
+                        let (t3r, t3i) = cmul_s4_neon::<USE_FMA>(
+                            vld1q_f32(re_ptr.add(i3)),
+                            vld1q_f32(im_ptr.add(i3)),
+                            w1r,
+                            w1i,
+                        );
+                        let a2r = vaddq_f32(x2r, t3r);
+                        let a2i = vaddq_f32(x2i, t3i);
+                        let a3r = vsubq_f32(x2r, t3r);
+                        let a3i = vsubq_f32(x2i, t3i);
+
+                        let (p2r, p2i) = cmul_s4_neon::<USE_FMA>(a2r, a2i, w2r, w2i);
+                        let (p3r, p3i) = cmul_s4_neon::<USE_FMA>(a3r, a3i, w2qr, w2qi);
+
+                        vst1q_f32(re_ptr.add(i0), vaddq_f32(a0r, p2r));
+                        vst1q_f32(im_ptr.add(i0), vaddq_f32(a0i, p2i));
+                        vst1q_f32(re_ptr.add(i2), vsubq_f32(a0r, p2r));
+                        vst1q_f32(im_ptr.add(i2), vsubq_f32(a0i, p2i));
+
+                        vst1q_f32(re_ptr.add(i1), vaddq_f32(a1r, p3r));
+                        vst1q_f32(im_ptr.add(i1), vaddq_f32(a1i, p3i));
+                        vst1q_f32(re_ptr.add(i3), vsubq_f32(a1r, p3r));
+                        vst1q_f32(im_ptr.add(i3), vsubq_f32(a1i, p3i));
+                    }
+                }
+                base += len4;
+            }
+            tw_off += q + len;
+            len <<= 2;
+        }
+
+        if len == n {
+            let half = len >> 1;
+            let stage_tw = &tw[tw_off..tw_off + half];
+            for k in 0..half {
+                let w = *stage_tw.get_unchecked(k);
+                let wr = vdupq_n_f32(w.re);
+                let wi = vdupq_n_f32(w.im);
+                for half_off in [0usize, 4usize] {
+                    let i0 = k * 8 + half_off;
+                    let i1 = (k + half) * 8 + half_off;
+                    let ur = vld1q_f32(re_ptr.add(i0));
+                    let ui = vld1q_f32(im_ptr.add(i0));
+                    let (vr, vi) = cmul_s4_neon::<USE_FMA>(
+                        vld1q_f32(re_ptr.add(i1)),
+                        vld1q_f32(im_ptr.add(i1)),
+                        wr,
+                        wi,
+                    );
+                    vst1q_f32(re_ptr.add(i0), vaddq_f32(ur, vr));
+                    vst1q_f32(im_ptr.add(i0), vaddq_f32(ui, vi));
+                    vst1q_f32(re_ptr.add(i1), vsubq_f32(ur, vr));
+                    vst1q_f32(im_ptr.add(i1), vsubq_f32(ui, vi));
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe fn process_batch8_fwd_wasm_simd128(&self, re: &mut [[f32; 8]], im: &mut [[f32; 8]]) {
+        use core::arch::wasm32::*;
+
+        #[inline(always)]
+        unsafe fn cmul_s4_wasm(ar: v128, ai: v128, tr: v128, ti: v128) -> (v128, v128) {
+            let rr = f32x4_sub(f32x4_mul(ar, tr), f32x4_mul(ai, ti));
+            let ri = f32x4_add(f32x4_mul(ar, ti), f32x4_mul(ai, tr));
+            (rr, ri)
+        }
+
+        let n = self.n;
+        for i in 0..n {
+            let j = *self.bitrev.get_unchecked(i);
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+
+        let re_ptr = re.as_mut_ptr() as *mut v128;
+        let im_ptr = im.as_mut_ptr() as *mut v128;
+
+        let mut base = 0usize;
+        while base < n {
+            for h in 0..2usize {
+                let p0 = base * 2 + h;
+                let p1 = (base + 1) * 2 + h;
+                let ur = v128_load(re_ptr.add(p0));
+                let ui = v128_load(im_ptr.add(p0));
+                let vr = v128_load(re_ptr.add(p1));
+                let vi = v128_load(im_ptr.add(p1));
+                v128_store(re_ptr.add(p0), f32x4_add(ur, vr));
+                v128_store(im_ptr.add(p0), f32x4_add(ui, vi));
+                v128_store(re_ptr.add(p1), f32x4_sub(ur, vr));
+                v128_store(im_ptr.add(p1), f32x4_sub(ui, vi));
+            }
+            base += 2;
+        }
+        if n == 2 {
+            return;
+        }
+
+        base = 0;
+        while base < n {
+            for h in 0..2usize {
+                let p0 = base * 2 + h;
+                let p1 = (base + 1) * 2 + h;
+                let p2 = (base + 2) * 2 + h;
+                let p3 = (base + 3) * 2 + h;
+
+                let u0r = v128_load(re_ptr.add(p0));
+                let u0i = v128_load(im_ptr.add(p0));
+                let v0r = v128_load(re_ptr.add(p2));
+                let v0i = v128_load(im_ptr.add(p2));
+                v128_store(re_ptr.add(p0), f32x4_add(u0r, v0r));
+                v128_store(im_ptr.add(p0), f32x4_add(u0i, v0i));
+                v128_store(re_ptr.add(p2), f32x4_sub(u0r, v0r));
+                v128_store(im_ptr.add(p2), f32x4_sub(u0i, v0i));
+
+                let u1r = v128_load(re_ptr.add(p1));
+                let u1i = v128_load(im_ptr.add(p1));
+                let v1r = v128_load(re_ptr.add(p3));
+                let v1i = v128_load(im_ptr.add(p3));
+                v128_store(re_ptr.add(p1), f32x4_add(u1r, v1i));
+                v128_store(im_ptr.add(p1), f32x4_sub(u1i, v1r));
+                v128_store(re_ptr.add(p3), f32x4_sub(u1r, v1i));
+                v128_store(im_ptr.add(p3), f32x4_add(u1i, v1r));
+            }
+            base += 4;
+        }
+        if n == 4 {
+            return;
+        }
+
+        let tw = &self.twiddles_fwd;
+        let mut tw_off = 1usize + 2usize;
+        let mut len = 8usize;
+        while len * 2 <= n {
+            let q = len >> 1;
+            let len4 = len << 1;
+            let tw1 = &tw[tw_off..tw_off + q];
+            let tw2 = &tw[tw_off + q..tw_off + q + len];
+            let mut base = 0usize;
+            while base < n {
+                for k in 0..q {
+                    let w1 = *tw1.get_unchecked(k);
+                    let w2 = *tw2.get_unchecked(k);
+                    let w1r = f32x4_splat(w1.re);
+                    let w1i = f32x4_splat(w1.im);
+                    let w2r = f32x4_splat(w2.re);
+                    let w2i = f32x4_splat(w2.im);
+                    let w2qr = w2i;
+                    let w2qi = f32x4_splat(-w2.re);
+                    for h in 0..2usize {
+                        let i0 = (base + k) * 2 + h;
+                        let i1 = i0 + q * 2;
+                        let i2 = i1 + q * 2;
+                        let i3 = i2 + q * 2;
+
+                        let x0r = v128_load(re_ptr.add(i0));
+                        let x0i = v128_load(im_ptr.add(i0));
+                        let (t1r, t1i) = cmul_s4_wasm(
+                            v128_load(re_ptr.add(i1)),
+                            v128_load(im_ptr.add(i1)),
+                            w1r,
+                            w1i,
+                        );
+                        let a0r = f32x4_add(x0r, t1r);
+                        let a0i = f32x4_add(x0i, t1i);
+                        let a1r = f32x4_sub(x0r, t1r);
+                        let a1i = f32x4_sub(x0i, t1i);
+
+                        let x2r = v128_load(re_ptr.add(i2));
+                        let x2i = v128_load(im_ptr.add(i2));
+                        let (t3r, t3i) = cmul_s4_wasm(
+                            v128_load(re_ptr.add(i3)),
+                            v128_load(im_ptr.add(i3)),
+                            w1r,
+                            w1i,
+                        );
+                        let a2r = f32x4_add(x2r, t3r);
+                        let a2i = f32x4_add(x2i, t3i);
+                        let a3r = f32x4_sub(x2r, t3r);
+                        let a3i = f32x4_sub(x2i, t3i);
+
+                        let (p2r, p2i) = cmul_s4_wasm(a2r, a2i, w2r, w2i);
+                        let (p3r, p3i) = cmul_s4_wasm(a3r, a3i, w2qr, w2qi);
+
+                        v128_store(re_ptr.add(i0), f32x4_add(a0r, p2r));
+                        v128_store(im_ptr.add(i0), f32x4_add(a0i, p2i));
+                        v128_store(re_ptr.add(i2), f32x4_sub(a0r, p2r));
+                        v128_store(im_ptr.add(i2), f32x4_sub(a0i, p2i));
+
+                        v128_store(re_ptr.add(i1), f32x4_add(a1r, p3r));
+                        v128_store(im_ptr.add(i1), f32x4_add(a1i, p3i));
+                        v128_store(re_ptr.add(i3), f32x4_sub(a1r, p3r));
+                        v128_store(im_ptr.add(i3), f32x4_sub(a1i, p3i));
+                    }
+                }
+                base += len4;
+            }
+            tw_off += q + len;
+            len <<= 2;
+        }
+
+        if len == n {
+            let half = len >> 1;
+            let stage_tw = &tw[tw_off..tw_off + half];
+            for k in 0..half {
+                let w = *stage_tw.get_unchecked(k);
+                let wr = f32x4_splat(w.re);
+                let wi = f32x4_splat(w.im);
+                for h in 0..2usize {
+                    let i0 = k * 2 + h;
+                    let i1 = (k + half) * 2 + h;
+                    let ur = v128_load(re_ptr.add(i0));
+                    let ui = v128_load(im_ptr.add(i0));
+                    let (vr, vi) = cmul_s4_wasm(
+                        v128_load(re_ptr.add(i1)),
+                        v128_load(im_ptr.add(i1)),
+                        wr,
+                        wi,
+                    );
+                    v128_store(re_ptr.add(i0), f32x4_add(ur, vr));
+                    v128_store(im_ptr.add(i0), f32x4_add(ui, vi));
+                    v128_store(re_ptr.add(i1), f32x4_sub(ur, vr));
+                    v128_store(im_ptr.add(i1), f32x4_sub(ui, vi));
+                }
+            }
+        }
+    }
+
+    fn process_batch8_fwd_scalar(&self, re: &mut [[f32; 8]], im: &mut [[f32; 8]]) {
         let n = self.n;
         debug_assert_eq!(re.len(), n);
         debug_assert_eq!(im.len(), n);
@@ -898,8 +1772,78 @@ impl MixedRadixPlan {
         }
     }
 
-    #[inline(always)]
     fn process_batch8_fwd(
+        &self,
+        re: &mut [[f32; 8]],
+        im: &mut [[f32; 8]],
+        aux_re: &mut Vec<[f32; 8]>,
+        aux_im: &mut Vec<[f32; 8]>,
+    ) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if cpu_has_avx2_fma() {
+            // SAFETY: runtime `avx2` + `fma` verified.
+            unsafe {
+                self.process_batch8_fwd_avx2(re, im, aux_re, aux_im);
+            }
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if cpu_has_neon() {
+            // SAFETY: runtime `neon` verified.
+            unsafe {
+                self.process_batch8_fwd_neon(re, im, aux_re, aux_im);
+            }
+            return;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            // SAFETY: compile-time `simd128` active.
+            unsafe {
+                self.process_batch8_fwd_wasm_simd128(re, im, aux_re, aux_im);
+            }
+            return;
+        }
+        #[allow(unreachable_code)]
+        self.process_batch8_fwd_impl(re, im, aux_re, aux_im);
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn process_batch8_fwd_avx2(
+        &self,
+        re: &mut [[f32; 8]],
+        im: &mut [[f32; 8]],
+        aux_re: &mut Vec<[f32; 8]>,
+        aux_im: &mut Vec<[f32; 8]>,
+    ) {
+        self.process_batch8_fwd_impl(re, im, aux_re, aux_im);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn process_batch8_fwd_neon(
+        &self,
+        re: &mut [[f32; 8]],
+        im: &mut [[f32; 8]],
+        aux_re: &mut Vec<[f32; 8]>,
+        aux_im: &mut Vec<[f32; 8]>,
+    ) {
+        self.process_batch8_fwd_impl(re, im, aux_re, aux_im);
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe fn process_batch8_fwd_wasm_simd128(
+        &self,
+        re: &mut [[f32; 8]],
+        im: &mut [[f32; 8]],
+        aux_re: &mut Vec<[f32; 8]>,
+        aux_im: &mut Vec<[f32; 8]>,
+    ) {
+        self.process_batch8_fwd_impl(re, im, aux_re, aux_im);
+    }
+
+    #[inline(always)]
+    fn process_batch8_fwd_impl(
         &self,
         re: &mut [[f32; 8]],
         im: &mut [[f32; 8]],
@@ -1172,6 +2116,29 @@ impl RealFftPlan {
         }
     }
 
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    #[inline]
+    pub(crate) fn kernel_radix2(&self) -> Option<&Radix2Plan> {
+        match &self.kernel {
+            ComplexKernel::Radix2(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unpack_tw(&self) -> &[Complex32] {
+        &self.unpack_tw
+    }
+
     pub fn make_scratch(&self) -> RealFftScratch {
         let sz = if self.even_half_pack { self.n / 2 } else { self.n };
         RealFftScratch {
@@ -1285,6 +2252,223 @@ impl RealFftPlan {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn unpack_even_fwd_neon(&self, buf: &[Complex32], output: &mut [Complex32]) {
+        use std::arch::aarch64::*;
+
+        #[inline(always)]
+        unsafe fn cmul2(v: float32x4_t, w: float32x4_t, neg_even_mask: uint32x4_t) -> float32x4_t {
+            let wr = vtrn1q_f32(w, w);
+            let wi = vtrn2q_f32(w, w);
+            let v_swap = vrev64q_f32(v);
+            let wi_signed = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(wi), neg_even_mask));
+            vfmaq_f32(vmulq_f32(v, wr), v_swap, wi_signed)
+        }
+
+        let half = self.n / 2;
+        assert!(
+            half >= 4 && buf.len() >= half && output.len() > half && self.unpack_tw.len() >= half,
+            "RealFftPlan::unpack_even_fwd_neon buffer invariant violated"
+        );
+        let buf_ptr = buf.as_ptr() as *const f32;
+        let tw_ptr = self.unpack_tw.as_ptr() as *const f32;
+        let out_ptr = output.as_mut_ptr() as *mut f32;
+
+        let half_v = vdupq_n_f32(0.5_f32);
+        let conj_arr: [u32; 4] = [0, 0x8000_0000, 0, 0x8000_0000];
+        let conj_mask = vld1q_u32(conj_arr.as_ptr());
+        let neg_even_arr: [u32; 4] = [0x8000_0000, 0, 0x8000_0000, 0];
+        let neg_even_mask = vld1q_u32(neg_even_arr.as_ptr());
+
+        let mut k = 1usize;
+        while k + 2 <= half {
+            let zk = vld1q_f32(buf_ptr.add(k * 2));
+            let raw_rev = vld1q_f32(buf_ptr.add((half - k - 1) * 2));
+            let rev = vextq_f32(raw_rev, raw_rev, 2);
+            let zmk_conj = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(rev), conj_mask));
+
+            let even = vmulq_f32(half_v, vaddq_f32(zk, zmk_conj));
+            let diff = vmulq_f32(half_v, vsubq_f32(zk, zmk_conj));
+            let odd = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vrev64q_f32(diff)), conj_mask));
+
+            let w = vld1q_f32(tw_ptr.add(k * 2));
+            let tw_odd = cmul2(odd, w, neg_even_mask);
+            vst1q_f32(out_ptr.add(k * 2), vaddq_f32(even, tw_odd));
+            k += 2;
+        }
+        while k < half {
+            let zk = *buf.get_unchecked(k);
+            let zmk_conj = buf.get_unchecked(half - k).conj();
+            let even = Complex32::new(0.5 * (zk.re + zmk_conj.re), 0.5 * (zk.im + zmk_conj.im));
+            let odd = Complex32::new(0.5 * (zk.im - zmk_conj.im), -0.5 * (zk.re - zmk_conj.re));
+            let tw_odd = odd.mul(*self.unpack_tw.get_unchecked(k));
+            *output.get_unchecked_mut(k) = even.add(tw_odd);
+            k += 1;
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn pack_even_inv_neon(&self, input: &[Complex32], buf: &mut [Complex32]) {
+        use std::arch::aarch64::*;
+
+        #[inline(always)]
+        unsafe fn cmul2(v: float32x4_t, w: float32x4_t, neg_even_mask: uint32x4_t) -> float32x4_t {
+            let wr = vtrn1q_f32(w, w);
+            let wi = vtrn2q_f32(w, w);
+            let v_swap = vrev64q_f32(v);
+            let wi_signed = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(wi), neg_even_mask));
+            vfmaq_f32(vmulq_f32(v, wr), v_swap, wi_signed)
+        }
+
+        let half = self.n / 2;
+        assert!(
+            half >= 4 && input.len() > half && buf.len() >= half && self.unpack_tw.len() >= half,
+            "RealFftPlan::pack_even_inv_neon buffer invariant violated"
+        );
+        let in_ptr = input.as_ptr() as *const f32;
+        let tw_ptr = self.unpack_tw.as_ptr() as *const f32;
+        let buf_ptr = buf.as_mut_ptr() as *mut f32;
+
+        let half_v = vdupq_n_f32(0.5_f32);
+        let conj_arr: [u32; 4] = [0, 0x8000_0000, 0, 0x8000_0000];
+        let conj_mask = vld1q_u32(conj_arr.as_ptr());
+        let neg_even_arr: [u32; 4] = [0x8000_0000, 0, 0x8000_0000, 0];
+        let neg_even_mask = vld1q_u32(neg_even_arr.as_ptr());
+
+        let mut k = 0usize;
+        while k + 2 <= half {
+            let zk = vld1q_f32(in_ptr.add(k * 2));
+            let raw_rev = vld1q_f32(in_ptr.add((half - k - 1) * 2));
+            let rev = vextq_f32(raw_rev, raw_rev, 2);
+            let zmk_conj = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(rev), conj_mask));
+
+            let even = vmulq_f32(half_v, vaddq_f32(zk, zmk_conj));
+            let diff = vmulq_f32(half_v, vsubq_f32(zk, zmk_conj));
+            let w_conj = vreinterpretq_f32_u32(veorq_u32(
+                vreinterpretq_u32_f32(vld1q_f32(tw_ptr.add(k * 2))),
+                conj_mask,
+            ));
+            let rot = cmul2(diff, w_conj, neg_even_mask);
+            let i_rot = vreinterpretq_f32_u32(veorq_u32(
+                vreinterpretq_u32_f32(vrev64q_f32(rot)),
+                neg_even_mask,
+            ));
+            vst1q_f32(buf_ptr.add(k * 2), vaddq_f32(even, i_rot));
+            k += 2;
+        }
+        while k < half {
+            let zk = *input.get_unchecked(k);
+            let zmk_conj = input.get_unchecked(half - k).conj();
+            let even = Complex32::new(0.5 * (zk.re + zmk_conj.re), 0.5 * (zk.im + zmk_conj.im));
+            let diff = Complex32::new(0.5 * (zk.re - zmk_conj.re), 0.5 * (zk.im - zmk_conj.im));
+            let rot = diff.mul(self.unpack_tw.get_unchecked(k).conj());
+            *buf.get_unchecked_mut(k) = Complex32::new(even.re - rot.im, even.im + rot.re);
+            k += 1;
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe fn unpack_even_fwd_wasm_simd128(&self, buf: &[Complex32], output: &mut [Complex32]) {
+        use core::arch::wasm32::*;
+
+        let half = self.n / 2;
+        assert!(
+            half >= 4 && buf.len() >= half && output.len() > half && self.unpack_tw.len() >= half,
+            "RealFftPlan::unpack_even_fwd_wasm_simd128 buffer invariant violated"
+        );
+        let buf_ptr = buf.as_ptr() as *const f32;
+        let tw_ptr = self.unpack_tw.as_ptr() as *const f32;
+        let out_ptr = output.as_mut_ptr() as *mut f32;
+
+        let half_v = f32x4_splat(0.5_f32);
+        let conj_mask = f32x4(0.0, -0.0, 0.0, -0.0);
+        let neg_even = f32x4(-0.0, 0.0, -0.0, 0.0);
+
+        let mut k = 1usize;
+        while k + 2 <= half {
+            let zk = v128_load(buf_ptr.add(k * 2) as *const v128);
+            let raw_rev = v128_load(buf_ptr.add((half - k - 1) * 2) as *const v128);
+            let rev = i32x4_shuffle::<2, 3, 0, 1>(raw_rev, raw_rev);
+            let zmk_conj = v128_xor(rev, conj_mask);
+
+            let even = f32x4_mul(half_v, f32x4_add(zk, zmk_conj));
+            let diff = f32x4_mul(half_v, f32x4_sub(zk, zmk_conj));
+            let odd = v128_xor(i32x4_shuffle::<1, 0, 3, 2>(diff, diff), conj_mask);
+
+            let w = v128_load(tw_ptr.add(k * 2) as *const v128);
+            let wr = i32x4_shuffle::<0, 0, 2, 2>(w, w);
+            let wi = i32x4_shuffle::<1, 1, 3, 3>(w, w);
+            let odd_swap = i32x4_shuffle::<1, 0, 3, 2>(odd, odd);
+            let tw_odd = f32x4_add(
+                f32x4_mul(odd, wr),
+                v128_xor(f32x4_mul(odd_swap, wi), neg_even),
+            );
+
+            v128_store(out_ptr.add(k * 2) as *mut v128, f32x4_add(even, tw_odd));
+            k += 2;
+        }
+        while k < half {
+            let zk = *buf.get_unchecked(k);
+            let zmk_conj = buf.get_unchecked(half - k).conj();
+            let even = Complex32::new(0.5 * (zk.re + zmk_conj.re), 0.5 * (zk.im + zmk_conj.im));
+            let odd = Complex32::new(0.5 * (zk.im - zmk_conj.im), -0.5 * (zk.re - zmk_conj.re));
+            let tw_odd = odd.mul(*self.unpack_tw.get_unchecked(k));
+            *output.get_unchecked_mut(k) = even.add(tw_odd);
+            k += 1;
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe fn pack_even_inv_wasm_simd128(&self, input: &[Complex32], buf: &mut [Complex32]) {
+        use core::arch::wasm32::*;
+
+        let half = self.n / 2;
+        assert!(
+            half >= 4 && input.len() > half && buf.len() >= half && self.unpack_tw.len() >= half,
+            "RealFftPlan::pack_even_inv_wasm_simd128 buffer invariant violated"
+        );
+        let in_ptr = input.as_ptr() as *const f32;
+        let tw_ptr = self.unpack_tw.as_ptr() as *const f32;
+        let buf_ptr = buf.as_mut_ptr() as *mut f32;
+
+        let half_v = f32x4_splat(0.5_f32);
+        let conj_mask = f32x4(0.0, -0.0, 0.0, -0.0);
+        let i_rot_mask = f32x4(-0.0, 0.0, -0.0, 0.0);
+
+        let mut k = 0usize;
+        while k + 2 <= half {
+            let zk = v128_load(in_ptr.add(k * 2) as *const v128);
+            let raw_rev = v128_load(in_ptr.add((half - k - 1) * 2) as *const v128);
+            let rev = i32x4_shuffle::<2, 3, 0, 1>(raw_rev, raw_rev);
+            let zmk_conj = v128_xor(rev, conj_mask);
+
+            let even = f32x4_mul(half_v, f32x4_add(zk, zmk_conj));
+            let diff = f32x4_mul(half_v, f32x4_sub(zk, zmk_conj));
+            let w_conj = v128_xor(v128_load(tw_ptr.add(k * 2) as *const v128), conj_mask);
+            let wr = i32x4_shuffle::<0, 0, 2, 2>(w_conj, w_conj);
+            let wi = i32x4_shuffle::<1, 1, 3, 3>(w_conj, w_conj);
+            let diff_swap = i32x4_shuffle::<1, 0, 3, 2>(diff, diff);
+            let rot = f32x4_add(
+                f32x4_mul(diff, wr),
+                v128_xor(f32x4_mul(diff_swap, wi), i_rot_mask),
+            );
+            let i_rot = v128_xor(i32x4_shuffle::<1, 0, 3, 2>(rot, rot), i_rot_mask);
+            v128_store(buf_ptr.add(k * 2) as *mut v128, f32x4_add(even, i_rot));
+            k += 2;
+        }
+        while k < half {
+            let zk = *input.get_unchecked(k);
+            let zmk_conj = input.get_unchecked(half - k).conj();
+            let even = Complex32::new(0.5 * (zk.re + zmk_conj.re), 0.5 * (zk.im + zmk_conj.im));
+            let diff = Complex32::new(0.5 * (zk.re - zmk_conj.re), 0.5 * (zk.im - zmk_conj.im));
+            let rot = diff.mul(self.unpack_tw.get_unchecked(k).conj());
+            *buf.get_unchecked_mut(k) = Complex32::new(even.re - rot.im, even.im + rot.re);
+            k += 1;
+        }
+    }
+
     /// Computes forward unnormalized real-to-complex FFT (`output.len() == N/2 + 1`).
     pub fn process(&self, input: &[f32], output: &mut [Complex32], scratch: &mut RealFftScratch) {
         let n = self.n;
@@ -1311,6 +2495,22 @@ impl RealFftPlan {
                 // SAFETY: `scratch.buf.len() >= half`, `output.len() == half + 1`, and runtime `avx2` + `fma` verified.
                 unsafe {
                     self.unpack_even_fwd_avx2(&scratch.buf[..half], output);
+                }
+                return;
+            }
+            #[cfg(target_arch = "aarch64")]
+            if half >= 4 && cpu_has_neon() {
+                // SAFETY: `scratch.buf.len() >= half`, `output.len() == half + 1`, and runtime `neon` verified.
+                unsafe {
+                    self.unpack_even_fwd_neon(&scratch.buf[..half], output);
+                }
+                return;
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if half >= 4 {
+                // SAFETY: `scratch.buf.len() >= half`, `output.len() == half + 1`, and `simd128` active.
+                unsafe {
+                    self.unpack_even_fwd_wasm_simd128(&scratch.buf[..half], output);
                 }
                 return;
             }
@@ -1356,7 +2556,7 @@ impl RealFftPlan {
                 "RealFftPlan::process_inverse scratch buffer too small"
             );
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            let used_avx2 = if half >= 4 && cpu_has_avx2_fma() {
+            let used_simd = if half >= 4 && cpu_has_avx2_fma() {
                 // SAFETY: `input.len() == half + 1`, `scratch.buf.len() >= half`, and runtime `avx2` + `fma` verified.
                 unsafe {
                     self.pack_even_inv_avx2(input, &mut scratch.buf[..half]);
@@ -1365,10 +2565,35 @@ impl RealFftPlan {
             } else {
                 false
             };
-            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-            let used_avx2 = false;
+            #[cfg(target_arch = "aarch64")]
+            let used_simd = if half >= 4 && cpu_has_neon() {
+                // SAFETY: `input.len() == half + 1`, `scratch.buf.len() >= half`, and runtime `neon` verified.
+                unsafe {
+                    self.pack_even_inv_neon(input, &mut scratch.buf[..half]);
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let used_simd = if half >= 4 {
+                // SAFETY: `input.len() == half + 1`, `scratch.buf.len() >= half`, and `simd128` active.
+                unsafe {
+                    self.pack_even_inv_wasm_simd128(input, &mut scratch.buf[..half]);
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )))]
+            let used_simd = false;
 
-            if !used_avx2 {
+            if !used_simd {
                 for k in 0..half {
                     let zk = input[k];
                     let zmk_conj = input[half - k].conj();
@@ -1518,16 +2743,40 @@ impl Dct4Plan {
         window: &[f32],
         scratch: &mut Dct4Batch8Scratch,
     ) {
+        let n = self.n;
+        let half = self.half;
+        assert!(base + 7 + 2 * n <= sig.len(), "Dct4Plan::mdct_sliding_batch8 signal too short");
+        assert_eq!(window.len(), 2 * n, "Dct4Plan::mdct_sliding_batch8 window length mismatch");
+        assert_eq!(n % 4, 0, "Dct4Plan::mdct_sliding_batch8 requires N % 4 == 0");
+        assert!(
+            scratch.re.len() >= half && scratch.im.len() >= half && scratch.out.len() >= n,
+            "Dct4Plan::mdct_sliding_batch8 scratch too small"
+        );
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            if cpu_has_avx2_fma() {
-                // SAFETY: guarded by runtime CPU feature detection (`avx2` + `fma`).
-                unsafe {
-                    self.mdct_sliding_batch8_avx2(sig, base, window, scratch);
-                }
-                return;
+        if cpu_has_avx2_fma() {
+            // SAFETY: lengths and `n % 4 == 0` verified above; runtime `avx2` + `fma` verified.
+            unsafe {
+                self.mdct_sliding_batch8_avx2(sig, base, window, scratch);
             }
+            return;
         }
+        #[cfg(target_arch = "aarch64")]
+        if cpu_has_neon() {
+            // SAFETY: lengths and `n % 4 == 0` verified above; runtime `neon` verified.
+            unsafe {
+                self.mdct_sliding_batch8_neon(sig, base, window, scratch);
+            }
+            return;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            // SAFETY: lengths and `n % 4 == 0` verified above; `simd128` active.
+            unsafe {
+                self.mdct_sliding_batch8_wasm_simd128(sig, base, window, scratch);
+            }
+            return;
+        }
+        #[allow(unreachable_code)]
         self.mdct_sliding_batch8_impl(sig, base, window, scratch);
     }
 
@@ -1540,7 +2789,377 @@ impl Dct4Plan {
         window: &[f32],
         scratch: &mut Dct4Batch8Scratch,
     ) {
-        self.mdct_sliding_batch8_impl(sig, base, window, scratch);
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        let n = self.n;
+        let half = self.half;
+        let q = half / 2;
+        let sig_ptr = sig.as_ptr().add(base);
+        let win_ptr = window.as_ptr();
+        let re_ptr = scratch.re.as_mut_ptr() as *mut f32;
+        let im_ptr = scratch.im.as_mut_ptr() as *mut f32;
+        let out_ptr = scratch.out.as_mut_ptr() as *mut f32;
+        let neg_zero = _mm256_set1_ps(-0.0_f32);
+
+        for m in 0..q {
+            let i_re = 2 * m;
+            let idx_c = n + half - 1 - i_re;
+            let idx_d = n + half + i_re;
+            let wc = _mm256_set1_ps(*win_ptr.add(idx_c));
+            let wd = _mm256_set1_ps(*win_ptr.add(idx_d));
+            let sc = _mm256_loadu_ps(sig_ptr.add(idx_c));
+            let sd = _mm256_loadu_ps(sig_ptr.add(idx_d));
+            let zr = _mm256_sub_ps(
+                _mm256_xor_ps(_mm256_mul_ps(sc, wc), neg_zero),
+                _mm256_mul_ps(sd, wd),
+            );
+
+            let j_im = half - 1 - i_re;
+            let idx_a = j_im;
+            let idx_b = n - 1 - j_im;
+            let wa = _mm256_set1_ps(*win_ptr.add(idx_a));
+            let wb = _mm256_set1_ps(*win_ptr.add(idx_b));
+            let sa = _mm256_loadu_ps(sig_ptr.add(idx_a));
+            let sb = _mm256_loadu_ps(sig_ptr.add(idx_b));
+            let zi = _mm256_sub_ps(_mm256_mul_ps(sa, wa), _mm256_mul_ps(sb, wb));
+
+            let tw = *self.pre_tw.get_unchecked(m);
+            let tr = _mm256_set1_ps(tw.re);
+            let ti = _mm256_set1_ps(tw.im);
+            let pr = _mm256_sub_ps(_mm256_mul_ps(zr, tr), _mm256_mul_ps(zi, ti));
+            let pi = _mm256_add_ps(_mm256_mul_ps(zr, ti), _mm256_mul_ps(zi, tr));
+            _mm256_storeu_ps(re_ptr.add(m * 8), pr);
+            _mm256_storeu_ps(im_ptr.add(m * 8), pi);
+        }
+
+        for m in q..half {
+            let j_re = 2 * m - half;
+            let idx_a = j_re;
+            let idx_b = n - 1 - j_re;
+            let wa = _mm256_set1_ps(*win_ptr.add(idx_a));
+            let wb = _mm256_set1_ps(*win_ptr.add(idx_b));
+            let sa = _mm256_loadu_ps(sig_ptr.add(idx_a));
+            let sb = _mm256_loadu_ps(sig_ptr.add(idx_b));
+            let zr = _mm256_sub_ps(_mm256_mul_ps(sa, wa), _mm256_mul_ps(sb, wb));
+
+            let i_im = n - 1 - 2 * m;
+            let idx_c = n + half - 1 - i_im;
+            let idx_d = n + half + i_im;
+            let wc = _mm256_set1_ps(*win_ptr.add(idx_c));
+            let wd = _mm256_set1_ps(*win_ptr.add(idx_d));
+            let sc = _mm256_loadu_ps(sig_ptr.add(idx_c));
+            let sd = _mm256_loadu_ps(sig_ptr.add(idx_d));
+            let zi = _mm256_sub_ps(
+                _mm256_xor_ps(_mm256_mul_ps(sc, wc), neg_zero),
+                _mm256_mul_ps(sd, wd),
+            );
+
+            let tw = *self.pre_tw.get_unchecked(m);
+            let tr = _mm256_set1_ps(tw.re);
+            let ti = _mm256_set1_ps(tw.im);
+            let pr = _mm256_sub_ps(_mm256_mul_ps(zr, tr), _mm256_mul_ps(zi, ti));
+            let pi = _mm256_add_ps(_mm256_mul_ps(zr, ti), _mm256_mul_ps(zi, tr));
+            _mm256_storeu_ps(re_ptr.add(m * 8), pr);
+            _mm256_storeu_ps(im_ptr.add(m * 8), pi);
+        }
+
+        match &self.kernel {
+            ComplexKernel::Radix2(p) => {
+                p.process_batch8_fwd_avx2::<false>(&mut scratch.re, &mut scratch.im);
+            }
+            ComplexKernel::MixedRadix(p) => {
+                p.process_batch8_fwd_avx2(
+                    &mut scratch.re,
+                    &mut scratch.im,
+                    &mut scratch.aux_re,
+                    &mut scratch.aux_im,
+                );
+            }
+            ComplexKernel::Bluestein(p) => {
+                let mut tmp = vec![Complex32::default(); half];
+                let mut aux = Vec::new();
+                for lane in 0..8 {
+                    for m in 0..half {
+                        tmp[m] = Complex32::new(scratch.re[m][lane], scratch.im[m][lane]);
+                    }
+                    p.process_in_place(&mut tmp, &mut aux, false);
+                    for m in 0..half {
+                        scratch.re[m][lane] = tmp[m].re;
+                        scratch.im[m][lane] = tmp[m].im;
+                    }
+                }
+            }
+        }
+
+        let re_ptr = scratch.re.as_ptr() as *const f32;
+        let im_ptr = scratch.im.as_ptr() as *const f32;
+        for r in 0..half {
+            let xr = _mm256_loadu_ps(re_ptr.add(r * 8));
+            let xi = _mm256_loadu_ps(im_ptr.add(r * 8));
+            let tw = *self.post_tw.get_unchecked(r);
+            let tr = _mm256_set1_ps(tw.re);
+            let ti = _mm256_set1_ps(tw.im);
+            let vr = _mm256_sub_ps(_mm256_mul_ps(xr, tr), _mm256_mul_ps(xi, ti));
+            let vi = _mm256_add_ps(_mm256_mul_ps(xr, ti), _mm256_mul_ps(xi, tr));
+            _mm256_storeu_ps(out_ptr.add((2 * r) * 8), vr);
+            _mm256_storeu_ps(out_ptr.add((n - 1 - 2 * r) * 8), _mm256_xor_ps(vi, neg_zero));
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn mdct_sliding_batch8_neon(
+        &self,
+        sig: &[f32],
+        base: usize,
+        window: &[f32],
+        scratch: &mut Dct4Batch8Scratch,
+    ) {
+        use std::arch::aarch64::*;
+
+        let n = self.n;
+        let half = self.half;
+        let q = half / 2;
+        let sig_ptr = sig.as_ptr().add(base);
+        let win_ptr = window.as_ptr();
+        let re_ptr = scratch.re.as_mut_ptr() as *mut f32;
+        let im_ptr = scratch.im.as_mut_ptr() as *mut f32;
+        let out_ptr = scratch.out.as_mut_ptr() as *mut f32;
+
+        for m in 0..q {
+            let i_re = 2 * m;
+            let idx_c = n + half - 1 - i_re;
+            let idx_d = n + half + i_re;
+            let wc = vdupq_n_f32(*win_ptr.add(idx_c));
+            let wd = vdupq_n_f32(*win_ptr.add(idx_d));
+            let j_im = half - 1 - i_re;
+            let idx_a = j_im;
+            let idx_b = n - 1 - j_im;
+            let wa = vdupq_n_f32(*win_ptr.add(idx_a));
+            let wb = vdupq_n_f32(*win_ptr.add(idx_b));
+            let tw = *self.pre_tw.get_unchecked(m);
+            let tr = vdupq_n_f32(tw.re);
+            let ti = vdupq_n_f32(tw.im);
+
+            for h in [0usize, 4usize] {
+                let sc = vld1q_f32(sig_ptr.add(idx_c + h));
+                let sd = vld1q_f32(sig_ptr.add(idx_d + h));
+                let zr = vnegq_f32(vaddq_f32(vmulq_f32(sc, wc), vmulq_f32(sd, wd)));
+
+                let sa = vld1q_f32(sig_ptr.add(idx_a + h));
+                let sb = vld1q_f32(sig_ptr.add(idx_b + h));
+                let zi = vsubq_f32(vmulq_f32(sa, wa), vmulq_f32(sb, wb));
+
+                let pr = vsubq_f32(vmulq_f32(zr, tr), vmulq_f32(zi, ti));
+                let pi = vaddq_f32(vmulq_f32(zi, tr), vmulq_f32(zr, ti));
+                vst1q_f32(re_ptr.add(m * 8 + h), pr);
+                vst1q_f32(im_ptr.add(m * 8 + h), pi);
+            }
+        }
+
+        for m in q..half {
+            let j_re = 2 * m - half;
+            let idx_a = j_re;
+            let idx_b = n - 1 - j_re;
+            let wa = vdupq_n_f32(*win_ptr.add(idx_a));
+            let wb = vdupq_n_f32(*win_ptr.add(idx_b));
+            let i_im = n - 1 - 2 * m;
+            let idx_c = n + half - 1 - i_im;
+            let idx_d = n + half + i_im;
+            let wc = vdupq_n_f32(*win_ptr.add(idx_c));
+            let wd = vdupq_n_f32(*win_ptr.add(idx_d));
+            let tw = *self.pre_tw.get_unchecked(m);
+            let tr = vdupq_n_f32(tw.re);
+            let ti = vdupq_n_f32(tw.im);
+
+            for h in [0usize, 4usize] {
+                let sa = vld1q_f32(sig_ptr.add(idx_a + h));
+                let sb = vld1q_f32(sig_ptr.add(idx_b + h));
+                let zr = vsubq_f32(vmulq_f32(sa, wa), vmulq_f32(sb, wb));
+
+                let sc = vld1q_f32(sig_ptr.add(idx_c + h));
+                let sd = vld1q_f32(sig_ptr.add(idx_d + h));
+                let zi = vnegq_f32(vaddq_f32(vmulq_f32(sc, wc), vmulq_f32(sd, wd)));
+
+                let pr = vsubq_f32(vmulq_f32(zr, tr), vmulq_f32(zi, ti));
+                let pi = vaddq_f32(vmulq_f32(zi, tr), vmulq_f32(zr, ti));
+                vst1q_f32(re_ptr.add(m * 8 + h), pr);
+                vst1q_f32(im_ptr.add(m * 8 + h), pi);
+            }
+        }
+
+        match &self.kernel {
+            ComplexKernel::Radix2(p) => {
+                p.process_batch8_fwd_neon::<false>(&mut scratch.re, &mut scratch.im);
+            }
+            ComplexKernel::MixedRadix(p) => {
+                p.process_batch8_fwd_neon(
+                    &mut scratch.re,
+                    &mut scratch.im,
+                    &mut scratch.aux_re,
+                    &mut scratch.aux_im,
+                );
+            }
+            ComplexKernel::Bluestein(p) => {
+                let mut tmp = vec![Complex32::default(); half];
+                let mut aux = Vec::new();
+                for lane in 0..8 {
+                    for m in 0..half {
+                        tmp[m] = Complex32::new(scratch.re[m][lane], scratch.im[m][lane]);
+                    }
+                    p.process_in_place(&mut tmp, &mut aux, false);
+                    for m in 0..half {
+                        scratch.re[m][lane] = tmp[m].re;
+                        scratch.im[m][lane] = tmp[m].im;
+                    }
+                }
+            }
+        }
+
+        let re_ptr = scratch.re.as_ptr() as *const f32;
+        let im_ptr = scratch.im.as_ptr() as *const f32;
+        for r in 0..half {
+            let tw = *self.post_tw.get_unchecked(r);
+            let tr = vdupq_n_f32(tw.re);
+            let ti = vdupq_n_f32(tw.im);
+            for h in [0usize, 4usize] {
+                let xr = vld1q_f32(re_ptr.add(r * 8 + h));
+                let xi = vld1q_f32(im_ptr.add(r * 8 + h));
+                let vr = vsubq_f32(vmulq_f32(xr, tr), vmulq_f32(xi, ti));
+                let vi = vaddq_f32(vmulq_f32(xi, tr), vmulq_f32(xr, ti));
+                vst1q_f32(out_ptr.add((2 * r) * 8 + h), vr);
+                vst1q_f32(out_ptr.add((n - 1 - 2 * r) * 8 + h), vnegq_f32(vi));
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe fn mdct_sliding_batch8_wasm_simd128(
+        &self,
+        sig: &[f32],
+        base: usize,
+        window: &[f32],
+        scratch: &mut Dct4Batch8Scratch,
+    ) {
+        use core::arch::wasm32::*;
+
+        let n = self.n;
+        let half = self.half;
+        let q = half / 2;
+        let sig_ptr = sig.as_ptr().add(base);
+        let win_ptr = window.as_ptr();
+        let re_ptr = scratch.re.as_mut_ptr() as *mut v128;
+        let im_ptr = scratch.im.as_mut_ptr() as *mut v128;
+        let out_ptr = scratch.out.as_mut_ptr() as *mut v128;
+
+        for m in 0..q {
+            let i_re = 2 * m;
+            let idx_c = n + half - 1 - i_re;
+            let idx_d = n + half + i_re;
+            let wc = f32x4_splat(*win_ptr.add(idx_c));
+            let wd = f32x4_splat(*win_ptr.add(idx_d));
+            let j_im = half - 1 - i_re;
+            let idx_a = j_im;
+            let idx_b = n - 1 - j_im;
+            let wa = f32x4_splat(*win_ptr.add(idx_a));
+            let wb = f32x4_splat(*win_ptr.add(idx_b));
+            let tw = *self.pre_tw.get_unchecked(m);
+            let tr = f32x4_splat(tw.re);
+            let ti = f32x4_splat(tw.im);
+
+            for h in 0..2usize {
+                let sc = v128_load(sig_ptr.add(idx_c + h * 4) as *const v128);
+                let sd = v128_load(sig_ptr.add(idx_d + h * 4) as *const v128);
+                let zr = f32x4_neg(f32x4_add(f32x4_mul(sc, wc), f32x4_mul(sd, wd)));
+
+                let sa = v128_load(sig_ptr.add(idx_a + h * 4) as *const v128);
+                let sb = v128_load(sig_ptr.add(idx_b + h * 4) as *const v128);
+                let zi = f32x4_sub(f32x4_mul(sa, wa), f32x4_mul(sb, wb));
+
+                let pr = f32x4_sub(f32x4_mul(zr, tr), f32x4_mul(zi, ti));
+                let pi = f32x4_add(f32x4_mul(zr, ti), f32x4_mul(zi, tr));
+                v128_store(re_ptr.add(m * 2 + h), pr);
+                v128_store(im_ptr.add(m * 2 + h), pi);
+            }
+        }
+
+        for m in q..half {
+            let j_re = 2 * m - half;
+            let idx_a = j_re;
+            let idx_b = n - 1 - j_re;
+            let wa = f32x4_splat(*win_ptr.add(idx_a));
+            let wb = f32x4_splat(*win_ptr.add(idx_b));
+            let i_im = n - 1 - 2 * m;
+            let idx_c = n + half - 1 - i_im;
+            let idx_d = n + half + i_im;
+            let wc = f32x4_splat(*win_ptr.add(idx_c));
+            let wd = f32x4_splat(*win_ptr.add(idx_d));
+            let tw = *self.pre_tw.get_unchecked(m);
+            let tr = f32x4_splat(tw.re);
+            let ti = f32x4_splat(tw.im);
+
+            for h in 0..2usize {
+                let sa = v128_load(sig_ptr.add(idx_a + h * 4) as *const v128);
+                let sb = v128_load(sig_ptr.add(idx_b + h * 4) as *const v128);
+                let zr = f32x4_sub(f32x4_mul(sa, wa), f32x4_mul(sb, wb));
+
+                let sc = v128_load(sig_ptr.add(idx_c + h * 4) as *const v128);
+                let sd = v128_load(sig_ptr.add(idx_d + h * 4) as *const v128);
+                let zi = f32x4_neg(f32x4_add(f32x4_mul(sc, wc), f32x4_mul(sd, wd)));
+
+                let pr = f32x4_sub(f32x4_mul(zr, tr), f32x4_mul(zi, ti));
+                let pi = f32x4_add(f32x4_mul(zr, ti), f32x4_mul(zi, tr));
+                v128_store(re_ptr.add(m * 2 + h), pr);
+                v128_store(im_ptr.add(m * 2 + h), pi);
+            }
+        }
+
+        match &self.kernel {
+            ComplexKernel::Radix2(p) => {
+                p.process_batch8_fwd_wasm_simd128(&mut scratch.re, &mut scratch.im);
+            }
+            ComplexKernel::MixedRadix(p) => {
+                p.process_batch8_fwd_wasm_simd128(
+                    &mut scratch.re,
+                    &mut scratch.im,
+                    &mut scratch.aux_re,
+                    &mut scratch.aux_im,
+                );
+            }
+            ComplexKernel::Bluestein(p) => {
+                let mut tmp = vec![Complex32::default(); half];
+                let mut aux = Vec::new();
+                for lane in 0..8 {
+                    for m in 0..half {
+                        tmp[m] = Complex32::new(scratch.re[m][lane], scratch.im[m][lane]);
+                    }
+                    p.process_in_place(&mut tmp, &mut aux, false);
+                    for m in 0..half {
+                        scratch.re[m][lane] = tmp[m].re;
+                        scratch.im[m][lane] = tmp[m].im;
+                    }
+                }
+            }
+        }
+
+        let re_ptr = scratch.re.as_ptr() as *const v128;
+        let im_ptr = scratch.im.as_ptr() as *const v128;
+        for r in 0..half {
+            let tw = *self.post_tw.get_unchecked(r);
+            let tr = f32x4_splat(tw.re);
+            let ti = f32x4_splat(tw.im);
+            for h in 0..2usize {
+                let xr = v128_load(re_ptr.add(r * 2 + h));
+                let xi = v128_load(im_ptr.add(r * 2 + h));
+                let vr = f32x4_sub(f32x4_mul(xr, tr), f32x4_mul(xi, ti));
+                let vi = f32x4_add(f32x4_mul(xr, ti), f32x4_mul(xi, tr));
+                v128_store(out_ptr.add((2 * r) * 2 + h), vr);
+                v128_store(out_ptr.add((n - 1 - 2 * r) * 2 + h), f32x4_neg(vi));
+            }
+        }
     }
 
     #[inline(always)]
@@ -1917,5 +3536,137 @@ mod tests {
         let spec = vec![Complex32::default(); 33];
         let mut out = vec![0.0_f32; 64];
         plan.process_inverse(&spec, &mut out, &mut small_scratch);
+    }
+
+    #[test]
+    fn bounded_plan_cache_reuses_evicts_and_bypasses_large_sizes() {
+        let p1 = cached_rfft_plan(4096);
+        let p2 = cached_rfft_plan(4096);
+        assert!(std::sync::Arc::ptr_eq(&p1, &p2));
+
+        let d1 = cached_dct4_plan(1024);
+        let d2 = cached_dct4_plan(1024);
+        assert!(std::sync::Arc::ptr_eq(&d1, &d2));
+
+        let r1 = cached_radix2_plan(2048);
+        let r2 = cached_radix2_plan(2048);
+        assert!(std::sync::Arc::ptr_eq(&r1, &r2));
+
+        // Fill RFFT cache beyond MAX_CACHED_FFT_PLANS (32) and verify LRU eviction keeps cache bounded.
+        let base_cold = 50_000usize;
+        let first = cached_rfft_plan(base_cold);
+        for off in 1..=(MAX_CACHED_FFT_PLANS + 6) {
+            let _ = cached_rfft_plan(base_cold + off * 2);
+        }
+        let reloaded = cached_rfft_plan(base_cold);
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &reloaded),
+            "oldest entry must have been evicted once cache exceeded {MAX_CACHED_FFT_PLANS}"
+        );
+
+        // Above MAX_CACHED_FFT_SIZE, cache must bypass without storing.
+        let huge1 = cached_rfft_plan(MAX_CACHED_FFT_SIZE + 2);
+        let huge2 = cached_rfft_plan(MAX_CACHED_FFT_SIZE + 2);
+        assert!(!std::sync::Arc::ptr_eq(&huge1, &huge2));
+
+        let huge_r2_1 = cached_radix2_plan(MAX_CACHED_FFT_SIZE * 2);
+        let huge_r2_2 = cached_radix2_plan(MAX_CACHED_FFT_SIZE * 2);
+        assert!(!std::sync::Arc::ptr_eq(&huge_r2_1, &huge_r2_2));
+    }
+
+    #[test]
+    fn radix2_batch8_fwd_matches_scalar_and_single_fft() {
+        for &n in &[1usize, 2, 4, 8, 16, 32, 64, 256, 1024, 2048] {
+            let plan = Radix2Plan::new(n);
+            let mut re_simd = vec![[0.0_f32; 8]; n];
+            let mut im_simd = vec![[0.0_f32; 8]; n];
+            for k in 0..n {
+                for lane in 0..8 {
+                    let t = (k as f32) * 0.13 + (lane as f32) * 0.41;
+                    re_simd[k][lane] = t.sin() + 0.25 * (2.3 * t).cos();
+                    im_simd[k][lane] = (0.7 * t).cos() - 0.35 * (1.9 * t).sin();
+                }
+            }
+            let mut re_sc = re_simd.clone();
+            let mut im_sc = im_simd.clone();
+
+            plan.process_batch8_fwd(&mut re_simd, &mut im_simd);
+            plan.process_batch8_fwd_scalar(&mut re_sc, &mut im_sc);
+
+            for k in 0..n {
+                for lane in 0..8 {
+                    let err_re = (re_simd[k][lane] - re_sc[k][lane]).abs();
+                    let err_im = (im_simd[k][lane] - im_sc[k][lane]).abs();
+                    assert!(
+                        err_re < 5e-4 && err_im < 5e-4,
+                        "batch8 n={n} k={k} lane={lane}: err=({err_re}, {err_im})"
+                    );
+                }
+            }
+
+            for lane in 0..8 {
+                let mut single = vec![Complex32::default(); n];
+                for k in 0..n {
+                    let t = (k as f32) * 0.13 + (lane as f32) * 0.41;
+                    single[k] = Complex32::new(
+                        t.sin() + 0.25 * (2.3 * t).cos(),
+                        (0.7 * t).cos() - 0.35 * (1.9 * t).sin(),
+                    );
+                }
+                plan.process_in_place(&mut single, false);
+                for k in 0..n {
+                    let err = ((re_simd[k][lane] - single[k].re).powi(2)
+                        + (im_simd[k][lane] - single[k].im).powi(2))
+                    .sqrt();
+                    assert!(err < 1e-3, "batch8 vs single n={n} k={k} lane={lane}: err={err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rfft_hostile_boundary_lengths_and_unaligned_radix2() {
+        for &n in &[2usize, 3, 7, 8, 15, 17, 31, 33] {
+            let x: Vec<f32> = (0..n)
+                .map(|i| ((i as f32) * 0.29).sin() - 0.4 * ((i as f32) * 0.77).cos())
+                .collect();
+            let plan = RealFftPlan::new(n);
+            let mut scratch = plan.make_scratch();
+            let mut got = vec![Complex32::default(); n / 2 + 1];
+            plan.process(&x, &mut got, &mut scratch);
+            let exp = naive_rfft(&x);
+            for (k, (g, e)) in got.iter().zip(exp.iter()).enumerate() {
+                let err = ((g.re - e.re).powi(2) + (g.im - e.im).powi(2)).sqrt();
+                assert!(err < 5e-4, "rfft boundary n={n} k={k}: err={err}");
+            }
+            let mut recon = vec![0.0_f32; n];
+            plan.process_inverse(&got, &mut recon, &mut scratch);
+            for (i, (&orig, &rec)) in x.iter().zip(recon.iter()).enumerate() {
+                assert!((orig - rec).abs() < 5e-4, "irfft boundary n={n} i={i}");
+            }
+        }
+
+        // Unaligned sub-slice offsets for Radix2Plan::process_in_place
+        for &n in &[8usize, 16, 64, 512] {
+            let plan = Radix2Plan::new(n);
+            for &offset in &[1usize, 3] {
+                let mut storage = vec![Complex32::default(); n + offset + 2];
+                for i in 0..n {
+                    storage[offset + i] = Complex32::new(
+                        ((i as f32) * 0.21).sin(),
+                        ((i as f32) * 0.43).cos(),
+                    );
+                }
+                let mut scalar = storage[offset..offset + n].to_vec();
+                plan.process_in_place_scalar(&mut scalar, false);
+                plan.process_in_place(&mut storage[offset..offset + n], false);
+                for k in 0..n {
+                    let g = storage[offset + k];
+                    let s = scalar[k];
+                    let err = ((g.re - s.re).powi(2) + (g.im - s.im).powi(2)).sqrt();
+                    assert!(err < 5e-4, "unaligned offset={offset} n={n} k={k}: err={err}");
+                }
+            }
+        }
     }
 }

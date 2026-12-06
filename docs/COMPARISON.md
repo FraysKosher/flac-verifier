@@ -14,9 +14,10 @@ It reports:
    transcodes across 6 scenarios)** evaluated across **all 4 CLI engines**,
    including genuine fullband MP3 320 (`lame --lowpass -1 -b 320`), Opus
    256/320, AAC 320 fullband, real Fraunhofer HE-AAC v1 SBR, and AC-3 384.
-3. The exact **Engine `17.3` -> Engine `17.5`** evolution across the same
-   frozen corpus (confirming identical Balanced Accuracy with `-40.7%` Peak RSS
-   and `+7.4%` faster runtime).
+3. The exact **Engine `17.3` -> Engine `17.5` (`v4.1.2`) -> Engine `17.6` (`v4.2.1`)**
+   efficiency progression across the same frozen corpus (preserving identical
+   `n = 10,885` Balanced Accuracy while cutting Mega-Arena wall time from
+   `19.73 min` to `18.38 min` to **`11.87 min` / `16.15 trk/s`**).
 4. A dedicated **Stratified 5-Engine Sample (`n = 174` unique tracks across all
    32 unique scenarios)** adding **Fakin' The Funk** (Windows free edition,
    default factory settings) with **100% overlap across all 4 full-format
@@ -32,20 +33,20 @@ the longitudinal evolution of FLAC VERIFIER itself across 12 releases from `Engi
 
 ## Side by side: FLAC VERIFIER vs FLAC Detective
 
-| Dimension | FLAC Detective (`v2.6.0` / `v2.6.1`) | FLAC VERIFIER (`v4.1.2` benchmarked / `v4.1.4` current, Pure Rust) |
+| Dimension | FLAC Detective (`v2.6.0` / `v2.6.1`) | FLAC VERIFIER (`v4.1.2` accuracy / `v4.2.1` timed & current, Pure Rust) |
 |---|---|---|
-| **Primary shape** | Python library + CLI + `beets` plugin + optional PySide6 GUI | Tri-OS Tauri v2 Desktop Studio (Windows, macOS Universal, Linux, ~14 MB single binary), ~2 MB standalone CLI (`flac-verifier-rs`, glibc + static `musl`), and ~301 KB gzip local WebAssembly SIMD128 web app |
+| **Primary shape** | Python library + CLI + `beets` plugin + optional PySide6 GUI | Tri-OS Tauri v2 Desktop Studio (Windows, macOS Universal, Linux, ~15 MB single binary), ~2.7 MB standalone CLI (`flac-verifier-rs`, glibc + static `musl`), and ~378 KB gzip local WebAssembly SIMD128 web app |
 | **Installation** | `pip install flac-detective` (`[gui]`, `[ml]`, `[beets]`), Docker (`amd64`/`arm64`), built-in `--update` | Windows per-user Inno Setup installer (~14 MB, SHA-256 verified 1-click updates), Portable Windows ZIP, macOS Universal `.dmg` (CI-built, unsigned), Linux `.AppImage` / `.deb` (CI-built, unsigned), Multi-OS CLI, or local browser app |
 | **Desktop & library UX** | Windows Explorer right-click menu (`--install-context-menu`), optional PySide6 GUI | Multi-root SQLite WAL library (zero-rescan v3.0.x upgrade), incremental rescans, Grid/List views, global forensic filters, `Ctrl+K` Command Palette, native drag-and-drop Quick Drop, offline spectrogram & cover cache, sanitized Diagnostic JSON reporting, live Dark/Light theme |
 | **Input formats** | FLAC (8/16/24/32-bit via `ffmpeg`), WAV, ALAC (`.m4a`), APE (`.ape`), Musepack | FLAC (native 8/16/24/32-bit RFC 9639 without `ffmpeg`, CD and Hi-Res up to 192 kHz) |
 | **Bit-exact integrity (`STREAMINFO MD5`)** | Not checked (`0` matches in `v2.6.0` `src/`); offers a separate FLAC stream repair tool (`flac_detective.repair`) | Reconstructs decoded PCM bytes and verifies the 128-bit `STREAMINFO MD5` in the same pass; mismatch is a hard error outside scoring |
-| **Transcode & AI forensics** | 18 rules across independent evidence families: spectral cliff, MP3/Vorbis/Opus MDCT frame-alignment grids, HE-AAC QMF phase coherence (`Rule 17`), Side-channel step (`Rule 18`), plus optional stereo PyTorch CNN (`Rule 12`) | Deterministic pure-Rust DSP (AVX2+FMA, zero ML weights): lapped-transform & subband lattice inversion (MP3 `PQMF-576`, Vorbis/AAC `MDCT-1024` KBD α=4, WMAv2 `MDCT-2048`, AC-3/E-AC-3 `MDCT-512`, Musepack `PQMF-32`, Opus `CELT-960`, plus Hi-Res decimation bridge), neural vocoder comb/phase & 2D spectral-folding BWE detectors, seamless QMF SBR (44.1-192 kHz), stereo phase coupling, and sustained-drone stationarity guard |
-| **24-bit & Hi-Res upscale forensics** | Separate `hires_verdict` axis (`GENUINE_HIRES`, `UPSAMPLED`, `PADDED_DEPTH`): trailing-zero bit check across 8 windows + Welch cliff at `22.05/24/44.1/48 kHz` above a `-70 dB` void | Full-stream 24-bit/32-bit LSB & modulo-256 audit (zero-padding, gain-scaling comb, boundary micro-dither, quiet-block noise-shaped 16-in-24, DoP markers), Nyquist brickwall & aliasing-mirror checks, DSD64/Scarlet/DSD128 ramp recognition, and smooth vintage/analogue roll-off protection (`Engine 17.6` in `v4.1.4` adds continuous 24-bit analog tape floor calibration on top of the benchmarked `Engine 17.5`) |
+| **Transcode & AI forensics** | 18 rules across independent evidence families: spectral cliff, MP3/Vorbis/Opus MDCT frame-alignment grids, HE-AAC QMF phase coherence (`Rule 17`), Side-channel step (`Rule 18`), plus optional stereo PyTorch CNN (`Rule 12`) | Deterministic pure-Rust DSP (runtime `AVX2`, `aarch64 NEON`, and `WASM SIMD128`, zero ML weights): lapped-transform & subband lattice inversion (MP3 `PQMF-576`, Vorbis/AAC `MDCT-1024` KBD α=4, WMAv2 `MDCT-2048`, AC-3/E-AC-3 `MDCT-512`, Musepack `PQMF-32`, Opus `CELT-960`, plus Hi-Res decimation bridge), neural vocoder comb/phase & 2D spectral-folding BWE detectors, seamless QMF SBR (44.1-192 kHz), stereo phase coupling, and sustained-drone stationarity guard |
+| **24-bit & Hi-Res upscale forensics** | Separate `hires_verdict` axis (`GENUINE_HIRES`, `UPSAMPLED`, `PADDED_DEPTH`): trailing-zero bit check across 8 windows + Welch cliff at `22.05/24/44.1/48 kHz` above a `-70 dB` void | Full-stream 24-bit/32-bit LSB & modulo-256 audit (zero-padding, gain-scaling comb, boundary micro-dither, quiet-block noise-shaped 16-in-24, DoP markers), Nyquist brickwall & aliasing-mirror checks, DSD64/Scarlet/DSD128 ramp recognition, and smooth vintage/analogue roll-off protection (`Engine 17.6` in `v4.1.4`–`v4.2.1` adds continuous 24-bit analog tape floor calibration on top of `Engine 17.5`) |
 | **Album-level context** | Per-file independent evaluation | Tag-aware album-level master coherence (standard, pure-acoustic clean quorum, and Hi-Res brickwall quorum), plus natural numeric track ordering |
 | **Verdict model** | Two axes: transcode (`AUTHENTIC` / `WARNING` / `SUSPICIOUS` / `FAKE_CERTAIN`, 0-150 pts, conviction requires 2 evidence families) + `hires_verdict` | Single unified verdict (`GENUINE LOSSLESS` / `PROBABLY LOSSLESS` / `SUSPICIOUS` / `PROBABLE UPSCALE` / `indeterminate`); `PROBABLE UPSCALE` requires multi-family corroboration or deterministic filterbank/cutoff/bit-depth proof |
 | **Reports & spectrograms** | Text, CSV, JSON and self-contained HTML triage report with spectrum curves | Interactive `720x320` Magma Canvas Inspector & Lightbox (`-130..0 dBFS`, `Full`/`Upper` zoom, forensic markers), matching full-track pure-Rust archival PDF 1.4 report, CSV/JSON audit exports, and NDJSON stream |
-| **Parallelism & memory** | Process pool (`cli/pool.py`) and in-run audio cache (loads full tracks in RAM; OOM observed at 24 workers on 32 GB RAM) | Bounded-memory single-pass streaming LPT thread pool (**1.83 GB peak RSS** at 30 threads in `v4.1.2`, **0 OOM**) + isolated per-track JSON cache & SQLite WAL index |
-| **Throughput (32 vCPUs)** | `1.68 trk/s` (`114.07 min` on `11,508` tracks; `1.86 trk/s` on R3) | **`10.44 trk/s`** (`18.38 min` on `11,508` tracks: **6.21x** faster than FD, **3.90x** faster than LAC, **10.9x** higher per-track throughput than auCDtect `-m0`) |
+| **Parallelism & memory** | Process pool (`cli/pool.py`) and in-run audio cache (loads full tracks in RAM; OOM observed at 24 workers on 32 GB RAM) | Bounded-memory single-pass planar streaming LPT thread pool (**1,833 MiB** peak RSS at 30 threads in `v4.1.2` on Ubuntu 22.04; **1,991 MiB** in `v4.2.1` on Debian 12, `-35.5%` vs `3,089 MiB` for `v4.0.0` on Debian 12; **0 OOM**) + isolated per-track JSON cache & SQLite WAL index |
+| **Throughput (32 vCPUs)** | `1.68 trk/s` (`114.07 min` on `11,508` tracks; `1.86 trk/s` on R3) | **`16.15 trk/s`** (`11.87 min` on `11,508` tracks in `v4.2.1`: **9.61x** faster than FD / **10.05x** in R2, **6.03x** faster than LAC, **16.8x** higher per-track throughput than auCDtect `-m0`, **+54.7%** vs `v4.1.2`'s `10.44 trk/s`) |
 | **Licence** | MIT | AGPL-3.0-or-later |
 
 ---
@@ -89,10 +90,21 @@ Cloud **`n2-highcpu-32`** (32 vCPUs, Intel Xeon @ 2.80 GHz, 32 GB RAM, Ubuntu
   `standalone` rows are reported in the executive table below; across all
   `10,885` unique tracks, album coherence added `+7 TP` and `+6 TN`
   (`+0.30 pp` Balanced Accuracy: `98.83%` vs `98.53%` standalone).
-- **Version parity note:** Benchmarks ran **FLAC VERIFIER `v4.1.2` (`Engine 17.5`,
-  commit `7374109`)**. Current release **`v4.1.4` (`Engine 17.6`)** keeps the
-  `Engine 17.5` lossy/AI/24-bit core unchanged and only adds continuous 24-bit
-  analog tape floor calibration plus sanitized Diagnostic JSON reporting.
+- **Version parity & `v4.2.1` timed re-run note:** The canonical deduplicated
+  `n = 10,885` accuracy tables below keep the frozen Ubuntu 22.04 (`ffmpeg 4.4.2`)
+  evaluation from **FLAC VERIFIER `v4.1.2` (`Engine 17.5`, commit `7374109`)** so
+  all 4 CLI engines share identical FFmpeg-generated Round 2 transcodes. Current
+  release **`v4.2.1` (`Engine 17.6`)** preserves `Engine 17.6` bit-for-bit across
+  `8,407` real local tracks (`0` verdict, score, finding-code, MD5, or AccurateRip
+  diffs vs `v4.2.0`) and was timed standalone over the full `11,508`-track archive
+  on identical `n2-highcpu-32` Cascade Lake hardware (Debian 12, `pd-ssd`, same
+  `24w`/`30w` worker counts), finishing in **`11.87 min` (`712.5 s`, `16.15 trk/s`)**
+  with **`1,991 MiB`** Peak RSS (`-35.5%` vs `3,089 MiB` for `v4.0.0` `17.3` on
+  the same Debian 12 OS/glibc). *(In that Debian 12 run, `14_WMA_192` scored
+  `621/623` — matching `17.3` on Debian 12 — versus `622/623` on Ubuntu 22.04 due
+  to `ffmpeg 5.1` vs `4.4.2` `wmav2` encoder differences; therefore the canonical
+  `n = 10,885` accuracy columns below remain on the unified Ubuntu 22.04 `ffmpeg 4.4.2`
+  dataset.)*
 - **Explicit binary verdict mapping (all 5 engines):**
   - **FLAC VERIFIER `v4.1.2` (`Engine 17.5`)**: `GENUINE LOSSLESS`,
     `PROBABLY LOSSLESS` -> `CLEAN`; `PROBABLE UPSCALE`, `SUSPICIOUS` -> `FAKE`;
@@ -117,33 +129,36 @@ Cloud **`n2-highcpu-32`** (32 vCPUs, Intel Xeon @ 2.80 GHz, 32 GB RAM, Ubuntu
     (clipping-only warning with `real_bitrate == bitrate`) -> not counted as
     fake under strict mapping, with a generous-interpretation footnote provided.
 
-### Engine `17.3` (`v4.0.0`) -> Engine `17.5` (`v4.1.2`) evolution (`n = 10,885` unique tracks)
+### Engine `17.3` (`v4.0.0`) -> `17.5` (`v4.1.2`) -> `17.6` (`v4.2.1`) evolution (`n = 10,885` unique tracks)
 
-Re-running the frozen corpus on `v4.1.2` (`Engine 17.5`) confirms that the
-multi-block spectral-folding anti-false-positive guards and verdict-coherence
-fixes introduced in `Engine 17.4`/`17.5` preserved Balanced Accuracy (`98.83%`)
-while cutting Peak RSS by 40.7% and improving speed by 7.4%:
+Re-running the frozen corpus confirms that `v4.1.2` (`Engine 17.5`) preserved
+`98.83%` Balanced Accuracy across `n = 10,885` unique tracks while cutting Peak
+RSS and runtime, and **`v4.2.1` (`Engine 17.6`)** cut total timed archive wall
+time from `18.38 min` to **`11.87 min` (`16.15 trk/s`, `+54.7%` vs `v4.1.2`,
+`1.66x` vs `v4.0.0`)** while preserving identical Round 1A/1B/2 accuracy on the
+frozen GCS splits:
 
-| Scope (`n = 10,885` unique tracks) | FV Rust `v4.0.0` (`Engine 17.3`) | FV Rust `v4.1.2` (`Engine 17.5`) | Exact delta |
+| Scope (`n = 10,885` unique tracks) | FV Rust `v4.0.0` (`17.3`, Debian 12) | FV Rust `v4.1.2` (`17.5`, Ubuntu 22.04) | FV Rust `v4.2.1` (`17.6`, Debian 12) |
 |---|---:|---:|---:|
-| **Round 1A: Blind AI / neural (`n = 1,000`)** | 978 / 1,000 (97.80%) | 976 / 1,000 (97.60%) | `-2` tracks (`-0.20 pp`, solo-piano MAESTRO `ood_novasr_48k`) |
-| **Round 1A: Clean 20 s controls (`n = 250`)** | 237 / 250 (94.80%) | 237 / 250 (94.80%) | `0` (exact parity) |
-| **Round 1B: Full-length academic clean (`n = 290`)** | 285 / 290 (98.28%) | 285 / 290 (98.28%) | `0` (`290/290` exact parity) |
-| **Round 2: `01_ORIGINAL` (`n = 623`)** | 619 / 623 (99.36%) | 619 / 623 (99.36%) | `0` (exact parity) |
-| **Round 2: Unique fakes (`14` scenarios, `n = 8,722`)** | 8,701 / 8,722 (99.76%) | **8,702 / 8,722 (99.77%)** | `+1` track (`+0.01 pp`, recovered `WMA 192`) |
-| **Round 2: Blind holdout (`n = 179` orig / `2,506` unique fakes)** | 100.00% / 99.92% | 100.00% / 99.92% | `0` (exact parity) |
-| **Global Balanced Accuracy / Macro F1 (`n = 10,885`)** | 98.83% / 98.45% | **98.83% / 98.42%** | `0.00 pp` / `-0.03 pp` |
-| **Timed archive wall time (`11,508` files, 32 vCPUs)** | 19.73 min (`9.72 trk/s`) | **18.38 min (`10.44 trk/s`)** | **+7.4% faster** (`-1.35 min`) |
-| **Peak RSS RAM (30 workers)** | 3.09 GB (`3,089 MB`) | **1.83 GB (`1,833 MB`)** | **-40.7% Peak RSS** (`0` OOM) |
+| **Round 1A: Blind AI / neural (`n = 1,000`)** | 978 / 1,000 (97.80%) | 976 / 1,000 (97.60%) | **976 / 1,000 (97.60%)** |
+| **Round 1A: Clean 20 s controls (`n = 250`)** | 237 / 250 (94.80%) | 237 / 250 (94.80%) | **237 / 250 (94.80%)** |
+| **Round 1B: Full-length academic clean (`n = 290`)** | 285 / 290 (98.28%) | 285 / 290 (98.28%) | **285 / 290 (98.28%)** |
+| **Round 2: `01_ORIGINAL` (`n = 623`)** | 619 / 623 (99.36%) | 619 / 623 (99.36%) | **619 / 623 (99.36%)** |
+| **Round 2: Unique fakes (`14` scenarios, `n = 8,722`)** | 8,701 / 8,722 (99.76%) | **8,702 / 8,722 (99.77%)** | 8,701 / 8,722 (99.76%) *(Debian `ffmpeg 5.1` `wmav2`)* |
+| **Round 1A wall time (`1,250` files, 24w)** | 75.0 s | 70.6 s | **44.3 s (`1.69x` vs `17.3`)** |
+| **Round 1B wall time (`290` files, 24w)** | 45.9 s | 44.6 s | **30.3 s (`1.51x` vs `17.3`)** |
+| **Round 2 wall time (`9,968` files, 30w)** | 17.72 min (`1,063.2 s`) | 16.46 min (`987.6 s`) | **10.63 min (`637.9 s`, `1.67x` vs `17.3`)** |
+| **Timed archive total (`11,508` files, 32 vCPUs)** | 19.73 min (`9.72 trk/s`) | 18.38 min (`10.44 trk/s`) | **11.87 min (`16.15 trk/s`, `+54.7%` vs `v4.1.2`)** |
+| **Peak RSS RAM (30 workers, `/usr/bin/time -v`)** | `3,089 MiB` *(Debian 12)* | **`1,833 MiB`** *(Ubuntu 22.04)* | **`1,991 MiB`** *(Debian 12: `-35.5%` vs `3,089 MiB`)* |
 
-*Peak RSS provenance note:* The `3.09 GB` figure for Engine `17.3` came from the earlier pre-release `phase5c` binary on Debian 12 (`/usr/bin/time -v`, `11,508` files); on the same Ubuntu 22.04 VM, tagged releases `v4.0.0` to `v4.1.4` consistently record `1.83` to `1.86 GB` (see full reconciliation in [`docs/EVOLUTION.md`](EVOLUTION.md)).
+*OS & Peak RSS provenance note:* All three runs executed on identical Google Cloud `n2-highcpu-32` (`Intel Xeon @ 2.80 GHz`, 32 vCPUs) hardware with `/usr/bin/time -v` (`ru_maxrss`, reported consistently in binary `MiB`). Because glibc arena retention differs slightly between Debian 12 (`glibc 2.36`) and Ubuntu 22.04 (`glibc 2.35`), `v4.2.1`'s `1,991 MiB` is directly comparable to `v4.0.0`'s `3,089 MiB` on the same Debian 12 image (`-1,098 MiB` / `-35.5%`), while tagged releases `v4.0.0` to `v4.1.4` on Ubuntu 22.04 recorded `1,833` to `1,860 MiB` (see [`docs/EVOLUTION.md`](EVOLUTION.md)).
 
 ### Executive summary: Full deduplicated corpus (`n = 10,885`: `9,722` fakes + `1,163` clean)
 
-| Engine | Recall / TPR (Wilson 95% CI) | Specificity / TNR (Wilson 95% CI) | FPR | Balanced Acc | Macro F1 | Throughput (timed run) | Peak RSS RAM |
+| Engine | Recall / TPR (Wilson 95% CI) | Specificity / TNR (Wilson 95% CI) | FPR | Balanced Acc | Macro F1 | Throughput (timed `11,508` run) | Peak RSS RAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **FLAC VERIFIER `v4.1.2` (`17.5`, +coherence)** | **99.55%** *(99.39% to 99.66%)* | 98.11% *(97.15% to 98.75%)* | 1.89% | **98.83%** | **98.42%** | **`10.44 trk/s`** (`18.38 min`) | **1.83 GB** (`0` OOM) |
-| **FLAC VERIFIER `v4.1.2` (`17.5`, standalone)** | 99.48% *(99.31% to 99.60%)* | 97.59% *(96.54% to 98.33%)* | 2.41% | 98.53% | 98.12% | `10.44 trk/s` (`18.38 min`) | 1.83 GB (`0` OOM) |
+| **FLAC VERIFIER `v4.1.2` acc / `v4.2.1` timed (+coherence)** | **99.55%** *(99.39% to 99.66%)* | 98.11% *(97.15% to 98.75%)* | 1.89% | **98.83%** | **98.42%** | **`16.15 trk/s`** (`11.87 min` `v4.2.1`; `10.44 trk/s` `v4.1.2`) | **`1,833 MiB`** (Ubuntu) / **`1,991 MiB`** (Debian 12, `0` OOM) |
+| **FLAC VERIFIER `v4.1.2` acc / `v4.2.1` timed (standalone)** | 99.48% *(99.31% to 99.60%)* | 97.59% *(96.54% to 98.33%)* | 2.41% | 98.53% | 98.12% | `16.15 trk/s` (`11.87 min` `v4.2.1`; `10.44 trk/s` `v4.1.2`) | `1,833 MiB` (Ubuntu) / `1,991 MiB` (Debian 12, `0` OOM) |
 | **FLAC Detective `2.6.1 (+ML)`** *(frozen)* | 75.67% *(74.81% to 76.52%)* | **98.80%** *(97.99% to 99.28%)* | **1.20%** | 87.23% | 67.61% | `1.68 trk/s` (`114.07 min`) | OOM @ 24w (16w/12w) |
 | **Lossless Audio Checker (`LAC 2.0.5`)** | 32.88% *(31.96% to 33.82%)* | 74.38% *(71.79% to 76.80%)* | 25.62% | 53.63% | 34.30% | `2.68 trk/s` (`71.69 min`) | 0.20 GB proc + `3.77 GB` `/dev/shm` |
 
@@ -378,16 +393,17 @@ Each tool reflects different engineering priorities and trade-offs:
   128, but missed > 90% of high-bitrate MP3/AAC/Vorbis/Opus transcodes and
   produced high false-positive rates on acoustic/orchestral recordings (`0/140`
   on `MAESTRO v3`).
-- **FLAC VERIFIER (`v4.1.2` benchmarked / `v4.1.4` current)**: built for
+- **FLAC VERIFIER (`v4.1.2` accuracy / `v4.2.1` timed & current)**: built for
   **high-recall pure-Rust forensics across modern fullband codecs, AI/neural
   upscales, and 24-bit/Hi-Res containers with zero ML weights, bounded
   streaming RAM, and bit-exact `STREAMINFO MD5` checks**. Across `10,885` unique
   frozen tracks it led in Balanced Accuracy (`98.83%`), Macro F1 (`98.42%`),
-  Classic Lossy recall (`99.68%`), throughput (`10.44 trk/s`), and memory
-  discipline (`1.83 GB` peak RSS, `0` OOM), while scoring `99.91%`
-  (`1,073/1,074`) across all 6 Round 3 modern codecs (including `100.00%` on
-  genuine `--lowpass -1` MP3 320 and Fraunhofer HE-AAC v1 SBR) and `99.55%`
-  specificity on hard acoustic/orchestral/vintage CDs.
+  Classic Lossy recall (`99.68%`), throughput (**`16.15 trk/s`** / `11.87 min`
+  in `v4.2.1`, up from `10.44 trk/s` in `v4.1.2`), and memory discipline
+  (`1,833 MiB` peak RSS on Ubuntu 22.04 / `1,991 MiB` on Debian 12, `0` OOM),
+  while scoring `99.91%` (`1,073/1,074`) across all 6 Round 3 modern codecs
+  (including `100.00%` on genuine `--lowpass -1` MP3 320 and Fraunhofer HE-AAC
+  v1 SBR) and `99.55%` specificity on hard acoustic/orchestral/vintage CDs.
 
 ---
 

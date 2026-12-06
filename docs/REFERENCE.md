@@ -277,7 +277,7 @@ never aborts the analysis.
    while transposed-convolution neural vocoders (HiFi-GAN / BigVGAN comb + phase
    lock, plus exact `1,200 Hz` EnCodec 48 kHz stride combs), time-domain
    spectral-folding BWE, and AI-spliced lossy bases (`3.5–14.8 kHz` `MDCT-1024`)
-   are detected in Engine `17.3`, a **pure full-track `iSTFT` neural vocoder
+   are detected in Engine `17.6`, a **pure full-track `iSTFT` neural vocoder
    without transposed convolutions** (which synthesizes fresh incoherent
    high-frequency phase directly in the STFT domain and re-synthesizes the entire
    lower band so no lossy MDCT lattice or spectral folding survives) remains an
@@ -324,8 +324,8 @@ An entry is reused only if all three fingerprints match:
 | Key component | Fields checked |
 |---|---|
 | File identity | Size + modification time (`mtime_ns`) + **STREAMINFO MD5** |
-| Analysis parameters | `ENGINE_VERSION` (`"17.3"`), `CACHE_SCHEMA_VERSION`, analysis window parameters |
-| Render fingerprint | `render_fingerprint()` (`v17.3-rust`) and on-disk PNG existence |
+| Analysis parameters | `ENGINE_VERSION` (`"17.6"`), `CACHE_SCHEMA_VERSION`, analysis window parameters |
+| Render fingerprint | `render_fingerprint()` (`v17.6-rust`) and on-disk PNG existence |
 
 ---
 
@@ -354,7 +354,7 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm \
 ### Desktop shell, persistent library, and v3.0.x migration (`v4.0.0+`)
 
 - **Single native desktop executable:** `crates/flac-verifier-desktop` builds a
-  single Tauri v2 binary (`FLAC_Verifier.exe`, ~14 MB on Windows) linking
+  single Tauri v2 binary (`FLAC_Verifier.exe`, ~15 MB on Windows) linking
   `flac-verifier-core` directly in-process — eliminating the PyInstaller
   `_internal/` runtime folder, `flac_motor.exe` subprocess, and
   `FLAC_Verifier.exe.config`.

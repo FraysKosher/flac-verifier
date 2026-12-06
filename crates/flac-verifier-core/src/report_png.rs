@@ -10,6 +10,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -59,6 +60,11 @@ pub fn build_magma_lut() -> [[u8; 3]; 256] {
         *slot = rgb;
     }
     lut
+}
+
+fn cached_magma_lut() -> &'static [[u8; 3]; 256] {
+    static LUT: OnceLock<[[u8; 3]; 256]> = OnceLock::new();
+    LUT.get_or_init(build_magma_lut)
 }
 
 #[derive(Debug, Clone)]
@@ -446,7 +452,7 @@ pub fn render_spectrogram_rgb(
     grid: &SpectrogramGrid,
     result: Option<&Value>,
 ) -> RenderedSpectrogram {
-    let lut = build_magma_lut();
+    let lut = cached_magma_lut();
     let gw = grid.width.clamp(1, 4096);
     let gh = grid.height.clamp(1, 4096);
 
@@ -468,20 +474,37 @@ pub fn render_spectrogram_rgb(
     // Use the caller's real row stride (`grid.width`) when `grid.width > 0` so oversized
     // grids (> 4096 cols) crop cleanly instead of skewing scanlines.
     let src_stride = grid.width.max(1);
+    let grid_len = grid.grid_bytes.len();
     for y in 0..gh {
         let src_row = (gh - 1 - y).saturating_mul(src_stride);
-        let dst_y = pad_t + y;
-        for x in 0..gw {
-            let val = grid
-                .grid_bytes
-                .get(src_row.saturating_add(x))
-                .copied()
-                .unwrap_or(0);
-            let c = lut[val as usize];
-            let idx = (dst_y * total_w + (pad_l + x)) * 3;
-            canvas.rgb[idx] = c[0];
-            canvas.rgb[idx + 1] = c[1];
-            canvas.rgb[idx + 2] = c[2];
+        let dst_start = ((pad_t + y) * total_w + pad_l) * 3;
+        let dst_row = &mut canvas.rgb[dst_start..dst_start + gw * 3];
+        if src_row.saturating_add(gw) <= grid_len {
+            let src = &grid.grid_bytes[src_row..src_row + gw];
+            let (src_chunks, src_rem) = src.as_chunks::<4>();
+            let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<12>();
+            for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+                let c0 = lut[sc[0] as usize];
+                let c1 = lut[sc[1] as usize];
+                let c2 = lut[sc[2] as usize];
+                let c3 = lut[sc[3] as usize];
+                dc[0..3].copy_from_slice(&c0);
+                dc[3..6].copy_from_slice(&c1);
+                dc[6..9].copy_from_slice(&c2);
+                dc[9..12].copy_from_slice(&c3);
+            }
+            for (s, dc) in src_rem.iter().zip(dst_rem.as_chunks_mut::<3>().0.iter_mut()) {
+                dc.copy_from_slice(&lut[*s as usize]);
+            }
+        } else {
+            for (x, dc) in dst_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let val = grid
+                    .grid_bytes
+                    .get(src_row.saturating_add(x))
+                    .copied()
+                    .unwrap_or(0);
+                dc.copy_from_slice(&lut[val as usize]);
+            }
         }
     }
 
@@ -614,8 +637,8 @@ pub fn render_spectrogram_rgb(
 
 // ─── Minimal pure-Rust PNG encoder (RGB24 + Sub filter + zlib IDAT) ──────────
 
-const CRC32_IEEE_TABLE: [u32; 256] = {
-    let mut tbl = [0u32; 256];
+const CRC32_SLICE8_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -625,18 +648,157 @@ const CRC32_IEEE_TABLE: [u32; 256] = {
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
             b += 1;
         }
-        tbl[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    tbl
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = tables[0][(prev & 0xFF) as usize] ^ (prev >> 8);
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
+#[inline]
 fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in bytes {
-        crc = CRC32_IEEE_TABLE[((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_SLICE8_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[4][((lo >> 24) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[0][((hi >> 24) & 0xFF) as usize];
+    }
+    for &b in remainder {
+        crc = CRC32_SLICE8_TABLES[0][((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
+}
+
+#[inline]
+fn png_sub_filter_row(src: &[u8], row_buf: &mut [u8]) {
+    let stride = src.len();
+    if stride == 0 {
+        return;
+    }
+    debug_assert!(stride >= 3 && row_buf.len() > stride);
+    row_buf[0] = 1; // Sub filter
+    row_buf[1] = src[0];
+    row_buf[2] = src[1];
+    row_buf[3] = src[2];
+    let tail_len = stride - 3;
+    if tail_len == 0 {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if tail_len >= 32 && crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: `src.len() == stride`, `row_buf.len() >= stride + 1`, and runtime `avx2` verified.
+        unsafe {
+            png_sub_filter_tail_avx2(src, row_buf);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if tail_len >= 16 && crate::fft::cpu_has_neon() {
+        // SAFETY: `src.len() == stride`, `row_buf.len() >= stride + 1`, and runtime `neon` verified.
+        unsafe {
+            png_sub_filter_tail_neon(src, row_buf);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if tail_len >= 16 {
+        // SAFETY: `src.len() == stride`, `row_buf.len() >= stride + 1`, and `simd128` active.
+        unsafe {
+            png_sub_filter_tail_wasm_simd128(src, row_buf);
+        }
+        return;
+    }
+    png_sub_filter_tail_scalar(src, row_buf);
+}
+
+#[inline]
+fn png_sub_filter_tail_scalar(src: &[u8], row_buf: &mut [u8]) {
+    for i in 3..src.len() {
+        row_buf[i + 1] = src[i].wrapping_sub(src[i - 3]);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn png_sub_filter_tail_avx2(src: &[u8], row_buf: &mut [u8]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let stride = src.len();
+    assert!(stride >= 3 && row_buf.len() > stride);
+    let sp = src.as_ptr();
+    let dp = row_buf.as_mut_ptr();
+    let mut i = 3usize;
+    while i + 32 <= stride {
+        let cur = _mm256_loadu_si256(sp.add(i) as *const __m256i);
+        let prev = _mm256_loadu_si256(sp.add(i - 3) as *const __m256i);
+        _mm256_storeu_si256(dp.add(i + 1) as *mut __m256i, _mm256_sub_epi8(cur, prev));
+        i += 32;
+    }
+    while i < stride {
+        *dp.add(i + 1) = (*sp.add(i)).wrapping_sub(*sp.add(i - 3));
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn png_sub_filter_tail_neon(src: &[u8], row_buf: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let stride = src.len();
+    assert!(stride >= 3 && row_buf.len() > stride);
+    let sp = src.as_ptr();
+    let dp = row_buf.as_mut_ptr();
+    let mut i = 3usize;
+    while i + 16 <= stride {
+        let cur = vld1q_u8(sp.add(i));
+        let prev = vld1q_u8(sp.add(i - 3));
+        vst1q_u8(dp.add(i + 1), vsubq_u8(cur, prev));
+        i += 16;
+    }
+    while i < stride {
+        *dp.add(i + 1) = (*sp.add(i)).wrapping_sub(*sp.add(i - 3));
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn png_sub_filter_tail_wasm_simd128(src: &[u8], row_buf: &mut [u8]) {
+    use core::arch::wasm32::*;
+    let stride = src.len();
+    assert!(stride >= 3 && row_buf.len() > stride);
+    let sp = src.as_ptr();
+    let dp = row_buf.as_mut_ptr();
+    let mut i = 3usize;
+    while i + 16 <= stride {
+        let cur = v128_load(sp.add(i) as *const v128);
+        let prev = v128_load(sp.add(i - 3) as *const v128);
+        v128_store(dp.add(i + 1) as *mut v128, u8x16_sub(cur, prev));
+        i += 16;
+    }
+    while i < stride {
+        *dp.add(i + 1) = (*sp.add(i)).wrapping_sub(*sp.add(i - 3));
+        i += 1;
+    }
 }
 
 fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) -> Result<(), String> {
@@ -684,15 +846,9 @@ pub fn encode_png_rgb(width: usize, height: usize, rgb: &[u8]) -> Result<Vec<u8>
     let stride = width * 3;
     let mut encoder = ZlibEncoder::new(Vec::with_capacity(rgb.len() / 4), Compression::fast());
     let mut row_buf = vec![0u8; stride + 1];
-    row_buf[0] = 1; // Sub filter
     for y in 0..height {
         let src = &rgb[y * stride..(y + 1) * stride];
-        row_buf[1] = src[0];
-        row_buf[2] = src[1];
-        row_buf[3] = src[2];
-        for i in 3..stride {
-            row_buf[i + 1] = src[i].wrapping_sub(src[i - 3]);
-        }
+        png_sub_filter_row(src, &mut row_buf);
         encoder
             .write_all(&row_buf)
             .map_err(|e| format!("PNG zlib write error: {e}"))?;
@@ -873,6 +1029,68 @@ mod tests {
                 &row3_expected,
                 "row 3 stride skewed at col {col}"
             );
+        }
+    }
+
+    fn crc32_ieee_scalar_ref(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        crc ^ 0xFFFF_FFFF
+    }
+
+    #[test]
+    fn crc32_slice8_matches_bitwise_reference_across_boundary_and_unaligned_slices() {
+        let backing: Vec<u8> = (0..1050)
+            .map(|i| ((i * 73 + 19) ^ (i >> 3)) as u8)
+            .collect();
+        for offset in 0..16 {
+            for len in [0usize, 1, 3, 7, 8, 15, 17, 31, 63, 64, 65, 255, 513, 1024] {
+                if offset + len > backing.len() {
+                    continue;
+                }
+                let slice = &backing[offset..offset + len];
+                assert_eq!(
+                    crc32_ieee(slice),
+                    crc32_ieee_scalar_ref(slice),
+                    "crc32 mismatch at offset={offset} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn png_sub_filter_simd_matches_scalar_on_boundary_and_unaligned_rows() {
+        let backing: Vec<u8> = (0..2200)
+            .map(|i| ((i * 131 + 37) ^ (i >> 2)) as u8)
+            .collect();
+        for offset in [0usize, 1, 2, 3, 7, 15] {
+            for px_count in [0usize, 1, 2, 3, 5, 7, 8, 11, 15, 17, 32, 63, 720] {
+                let row_bytes = px_count * 3;
+                if offset + row_bytes > backing.len() {
+                    continue;
+                }
+                let row = &backing[offset..offset + row_bytes];
+                let mut got = vec![0u8; row_bytes + 1];
+                let mut expected = vec![0u8; row_bytes + 1];
+                png_sub_filter_row(row, &mut got);
+                if row_bytes >= 3 {
+                    expected[0] = 1;
+                    expected[1] = row[0];
+                    expected[2] = row[1];
+                    expected[3] = row[2];
+                    png_sub_filter_tail_scalar(row, &mut expected);
+                }
+                assert_eq!(
+                    got, expected,
+                    "sub-filter mismatch at offset={offset} px_count={px_count}"
+                );
+            }
         }
     }
 }

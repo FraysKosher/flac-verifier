@@ -247,10 +247,39 @@
   window.pywebview = { api };
 
   if (listen) {
-    listen("flac-event", (event) => {
-      if (typeof window.__flacOnEvent === "function") {
-        window.__flacOnEvent(event.payload);
+    let pendingTrackProgress = null;
+    let progressRafId = null;
+    const flushTrackProgress = () => {
+      progressRafId = null;
+      const payload = pendingTrackProgress;
+      pendingTrackProgress = null;
+      if (payload && typeof window.__flacOnEvent === "function") {
+        window.__flacOnEvent(payload);
       }
+    };
+
+    listen("flac-event", (event) => {
+      if (typeof window.__flacOnEvent !== "function") return;
+      const payload = event ? event.payload : null;
+      if (
+        payload &&
+        payload.lane === "library" &&
+        payload.event === "track_progress"
+      ) {
+        pendingTrackProgress = payload;
+        if (progressRafId == null) {
+          progressRafId = requestAnimationFrame(flushTrackProgress);
+        }
+        return;
+      }
+      if (payload && payload.lane === "library" && pendingTrackProgress) {
+        if (progressRafId != null) {
+          cancelAnimationFrame(progressRafId);
+          progressRafId = null;
+        }
+        pendingTrackProgress = null;
+      }
+      window.__flacOnEvent(payload);
     });
 
     const setDropScrim = (visible) => {

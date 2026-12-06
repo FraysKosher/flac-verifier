@@ -47,7 +47,7 @@ const VIEW_TITLES = {
 };
 
 const state = {
-  appVersion: "4.2.0",
+  appVersion: "4.2.1",
   engineVersion: "17.6",
   portable: false,
   theme: "dark",
@@ -85,6 +85,7 @@ const state = {
     current_track_index: 0, current_track_total: 0,
     active_workers: 0, up_next: [],
   },
+  libraryScanStopped: false,
   updateInfo: null,
 
   // Navigation & filter state
@@ -166,6 +167,13 @@ let cmdSearchSeq = 0;
 let specPrefetchTimer = null;
 let virtualBound = null;
 let dragDepth = 0;
+let footerRafId = null;
+let libRefreshRafId = null;
+let libRefreshInFlight = false;
+let libRefreshNeedsFollowup = false;
+let libTerminalEvent = null;
+let dropRafId = null;
+let dropResultsDirty = false;
 
 function api() {
   return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
@@ -365,7 +373,7 @@ function renderSidebarChrome() {
   $("#engine-ver-footer").textContent = `Engine ${state.engineVersion}`;
   $("#db-mode-label").textContent = state.portable ? "Portable · SQLite" : "library.db · SQLite";
 
-  $("#brand-ver").textContent = String(state.appVersion || "4.2.0");
+  $("#brand-ver").textContent = String(state.appVersion || "4.2.1");
 
   // Active nav highlighting
   $$(".nav-item").forEach((btn) => {
@@ -556,7 +564,9 @@ function renderIndexerFooter() {
   } else {
     if (track) track.hidden = true;
     bar.style.width = "0%";
-    albEl.textContent = state.counts.albums ? "Library up to date" : "Ready to index";
+    albEl.textContent = state.libraryScanStopped
+      ? "Scan stopped"
+      : (state.counts.albums ? "Library up to date" : "Ready to index");
     albEl.title = "";
     if (pctEl) {
       pctEl.hidden = true;
@@ -570,7 +580,7 @@ function renderIndexerFooter() {
       ? `${state.counts.albums} album${state.counts.albums === 1 ? "" : "s"} · ${state.counts.tracks} tracks`
       : "No active scan";
     detEl.title = "";
-    btn.textContent = "Rescan";
+    btn.textContent = state.libraryScanStopped ? "Resume" : "Rescan";
     cancelBtn.hidden = true;
   }
 
@@ -2912,6 +2922,71 @@ function normalizeQuickDropResult(ev, albumFolder, albumIndex = 0) {
   };
 }
 
+function scheduleIndexerFooterRender() {
+  if (footerRafId != null) return;
+  footerRafId = requestAnimationFrame(() => {
+    footerRafId = null;
+    renderIndexerFooter();
+  });
+}
+
+function scheduleLibraryViewRefresh(terminalEvent = null) {
+  if (terminalEvent) {
+    libTerminalEvent = terminalEvent;
+  }
+  if (libRefreshRafId != null) return;
+  libRefreshRafId = requestAnimationFrame(() => {
+    libRefreshRafId = null;
+    flushLibraryViewRefresh();
+  });
+}
+
+async function flushLibraryViewRefresh() {
+  if (libRefreshInFlight) {
+    libRefreshNeedsFollowup = true;
+    return;
+  }
+  libRefreshInFlight = true;
+  const terminal = libTerminalEvent;
+  libTerminalEvent = null;
+  try {
+    await refreshOverview();
+    await refreshCurrentView();
+    if (terminal) {
+      showToast(
+        terminal === "cancelled"
+          ? "Library scan cancelled · completed albums saved"
+          : "Library scan complete"
+      );
+    }
+  } finally {
+    libRefreshInFlight = false;
+    if (libRefreshNeedsFollowup || libTerminalEvent) {
+      libRefreshNeedsFollowup = false;
+      scheduleLibraryViewRefresh();
+    }
+  }
+}
+
+function sortDropResultsInPlace() {
+  if (!dropResultsDirty) return;
+  dropResultsDirty = false;
+  state.dropResults.sort((a, b) =>
+    (a._albumIndex - b._albumIndex) ||
+    (a._origIndex - b._origIndex) ||
+    String(a.filename || "").localeCompare(String(b.filename || ""), undefined, { numeric: true, sensitivity: "base" })
+  );
+}
+
+function scheduleQuickDropRender() {
+  if (dropRafId != null) return;
+  dropRafId = requestAnimationFrame(() => {
+    dropRafId = null;
+    sortDropResultsInPlace();
+    if (state.view === "drop") renderQuickDrop();
+  });
+}
+
 window.__flacOnEvent = async (ev) => {
   if (!ev || typeof ev !== "object") return;
   if (ev.lane === "library") {
@@ -2932,34 +3007,33 @@ window.__flacOnEvent = async (ev) => {
       active_workers: ev.active_workers ?? state.libraryStatus.active_workers,
       up_next: Array.isArray(ev.up_next) ? ev.up_next : state.libraryStatus.up_next,
     };
-    renderIndexerFooter();
+    if (ev.event === "started" || ev.event === "resumed" || ev.event === "finished" || ev.event === "up_to_date") {
+      state.libraryScanStopped = false;
+    } else if (ev.event === "cancelled") {
+      state.libraryScanStopped = true;
+    }
+    scheduleIndexerFooterRender();
 
     if (ev.event === "album_done") {
-      await refreshOverview();
-      await refreshCurrentView();
+      scheduleLibraryViewRefresh();
     } else if (ev.event === "finished" || ev.event === "cancelled") {
-      await refreshOverview();
-      await refreshCurrentView();
-      showToast(
-        ev.event === "cancelled"
-          ? "Library scan cancelled · completed albums saved"
-          : "Library scan complete"
-      );
+      scheduleLibraryViewRefresh(ev.event);
     } else if (ev.event === "up_to_date") {
       showToast("All albums in folder are already up to date");
     }
   } else if (ev.lane === "quick_drop") {
     if (ev.event === "track_result" && ev.result) {
       state.dropResults.push(normalizeQuickDropResult(ev.result, ev.album_folder, ev.album_index));
-      state.dropResults.sort((a, b) =>
-        (a._albumIndex - b._albumIndex) ||
-        (a._origIndex - b._origIndex) ||
-        String(a.filename || "").localeCompare(String(b.filename || ""), undefined, { numeric: true, sensitivity: "base" })
-      );
-      if (state.view === "drop") renderQuickDrop();
+      dropResultsDirty = true;
+      scheduleQuickDropRender();
     } else if (ev.event === "pdf_report" && ev.ruta) {
       state.dropPdfs.push(ev.ruta);
     } else if (ev.event === "finished" || ev.event === "cancelled" || ev.event === "error") {
+      if (dropRafId != null) {
+        cancelAnimationFrame(dropRafId);
+        dropRafId = null;
+      }
+      sortDropResultsInPlace();
       state.dropRunning = false;
       if (api()) {
         const boot = await api().bootstrap();
@@ -3072,7 +3146,7 @@ function openAddRootModal(folderPath) {
     pdf: Boolean(state.settings.library_pdf),
     pdf_dest_mode: state.settings.pdf_dest_mode === "custom" ? "custom" : "album",
     custom_pdf_dir: String(state.settings.custom_pdf_dir || ""),
-    no_cache: Boolean(state.settings.library_no_cache),
+    no_cache: false,
   };
   renderAddRootModal();
   $("#add-root-modal").classList.add("open");
@@ -3161,7 +3235,7 @@ function renderScanActivityModal() {
 
   const stateLabel = st.state === "scanning"
     ? "Scanning"
-    : (st.state === "pausing" ? "Pausing" : (st.state === "paused" ? "Paused" : "Idle"));
+    : (st.state === "pausing" ? "Pausing" : (st.state === "paused" ? "Paused" : (state.libraryScanStopped ? "Stopped" : "Idle")));
   $("#act-state-badge").textContent = stateLabel;
 
   const actRescan = $("#act-btn-rescan");
@@ -3173,7 +3247,7 @@ function renderScanActivityModal() {
     actRescan.textContent = "Resume";
     actStop.hidden = false;
   } else {
-    actRescan.textContent = "Rescan library";
+    actRescan.textContent = state.libraryScanStopped ? "Scan remaining" : "Rescan library";
     actStop.hidden = true;
   }
 
@@ -3204,7 +3278,7 @@ function renderScanActivityModal() {
       </div>
     </div>` : `
     <div class="act-summary-card">
-      <div class="act-album-title">${state.counts.albums ? "Library is up to date" : "No library folders indexed yet"}</div>
+      <div class="act-album-title">${state.libraryScanStopped ? "Scan stopped · completed albums saved" : (state.counts.albums ? "Library is up to date" : "No library folders indexed yet")}</div>
       <div class="settings-sub">${state.counts.albums} album${state.counts.albums === 1 ? "" : "s"} · ${state.counts.tracks} tracks · Engine ${esc(state.engineVersion)}</div>
     </div>`;
 

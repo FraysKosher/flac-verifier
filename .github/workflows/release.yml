@@ -265,7 +265,7 @@ jobs:
           DEB_SRC="$(find target/release/bundle/deb -maxdepth 1 -name '*.deb' | head -n 1)"
           test -n "$APPIMAGE_SRC"
           test -n "$DEB_SRC"
-          cp "$APPIMAGE_SRC" "dist/FLAC_Verifier_${APP_VER}-x86_64-linux.AppImage"
+          cp "$APPIMAGE_SRC" "dist/FLAC_Verifier_${APP_VER}-x86_64.AppImage"
           cp "$DEB_SRC" "dist/FLAC_Verifier_${APP_VER}-x86_64-linux.deb"
 
           STAGE="dist/cli-linux"
@@ -279,7 +279,7 @@ jobs:
         with:
           name: release-linux
           path: |
-            dist/FLAC_Verifier_*-x86_64-linux.AppImage
+            dist/FLAC_Verifier_*-x86_64.AppImage
             dist/FLAC_Verifier_*-x86_64-linux.deb
             dist/flac-verifier-cli-*-x86_64-unknown-linux-gnu.tar.gz
           if-no-files-found: error
