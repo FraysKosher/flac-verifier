@@ -10,9 +10,10 @@
 #![allow(clippy::needless_range_loop)]
 
 use std::io::Cursor;
+use std::sync::Arc;
 
 use crate::bits::round_half_even;
-use crate::fft::{Complex32, RealFftPlan, RealFftScratch};
+use crate::fft::{cached_rfft_plan, Complex32, RealFftPlan, RealFftScratch};
 use crate::flac_io::{parse_flac_header_reader, stream_flac_blocks_reader, verify_signature_reader};
 use crate::spectral::periodic_hann_f32;
 
@@ -49,7 +50,7 @@ pub struct FullTrackSpectrogramAccumulator {
     scaled_win: Vec<f32>,
     bin_edges: Vec<usize>,
     use_reduceat: bool,
-    plan: RealFftPlan,
+    plan: Arc<RealFftPlan>,
     scratch: RealFftScratch,
     fft_in: Vec<f32>,
     fft_out: Vec<Complex32>,
@@ -104,7 +105,7 @@ impl FullTrackSpectrogramAccumulator {
             .collect();
         let use_reduceat = n_bins >= height;
 
-        let plan = RealFftPlan::new(n_fft);
+        let plan = cached_rfft_plan(n_fft);
         let scratch = plan.make_scratch();
         let fft_in = vec![0.0_f32; n_fft];
         let fft_out = vec![Complex32::default(); n_bins];
@@ -171,13 +172,7 @@ impl FullTrackSpectrogramAccumulator {
             for r in 0..self.height {
                 let a = self.bin_edges[r];
                 let b = self.bin_edges[r + 1].max(a + 1).min(power.len());
-                let mut mx = 0.0_f32;
-                for &v in &power[a..b] {
-                    if v > mx {
-                        mx = v;
-                    }
-                }
-                self.rows_buf[r] = mx;
+                self.rows_buf[r] = slice_max_f32(&power[a..b]);
             }
         } else {
             let n_bins = power.len();
@@ -202,41 +197,27 @@ impl FullTrackSpectrogramAccumulator {
         self.power_buf.fill(0.0_f32);
 
         if slice_len >= n_fft {
-            for k in 0..n_fft {
-                self.fft_in[k] = self.work_buf[rel + k] * self.scaled_win[k];
-            }
+            mul_slice_into(&self.work_buf[rel..rel + n_fft], &self.scaled_win, &mut self.fft_in);
             self.plan
                 .process(&self.fft_in, &mut self.fft_out, &mut self.scratch);
-            for b in 0..n_bins {
-                let c = self.fft_out[b];
-                self.power_buf[b] = c.re * c.re + c.im * c.im;
-            }
+            complex_power_set(&self.fft_out[..n_bins], &mut self.power_buf[..n_bins]);
             if slice_len >= n_fft + self.hop {
                 let off = rel + self.hop;
-                for k in 0..n_fft {
-                    self.fft_in[k] = self.work_buf[off + k] * self.scaled_win[k];
-                }
+                mul_slice_into(&self.work_buf[off..off + n_fft], &self.scaled_win, &mut self.fft_in);
                 self.plan
                     .process(&self.fft_in, &mut self.fft_out, &mut self.scratch);
-                for b in 0..n_bins {
-                    let c = self.fft_out[b];
-                    let p = c.re * c.re + c.im * c.im;
-                    if p > self.power_buf[b] {
-                        self.power_buf[b] = p;
-                    }
-                }
+                complex_power_max(&self.fft_out[..n_bins], &mut self.power_buf[..n_bins]);
             }
         } else if slice_len > 0 {
             self.fft_in.fill(0.0_f32);
-            for k in 0..slice_len {
-                self.fft_in[k] = self.work_buf[rel + k] * self.scaled_win[k];
-            }
+            mul_slice_into(
+                &self.work_buf[rel..rel + slice_len],
+                &self.scaled_win[..slice_len],
+                &mut self.fft_in[..slice_len],
+            );
             self.plan
                 .process(&self.fft_in, &mut self.fft_out, &mut self.scratch);
-            for b in 0..n_bins {
-                let c = self.fft_out[b];
-                self.power_buf[b] = c.re * c.re + c.im * c.im;
-            }
+            complex_power_set(&self.fft_out[..n_bins], &mut self.power_buf[..n_bins]);
         }
 
         self.fill_rows_from_power();
@@ -250,29 +231,68 @@ impl FullTrackSpectrogramAccumulator {
         let sf = self.scale_f32;
         let used = (n_frames * n_ch).min(samples.len());
         let slice = &samples[..used];
-        self.work_buf.reserve(used / n_ch);
+        let out_frames = used / n_ch;
+        let old_len = self.work_buf.len();
+        self.work_buf.resize(old_len + out_frames, 0.0_f32);
+        let dst = &mut self.work_buf[old_len..];
         match n_ch {
             2 => {
                 let half_sf = 0.5_f32 * sf;
-                for frame in slice.as_chunks::<2>().0 {
-                    self.work_buf
-                        .push(((frame[0] as f32) + (frame[1] as f32)) * half_sf);
-                }
+                push_mono_interleaved_stereo(slice, half_sf, dst);
             }
             1 => {
-                for &s in slice {
-                    self.work_buf.push((s as f32) * sf);
-                }
+                push_mono_i32_scaled(&slice[..out_frames], sf, dst);
             }
             _ => {
                 let inv = sf / (n_ch as f32);
-                for frame in slice.chunks_exact(n_ch) {
+                for (i, frame) in slice.chunks_exact(n_ch).enumerate() {
                     let mut sum = 0.0_f32;
                     for &s in frame {
                         sum += s as f32;
                     }
-                    self.work_buf.push(sum * inv);
+                    dst[i] = sum * inv;
                 }
+            }
+        }
+    }
+
+    fn push_mono_planar(&mut self, channels: &[&[i32]], skip: usize, n_frames: usize) {
+        if n_frames == 0 || channels.is_empty() {
+            return;
+        }
+        let avail = channels
+            .iter()
+            .map(|c| c.len().saturating_sub(skip))
+            .min()
+            .unwrap_or(0);
+        let used = n_frames.min(avail);
+        if used == 0 {
+            return;
+        }
+        let n_ch = self.channels;
+        let sf = self.scale_f32;
+        let old_len = self.work_buf.len();
+        self.work_buf.resize(old_len + used, 0.0_f32);
+        let dst = &mut self.work_buf[old_len..];
+        if n_ch == 2 && channels.len() >= 2 {
+            let half_sf = 0.5_f32 * sf;
+            push_mono_planar_stereo(
+                &channels[0][skip..skip + used],
+                &channels[1][skip..skip + used],
+                half_sf,
+                dst,
+            );
+        } else if n_ch == 1 {
+            push_mono_i32_scaled(&channels[0][skip..skip + used], sf, dst);
+        } else {
+            let inv = sf / (n_ch as f32);
+            let ch_cnt = channels.len().min(n_ch);
+            for i in 0..used {
+                let mut sum = 0.0_f32;
+                for ch in &channels[..ch_cnt] {
+                    sum += ch[skip + i] as f32;
+                }
+                dst[i] = sum * inv;
             }
         }
     }
@@ -283,85 +303,120 @@ impl FullTrackSpectrogramAccumulator {
         }
 
         if self.fixed_mode {
-            let blk_start = self.offset;
-            let blk_end = blk_start + n_frames;
-            self.offset = blk_end;
-
-            if self.next_col >= self.width {
-                self.work_buf.clear();
+            let Some((skip, blk_end)) = self.prepare_fixed_block(n_frames) else {
                 return;
-            }
-            let next_tgt = self.targets[self.next_col];
-            if blk_end <= next_tgt {
-                self.work_buf.clear();
-                return;
-            }
-            if !self.work_buf.is_empty() && self.buf_start < next_tgt {
-                let drop_n = (next_tgt - self.buf_start).min(self.work_buf.len());
-                if drop_n >= self.work_buf.len() {
-                    self.work_buf.clear();
-                } else {
-                    let rem = self.work_buf.len() - drop_n;
-                    self.work_buf.copy_within(drop_n.., 0);
-                    self.work_buf.truncate(rem);
-                    self.buf_start += drop_n;
-                }
-            }
-            let skip = if self.work_buf.is_empty() {
-                let s = next_tgt.saturating_sub(blk_start);
-                self.buf_start = blk_start + s;
-                s
-            } else {
-                0
             };
             let start_sample = skip.saturating_mul(self.channels);
             if start_sample < samples.len() {
                 self.push_mono_samples(&samples[start_sample..], n_frames - skip);
             }
-
-            let base_offset = self.buf_start;
-            let n_avail = self.work_buf.len();
-            if n_avail >= self.n_fft {
-                let max_target = base_offset + n_avail - self.n_fft;
-                while self.next_col < self.width && self.targets[self.next_col] <= max_target {
-                    let col = self.next_col;
-                    let tgt = self.targets[col];
-                    self.next_col += 1;
-                    let rel = tgt.saturating_sub(base_offset);
-                    let end = (rel + self.read_len).min(n_avail);
-                    self.compute_column_rows_into_buf(rel, end);
-                    for r in 0..self.height {
-                        self.grid[r * self.width + col] = self.rows_buf[r];
-                    }
-                    self.filled[col] = true;
-                }
-            }
-
-            if self.next_col >= self.width {
-                self.work_buf.clear();
-            } else {
-                let keep_from = self.targets[self.next_col];
-                if keep_from >= blk_end {
-                    self.work_buf.clear();
-                } else if keep_from > self.buf_start {
-                    let drop_n = (keep_from - self.buf_start).min(self.work_buf.len());
-                    let rem = self.work_buf.len() - drop_n;
-                    if rem == 0 {
-                        self.work_buf.clear();
-                    } else {
-                        self.work_buf.copy_within(drop_n.., 0);
-                        self.work_buf.truncate(rem);
-                        self.buf_start += drop_n;
-                    }
-                }
-            }
+            self.finish_fixed_block(blk_end);
             return;
         }
 
         let rem_len = self.work_buf.len();
         let base_offset = self.offset.saturating_sub(rem_len);
         self.push_mono_samples(samples, n_frames);
+        self.finish_dynamic_block(base_offset, n_frames);
+    }
 
+    /// Planar streaming entry point matching `stream_flac_planar_cancellable`.
+    pub fn add_planar_i32(&mut self, channels: &[&[i32]], n_frames: usize, offset: u64) {
+        let _ = offset;
+        if n_frames == 0 || channels.is_empty() {
+            return;
+        }
+
+        if self.fixed_mode {
+            let Some((skip, blk_end)) = self.prepare_fixed_block(n_frames) else {
+                return;
+            };
+            self.push_mono_planar(channels, skip, n_frames - skip);
+            self.finish_fixed_block(blk_end);
+            return;
+        }
+
+        let rem_len = self.work_buf.len();
+        let base_offset = self.offset.saturating_sub(rem_len);
+        self.push_mono_planar(channels, 0, n_frames);
+        self.finish_dynamic_block(base_offset, n_frames);
+    }
+
+    fn prepare_fixed_block(&mut self, n_frames: usize) -> Option<(usize, usize)> {
+        let blk_start = self.offset;
+        let blk_end = blk_start + n_frames;
+        self.offset = blk_end;
+
+        if self.next_col >= self.width {
+            self.work_buf.clear();
+            return None;
+        }
+        let next_tgt = self.targets[self.next_col];
+        if blk_end <= next_tgt {
+            self.work_buf.clear();
+            return None;
+        }
+        if !self.work_buf.is_empty() && self.buf_start < next_tgt {
+            let drop_n = (next_tgt - self.buf_start).min(self.work_buf.len());
+            if drop_n >= self.work_buf.len() {
+                self.work_buf.clear();
+            } else {
+                let rem = self.work_buf.len() - drop_n;
+                self.work_buf.copy_within(drop_n.., 0);
+                self.work_buf.truncate(rem);
+                self.buf_start += drop_n;
+            }
+        }
+        let skip = if self.work_buf.is_empty() {
+            let s = next_tgt.saturating_sub(blk_start);
+            self.buf_start = blk_start + s;
+            s
+        } else {
+            0
+        };
+        Some((skip, blk_end))
+    }
+
+    fn finish_fixed_block(&mut self, blk_end: usize) {
+        let base_offset = self.buf_start;
+        let n_avail = self.work_buf.len();
+        if n_avail >= self.n_fft {
+            let max_target = base_offset + n_avail - self.n_fft;
+            while self.next_col < self.width && self.targets[self.next_col] <= max_target {
+                let col = self.next_col;
+                let tgt = self.targets[col];
+                self.next_col += 1;
+                let rel = tgt.saturating_sub(base_offset);
+                let end = (rel + self.read_len).min(n_avail);
+                self.compute_column_rows_into_buf(rel, end);
+                for r in 0..self.height {
+                    self.grid[r * self.width + col] = self.rows_buf[r];
+                }
+                self.filled[col] = true;
+            }
+        }
+
+        if self.next_col >= self.width {
+            self.work_buf.clear();
+        } else {
+            let keep_from = self.targets[self.next_col];
+            if keep_from >= blk_end {
+                self.work_buf.clear();
+            } else if keep_from > self.buf_start {
+                let drop_n = (keep_from - self.buf_start).min(self.work_buf.len());
+                let rem = self.work_buf.len() - drop_n;
+                if rem == 0 {
+                    self.work_buf.clear();
+                } else {
+                    self.work_buf.copy_within(drop_n.., 0);
+                    self.work_buf.truncate(rem);
+                    self.buf_start += drop_n;
+                }
+            }
+        }
+    }
+
+    fn finish_dynamic_block(&mut self, base_offset: usize, n_frames: usize) {
         self.offset += n_frames;
         let n_avail = self.work_buf.len();
 
@@ -480,12 +535,8 @@ impl FullTrackSpectrogramAccumulator {
 
         let span = SPECTRO_DB_MAX - SPECTRO_DB_MIN;
         let inv_span = 1.0_f32 / span;
-        let mut grid_bytes = Vec::with_capacity(grid_lin.len());
-        for &p in &grid_lin {
-            let db = 10.0_f32 * p.max(1e-16_f32).log10();
-            let norm = ((db - SPECTRO_DB_MIN) * inv_span).clamp(0.0_f32, 1.0_f32);
-            grid_bytes.push((norm * 255.0_f32).round_ties_even() as u8);
-        }
+        let mut grid_bytes = vec![0u8; grid_lin.len()];
+        quantize_power_to_u8(&grid_lin, inv_span, &mut grid_bytes);
 
         SpectrogramGrid {
             width: self.width,
@@ -497,6 +548,835 @@ impl FullTrackSpectrogramAccumulator {
             max_db: SPECTRO_DB_MAX,
             grid_bytes,
         }
+    }
+}
+
+#[inline]
+fn quantize_power_to_u8(grid_lin: &[f32], inv_span: f32, out: &mut [u8]) {
+    debug_assert_eq!(grid_lin.len(), out.len());
+    for (&p, dst) in grid_lin.iter().zip(out.iter_mut()) {
+        *dst = if p <= 1e-14_f32 {
+            0
+        } else if p >= 1.0_f32 {
+            255
+        } else {
+            let db = 10.0_f32 * p.max(1e-16_f32).log10();
+            let norm = ((db - SPECTRO_DB_MIN) * inv_span).clamp(0.0_f32, 1.0_f32);
+            (norm * 255.0_f32).round_ties_even() as u8
+        };
+    }
+}
+
+#[inline]
+fn slice_max_f32(vals: &[f32]) -> f32 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if vals.len() >= 16 && crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: `vals.len() >= 16` and runtime `avx2` + `fma` verified.
+        return unsafe { slice_max_f32_avx2(vals) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if vals.len() >= 8 && crate::fft::cpu_has_neon() {
+        // SAFETY: `vals.len() >= 8` and runtime `neon` verified.
+        return unsafe { slice_max_f32_neon(vals) };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if vals.len() >= 8 {
+        // SAFETY: `vals.len() >= 8` and `simd128` active.
+        return unsafe { slice_max_f32_wasm_simd128(vals) };
+    }
+    slice_max_f32_scalar(vals)
+}
+
+#[inline]
+fn slice_max_f32_scalar(vals: &[f32]) -> f32 {
+    let mut mx = 0.0_f32;
+    for &v in vals {
+        if v > mx {
+            mx = v;
+        }
+    }
+    mx
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn slice_max_f32_avx2(vals: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = vals.len();
+    let ptr = vals.as_ptr();
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        acc = _mm256_max_ps(acc, _mm256_loadu_ps(ptr.add(i)));
+        i += 8;
+    }
+    let mut tmp = [0.0_f32; 8];
+    _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
+    let mut mx = 0.0_f32;
+    for v in tmp {
+        if v > mx {
+            mx = v;
+        }
+    }
+    while i < n {
+        let v = *ptr.add(i);
+        if v > mx {
+            mx = v;
+        }
+        i += 1;
+    }
+    mx
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn slice_max_f32_neon(vals: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = vals.len();
+    let ptr = vals.as_ptr();
+    let mut acc = vdupq_n_f32(0.0_f32);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        acc = vmaxq_f32(acc, vld1q_f32(ptr.add(i)));
+        i += 4;
+    }
+    let mut mx = vmaxvq_f32(acc).max(0.0_f32);
+    while i < n {
+        let v = *ptr.add(i);
+        if v > mx {
+            mx = v;
+        }
+        i += 1;
+    }
+    mx
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn slice_max_f32_wasm_simd128(vals: &[f32]) -> f32 {
+    use core::arch::wasm32::*;
+    let n = vals.len();
+    let ptr = vals.as_ptr();
+    let mut acc = f32x4_splat(0.0_f32);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        acc = f32x4_max(acc, v128_load(ptr.add(i) as *const v128));
+        i += 4;
+    }
+    let mut mx = f32x4_extract_lane::<0>(acc)
+        .max(f32x4_extract_lane::<1>(acc))
+        .max(f32x4_extract_lane::<2>(acc))
+        .max(f32x4_extract_lane::<3>(acc))
+        .max(0.0_f32);
+    while i < n {
+        let v = *ptr.add(i);
+        if v > mx {
+            mx = v;
+        }
+        i += 1;
+    }
+    mx
+}
+
+#[inline]
+fn mul_slice_into(a: &[f32], b: &[f32], dst: &mut [f32]) {
+    let n = a.len().min(b.len()).min(dst.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if n >= 8 && crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: `n <= min(a.len(), b.len(), dst.len())` and runtime `avx2` + `fma` verified.
+        unsafe {
+            mul_slice_into_avx2(&a[..n], &b[..n], &mut dst[..n]);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if n >= 4 && crate::fft::cpu_has_neon() {
+        // SAFETY: `n <= min(a.len(), b.len(), dst.len())` and runtime `neon` verified.
+        unsafe {
+            mul_slice_into_neon(&a[..n], &b[..n], &mut dst[..n]);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if n >= 4 {
+        // SAFETY: `n <= min(a.len(), b.len(), dst.len())` and `simd128` active.
+        unsafe {
+            mul_slice_into_wasm_simd128(&a[..n], &b[..n], &mut dst[..n]);
+        }
+        return;
+    }
+    mul_slice_into_scalar(&a[..n], &b[..n], &mut dst[..n]);
+}
+
+#[inline]
+fn mul_slice_into_scalar(a: &[f32], b: &[f32], dst: &mut [f32]) {
+    for i in 0..dst.len() {
+        dst[i] = a[i] * b[i];
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn mul_slice_into_avx2(a: &[f32], b: &[f32], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len();
+    assert!(a.len() >= n && b.len() >= n);
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let v0 = _mm256_mul_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)));
+        let v1 = _mm256_mul_ps(
+            _mm256_loadu_ps(ap.add(i + 8)),
+            _mm256_loadu_ps(bp.add(i + 8)),
+        );
+        _mm256_storeu_ps(dp.add(i), v0);
+        _mm256_storeu_ps(dp.add(i + 8), v1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let v0 = _mm256_mul_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)));
+        _mm256_storeu_ps(dp.add(i), v0);
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn mul_slice_into_neon(a: &[f32], b: &[f32], dst: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    assert!(a.len() >= n && b.len() >= n);
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        vst1q_f32(dp.add(i), vmulq_f32(vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i))));
+        i += 4;
+    }
+    while i < n {
+        *dp.add(i) = *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn mul_slice_into_wasm_simd128(a: &[f32], b: &[f32], dst: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let n = dst.len();
+    assert!(a.len() >= n && b.len() >= n);
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let va = v128_load(ap.add(i) as *const v128);
+        let vb = v128_load(bp.add(i) as *const v128);
+        v128_store(dp.add(i) as *mut v128, f32x4_mul(va, vb));
+        i += 4;
+    }
+    while i < n {
+        *dp.add(i) = *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+}
+
+#[inline]
+fn complex_power_set(src: &[Complex32], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if n >= 8 && crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: `n <= min(src.len(), dst.len())` and runtime `avx2` + `fma` verified.
+        unsafe {
+            complex_power_set_avx2(&src[..n], &mut dst[..n]);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if n >= 4 && crate::fft::cpu_has_neon() {
+        // SAFETY: `n <= min(src.len(), dst.len())` and runtime `neon` verified.
+        unsafe {
+            complex_power_set_neon(&src[..n], &mut dst[..n]);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if n >= 4 {
+        // SAFETY: `n <= min(src.len(), dst.len())` and `simd128` active.
+        unsafe {
+            complex_power_set_wasm_simd128(&src[..n], &mut dst[..n]);
+        }
+        return;
+    }
+    complex_power_set_scalar(&src[..n], &mut dst[..n]);
+}
+
+#[inline]
+fn complex_power_set_scalar(src: &[Complex32], dst: &mut [f32]) {
+    for i in 0..dst.len() {
+        let c = src[i];
+        dst[i] = c.re * c.re + c.im * c.im;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn complex_power_set_avx2(src: &[Complex32], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len();
+    assert!(src.len() >= n);
+    let sp = src.as_ptr() as *const f32;
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v0 = _mm256_loadu_ps(sp.add(i * 2));
+        let v1 = _mm256_loadu_ps(sp.add(i * 2 + 8));
+        let sq0 = _mm256_mul_ps(v0, v0);
+        let sq1 = _mm256_mul_ps(v1, v1);
+        let h = _mm256_hadd_ps(sq0, sq1);
+        let p = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(h), 0xD8));
+        _mm256_storeu_ps(dp.add(i), p);
+        i += 8;
+    }
+    while i < n {
+        let c = *src.get_unchecked(i);
+        *dp.add(i) = c.re * c.re + c.im * c.im;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn complex_power_set_neon(src: &[Complex32], dst: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    assert!(src.len() >= n);
+    let sp = src.as_ptr() as *const f32;
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let pair = vld2q_f32(sp.add(i * 2));
+        let p = vaddq_f32(vmulq_f32(pair.0, pair.0), vmulq_f32(pair.1, pair.1));
+        vst1q_f32(dp.add(i), p);
+        i += 4;
+    }
+    while i < n {
+        let c = *src.get_unchecked(i);
+        *dp.add(i) = c.re * c.re + c.im * c.im;
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn complex_power_set_wasm_simd128(src: &[Complex32], dst: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let n = dst.len();
+    assert!(src.len() >= n);
+    let sp = src.as_ptr() as *const f32;
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v0 = v128_load(sp.add(i * 2) as *const v128);
+        let v1 = v128_load(sp.add(i * 2 + 4) as *const v128);
+        let sq0 = f32x4_mul(v0, v0);
+        let sq1 = f32x4_mul(v1, v1);
+        let re_sq = i32x4_shuffle::<0, 2, 4, 6>(sq0, sq1);
+        let im_sq = i32x4_shuffle::<1, 3, 5, 7>(sq0, sq1);
+        v128_store(dp.add(i) as *mut v128, f32x4_add(re_sq, im_sq));
+        i += 4;
+    }
+    while i < n {
+        let c = *src.get_unchecked(i);
+        *dp.add(i) = c.re * c.re + c.im * c.im;
+        i += 1;
+    }
+}
+
+#[inline]
+fn complex_power_max(src: &[Complex32], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if n >= 8 && crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: `n <= min(src.len(), dst.len())` and runtime `avx2` + `fma` verified.
+        unsafe {
+            complex_power_max_avx2(&src[..n], &mut dst[..n]);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if n >= 4 && crate::fft::cpu_has_neon() {
+        // SAFETY: `n <= min(src.len(), dst.len())` and runtime `neon` verified.
+        unsafe {
+            complex_power_max_neon(&src[..n], &mut dst[..n]);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if n >= 4 {
+        // SAFETY: `n <= min(src.len(), dst.len())` and `simd128` active.
+        unsafe {
+            complex_power_max_wasm_simd128(&src[..n], &mut dst[..n]);
+        }
+        return;
+    }
+    complex_power_max_scalar(&src[..n], &mut dst[..n]);
+}
+
+#[inline]
+fn complex_power_max_scalar(src: &[Complex32], dst: &mut [f32]) {
+    for i in 0..dst.len() {
+        let c = src[i];
+        let p = c.re * c.re + c.im * c.im;
+        if p > dst[i] {
+            dst[i] = p;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn complex_power_max_avx2(src: &[Complex32], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len();
+    assert!(src.len() >= n);
+    let sp = src.as_ptr() as *const f32;
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v0 = _mm256_loadu_ps(sp.add(i * 2));
+        let v1 = _mm256_loadu_ps(sp.add(i * 2 + 8));
+        let sq0 = _mm256_mul_ps(v0, v0);
+        let sq1 = _mm256_mul_ps(v1, v1);
+        let h = _mm256_hadd_ps(sq0, sq1);
+        let p = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(h), 0xD8));
+        let cur = _mm256_loadu_ps(dp.add(i));
+        _mm256_storeu_ps(dp.add(i), _mm256_max_ps(cur, p));
+        i += 8;
+    }
+    while i < n {
+        let c = *src.get_unchecked(i);
+        let p = c.re * c.re + c.im * c.im;
+        if p > *dp.add(i) {
+            *dp.add(i) = p;
+        }
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn complex_power_max_neon(src: &[Complex32], dst: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    assert!(src.len() >= n);
+    let sp = src.as_ptr() as *const f32;
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let pair = vld2q_f32(sp.add(i * 2));
+        let p = vaddq_f32(vmulq_f32(pair.0, pair.0), vmulq_f32(pair.1, pair.1));
+        let cur = vld1q_f32(dp.add(i));
+        vst1q_f32(dp.add(i), vmaxq_f32(cur, p));
+        i += 4;
+    }
+    while i < n {
+        let c = *src.get_unchecked(i);
+        let p = c.re * c.re + c.im * c.im;
+        if p > *dp.add(i) {
+            *dp.add(i) = p;
+        }
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn complex_power_max_wasm_simd128(src: &[Complex32], dst: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let n = dst.len();
+    assert!(src.len() >= n);
+    let sp = src.as_ptr() as *const f32;
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v0 = v128_load(sp.add(i * 2) as *const v128);
+        let v1 = v128_load(sp.add(i * 2 + 4) as *const v128);
+        let sq0 = f32x4_mul(v0, v0);
+        let sq1 = f32x4_mul(v1, v1);
+        let re_sq = i32x4_shuffle::<0, 2, 4, 6>(sq0, sq1);
+        let im_sq = i32x4_shuffle::<1, 3, 5, 7>(sq0, sq1);
+        let p = f32x4_add(re_sq, im_sq);
+        let cur = v128_load(dp.add(i) as *const v128);
+        v128_store(dp.add(i) as *mut v128, f32x4_max(cur, p));
+        i += 4;
+    }
+    while i < n {
+        let c = *src.get_unchecked(i);
+        let p = c.re * c.re + c.im * c.im;
+        if p > *dp.add(i) {
+            *dp.add(i) = p;
+        }
+        i += 1;
+    }
+}
+
+#[inline]
+fn push_mono_interleaved_stereo(interleaved: &[i32], half_sf: f32, dst: &mut [f32]) {
+    let n = dst.len();
+    assert!(interleaved.len() >= n * 2);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if n >= 8 && crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: `interleaved.len() >= n * 2` and runtime `avx2` + `fma` verified.
+        unsafe {
+            push_mono_interleaved_stereo_avx2(interleaved, half_sf, dst);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if n >= 4 && crate::fft::cpu_has_neon() {
+        // SAFETY: `interleaved.len() >= n * 2` and runtime `neon` verified.
+        unsafe {
+            push_mono_interleaved_stereo_neon(interleaved, half_sf, dst);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if n >= 4 {
+        // SAFETY: `interleaved.len() >= n * 2` and `simd128` active.
+        unsafe {
+            push_mono_interleaved_stereo_wasm_simd128(interleaved, half_sf, dst);
+        }
+        return;
+    }
+    push_mono_interleaved_stereo_scalar(interleaved, half_sf, dst);
+}
+
+#[inline]
+fn push_mono_interleaved_stereo_scalar(interleaved: &[i32], half_sf: f32, dst: &mut [f32]) {
+    for (i, frame) in interleaved.as_chunks::<2>().0.iter().take(dst.len()).enumerate() {
+        dst[i] = ((frame[0] as f32) + (frame[1] as f32)) * half_sf;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn push_mono_interleaved_stereo_avx2(interleaved: &[i32], half_sf: f32, dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len();
+    assert!(interleaved.len() >= n * 2);
+    let sp = interleaved.as_ptr() as *const __m256i;
+    let dp = dst.as_mut_ptr();
+    let half_v = _mm256_set1_ps(half_sf);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v0 = _mm256_cvtepi32_ps(_mm256_loadu_si256(sp.add(i / 4)));
+        let v1 = _mm256_cvtepi32_ps(_mm256_loadu_si256(sp.add(i / 4 + 1)));
+        let h = _mm256_hadd_ps(v0, v1);
+        let sum = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(h), 0xD8));
+        _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(sum, half_v));
+        i += 8;
+    }
+    while i < n {
+        let l = *interleaved.get_unchecked(i * 2) as f32;
+        let r = *interleaved.get_unchecked(i * 2 + 1) as f32;
+        *dp.add(i) = (l + r) * half_sf;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn push_mono_interleaved_stereo_neon(interleaved: &[i32], half_sf: f32, dst: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    assert!(interleaved.len() >= n * 2);
+    let sp = interleaved.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let half_v = vdupq_n_f32(half_sf);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let pair = vld2q_s32(sp.add(i * 2));
+        let fl = vcvtq_f32_s32(pair.0);
+        let fr = vcvtq_f32_s32(pair.1);
+        vst1q_f32(dp.add(i), vmulq_f32(vaddq_f32(fl, fr), half_v));
+        i += 4;
+    }
+    while i < n {
+        let l = *sp.add(i * 2) as f32;
+        let r = *sp.add(i * 2 + 1) as f32;
+        *dp.add(i) = (l + r) * half_sf;
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn push_mono_interleaved_stereo_wasm_simd128(
+    interleaved: &[i32],
+    half_sf: f32,
+    dst: &mut [f32],
+) {
+    use core::arch::wasm32::*;
+    let n = dst.len();
+    assert!(interleaved.len() >= n * 2);
+    let sp = interleaved.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let half_v = f32x4_splat(half_sf);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v0 = f32x4_convert_i32x4(v128_load(sp.add(i * 2) as *const v128));
+        let v1 = f32x4_convert_i32x4(v128_load(sp.add(i * 2 + 4) as *const v128));
+        let l = i32x4_shuffle::<0, 2, 4, 6>(v0, v1);
+        let r = i32x4_shuffle::<1, 3, 5, 7>(v0, v1);
+        v128_store(dp.add(i) as *mut v128, f32x4_mul(f32x4_add(l, r), half_v));
+        i += 4;
+    }
+    while i < n {
+        let l = *sp.add(i * 2) as f32;
+        let r = *sp.add(i * 2 + 1) as f32;
+        *dp.add(i) = (l + r) * half_sf;
+        i += 1;
+    }
+}
+
+#[inline]
+fn push_mono_planar_stereo(ch0: &[i32], ch1: &[i32], half_sf: f32, dst: &mut [f32]) {
+    let n = dst.len();
+    assert!(ch0.len() >= n && ch1.len() >= n);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if n >= 8 && crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: `ch0.len() >= n && ch1.len() >= n` and runtime `avx2` + `fma` verified.
+        unsafe {
+            push_mono_planar_stereo_avx2(ch0, ch1, half_sf, dst);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if n >= 4 && crate::fft::cpu_has_neon() {
+        // SAFETY: `ch0.len() >= n && ch1.len() >= n` and runtime `neon` verified.
+        unsafe {
+            push_mono_planar_stereo_neon(ch0, ch1, half_sf, dst);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if n >= 4 {
+        // SAFETY: `ch0.len() >= n && ch1.len() >= n` and `simd128` active.
+        unsafe {
+            push_mono_planar_stereo_wasm_simd128(ch0, ch1, half_sf, dst);
+        }
+        return;
+    }
+    push_mono_planar_stereo_scalar(ch0, ch1, half_sf, dst);
+}
+
+#[inline]
+fn push_mono_planar_stereo_scalar(ch0: &[i32], ch1: &[i32], half_sf: f32, dst: &mut [f32]) {
+    for i in 0..dst.len() {
+        dst[i] = ((ch0[i] as f32) + (ch1[i] as f32)) * half_sf;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn push_mono_planar_stereo_avx2(ch0: &[i32], ch1: &[i32], half_sf: f32, dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len();
+    assert!(ch0.len() >= n && ch1.len() >= n);
+    let p0 = ch0.as_ptr();
+    let p1 = ch1.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let half_v = _mm256_set1_ps(half_sf);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let fl = _mm256_cvtepi32_ps(_mm256_loadu_si256(p0.add(i) as *const __m256i));
+        let fr = _mm256_cvtepi32_ps(_mm256_loadu_si256(p1.add(i) as *const __m256i));
+        _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(_mm256_add_ps(fl, fr), half_v));
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = ((*p0.add(i) as f32) + (*p1.add(i) as f32)) * half_sf;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn push_mono_planar_stereo_neon(ch0: &[i32], ch1: &[i32], half_sf: f32, dst: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    assert!(ch0.len() >= n && ch1.len() >= n);
+    let p0 = ch0.as_ptr();
+    let p1 = ch1.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let half_v = vdupq_n_f32(half_sf);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let fl = vcvtq_f32_s32(vld1q_s32(p0.add(i)));
+        let fr = vcvtq_f32_s32(vld1q_s32(p1.add(i)));
+        vst1q_f32(dp.add(i), vmulq_f32(vaddq_f32(fl, fr), half_v));
+        i += 4;
+    }
+    while i < n {
+        *dp.add(i) = ((*p0.add(i) as f32) + (*p1.add(i) as f32)) * half_sf;
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn push_mono_planar_stereo_wasm_simd128(
+    ch0: &[i32],
+    ch1: &[i32],
+    half_sf: f32,
+    dst: &mut [f32],
+) {
+    use core::arch::wasm32::*;
+    let n = dst.len();
+    assert!(ch0.len() >= n && ch1.len() >= n);
+    let p0 = ch0.as_ptr();
+    let p1 = ch1.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let half_v = f32x4_splat(half_sf);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let fl = f32x4_convert_i32x4(v128_load(p0.add(i) as *const v128));
+        let fr = f32x4_convert_i32x4(v128_load(p1.add(i) as *const v128));
+        v128_store(dp.add(i) as *mut v128, f32x4_mul(f32x4_add(fl, fr), half_v));
+        i += 4;
+    }
+    while i < n {
+        *dp.add(i) = ((*p0.add(i) as f32) + (*p1.add(i) as f32)) * half_sf;
+        i += 1;
+    }
+}
+
+#[inline]
+fn push_mono_i32_scaled(src: &[i32], sf: f32, dst: &mut [f32]) {
+    let n = dst.len().min(src.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if n >= 8 && crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: `n <= min(src.len(), dst.len())` and runtime `avx2` + `fma` verified.
+        unsafe {
+            push_mono_i32_scaled_avx2(&src[..n], sf, &mut dst[..n]);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if n >= 4 && crate::fft::cpu_has_neon() {
+        // SAFETY: `n <= min(src.len(), dst.len())` and runtime `neon` verified.
+        unsafe {
+            push_mono_i32_scaled_neon(&src[..n], sf, &mut dst[..n]);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if n >= 4 {
+        // SAFETY: `n <= min(src.len(), dst.len())` and `simd128` active.
+        unsafe {
+            push_mono_i32_scaled_wasm_simd128(&src[..n], sf, &mut dst[..n]);
+        }
+        return;
+    }
+    push_mono_i32_scaled_scalar(&src[..n], sf, &mut dst[..n]);
+}
+
+#[inline]
+fn push_mono_i32_scaled_scalar(src: &[i32], sf: f32, dst: &mut [f32]) {
+    for i in 0..dst.len() {
+        dst[i] = (src[i] as f32) * sf;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn push_mono_i32_scaled_avx2(src: &[i32], sf: f32, dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len();
+    assert!(src.len() >= n);
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let sf_v = _mm256_set1_ps(sf);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let f = _mm256_cvtepi32_ps(_mm256_loadu_si256(sp.add(i) as *const __m256i));
+        _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(f, sf_v));
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = (*sp.add(i) as f32) * sf;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn push_mono_i32_scaled_neon(src: &[i32], sf: f32, dst: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    assert!(src.len() >= n);
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let sf_v = vdupq_n_f32(sf);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let f = vcvtq_f32_s32(vld1q_s32(sp.add(i)));
+        vst1q_f32(dp.add(i), vmulq_f32(f, sf_v));
+        i += 4;
+    }
+    while i < n {
+        *dp.add(i) = (*sp.add(i) as f32) * sf;
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn push_mono_i32_scaled_wasm_simd128(src: &[i32], sf: f32, dst: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let n = dst.len();
+    assert!(src.len() >= n);
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let sf_v = f32x4_splat(sf);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let f = f32x4_convert_i32x4(v128_load(sp.add(i) as *const v128));
+        v128_store(dp.add(i) as *mut v128, f32x4_mul(f, sf_v));
+        i += 4;
+    }
+    while i < n {
+        *dp.add(i) = (*sp.add(i) as f32) * sf;
+        i += 1;
     }
 }
 
@@ -729,5 +1609,120 @@ mod tests {
             sparse_trunc.add_interleaved_i32(s, nf);
         }
         assert_eq!(sparse_trunc.finalize().grid_bytes, expected_trunc.grid_bytes);
+    }
+
+    #[test]
+    fn planar_matches_interleaved_bit_exact_across_channels_bits_and_modes() {
+        let mut seed = 0x1234_5678u32;
+        let mut next_sample = |bits: u32| -> i32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let shift = 32 - bits;
+            (seed as i32) >> shift
+        };
+
+        for &(ch, bits, total_hint) in &[
+            (1usize, 8u32, 32_768u64),
+            (2, 16, 40_000),
+            (2, 24, 0),
+            (6, 24, 24_000),
+            (8, 32, 20_000),
+        ] {
+            let n_frames = 20_000usize;
+            let mut planar_all: Vec<Vec<i32>> = vec![vec![0; n_frames]; ch];
+            let mut interleaved = vec![0i32; n_frames * ch];
+            for f in 0..n_frames {
+                for c in 0..ch {
+                    let v = next_sample(bits);
+                    planar_all[c][f] = v;
+                    interleaved[f * ch + c] = v;
+                }
+            }
+
+            let mut acc_i = FullTrackSpectrogramAccumulator::new(44100, ch, bits, 48, 32, total_hint);
+            let mut acc_p = FullTrackSpectrogramAccumulator::new(44100, ch, bits, 48, 32, total_hint);
+
+            let chunk_sizes = [0usize, 1, 3, 7, 8, 15, 17, 513, 4096];
+            let mut pos = 0usize;
+            let mut ci = 0usize;
+            while pos < n_frames {
+                let nf = chunk_sizes[ci % chunk_sizes.len()].min(n_frames - pos);
+                ci += 1;
+                acc_i.add_interleaved_i32(&interleaved[pos * ch..(pos + nf) * ch], nf);
+                let ch_slices: Vec<&[i32]> =
+                    planar_all.iter().map(|v| &v[pos..pos + nf]).collect();
+                acc_p.add_planar_i32(&ch_slices, nf, pos as u64);
+                pos += nf;
+            }
+
+            let gi = acc_i.finalize();
+            let gp = acc_p.finalize();
+            assert_eq!(
+                gi.grid_bytes, gp.grid_bytes,
+                "planar vs interleaved pixel mismatch ch={ch} bits={bits} total_hint={total_hint}"
+            );
+            assert_eq!(gi.duration_s, gp.duration_s);
+        }
+    }
+
+    #[test]
+    fn spectrogram_simd_helpers_match_scalar_on_boundary_and_unaligned_lengths() {
+        let mut seed = 0xCAFE_BABEu32;
+        let next_u32 = |s: &mut u32| -> u32 {
+            *s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            *s
+        };
+        let mut rng_f32 = || -> f32 {
+            ((next_u32(&mut seed) >> 8) as f32) / 16777216.0 - 0.5
+        };
+
+        for &len in &[0usize, 1, 3, 7, 8, 15, 17, 65] {
+            for &unalign in &[0usize, 1] {
+                let a: Vec<f32> = (0..len + unalign).map(|_| rng_f32()).collect();
+                let b: Vec<f32> = (0..len + unalign).map(|_| rng_f32()).collect();
+                let a_sl = &a[unalign..unalign + len];
+                let b_sl = &b[unalign..unalign + len];
+
+                let mut dst_simd = vec![0.0_f32; len + unalign];
+                let mut dst_scal = vec![0.0_f32; len + unalign];
+                mul_slice_into(a_sl, b_sl, &mut dst_simd[unalign..]);
+                mul_slice_into_scalar(a_sl, b_sl, &mut dst_scal[unalign..]);
+                assert_eq!(&dst_simd[unalign..], &dst_scal[unalign..]);
+
+                assert_eq!(slice_max_f32(a_sl), slice_max_f32_scalar(a_sl));
+
+                let c_buf: Vec<Complex32> = (0..len + unalign)
+                    .map(|_| Complex32::new(rng_f32(), rng_f32()))
+                    .collect();
+                let c_sl = &c_buf[unalign..unalign + len];
+                let mut p_simd = vec![0.0_f32; len + unalign];
+                let mut p_scal = vec![0.0_f32; len + unalign];
+                complex_power_set(c_sl, &mut p_simd[unalign..]);
+                complex_power_set_scalar(c_sl, &mut p_scal[unalign..]);
+                assert_eq!(&p_simd[unalign..], &p_scal[unalign..]);
+
+                complex_power_max(c_sl, &mut p_simd[unalign..]);
+                complex_power_max_scalar(c_sl, &mut p_scal[unalign..]);
+                assert_eq!(&p_simd[unalign..], &p_scal[unalign..]);
+
+                let mut i_seed = 0x1234_5678u32;
+                let mut rng_i32 = || -> i32 { (next_u32(&mut i_seed) as i32) >> 8 };
+                let i_stereo: Vec<i32> = (0..(len + unalign) * 2).map(|_| rng_i32()).collect();
+                let mut m_simd = vec![0.0_f32; len];
+                let mut m_scal = vec![0.0_f32; len];
+                push_mono_interleaved_stereo(&i_stereo[unalign * 2..], 0.125, &mut m_simd);
+                push_mono_interleaved_stereo_scalar(&i_stereo[unalign * 2..], 0.125, &mut m_scal);
+                assert_eq!(m_simd, m_scal);
+
+                let c0: Vec<i32> = (0..len + unalign).map(|_| rng_i32()).collect();
+                let c1: Vec<i32> = (0..len + unalign).map(|_| rng_i32()).collect();
+                push_mono_planar_stereo(&c0[unalign..], &c1[unalign..], 0.125, &mut m_simd);
+                push_mono_planar_stereo_scalar(&c0[unalign..], &c1[unalign..], 0.125, &mut m_scal);
+                assert_eq!(m_simd, m_scal);
+
+                push_mono_i32_scaled(&c0[unalign..], 0.25, &mut m_simd);
+                push_mono_i32_scaled_scalar(&c0[unalign..], 0.25, &mut m_scal);
+                assert_eq!(m_simd, m_scal);
+            }
+        }
     }
 }

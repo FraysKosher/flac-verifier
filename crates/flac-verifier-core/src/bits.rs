@@ -5,7 +5,12 @@
 //!
 //! Direct port of `_motor_bits.py` and the non-spectral portions of
 //! `motor_flac._BlockAnalysis`, operating directly on native signed `i32`
-//! interleaved PCM slabs in a single streaming pass with bounded memory.
+//! interleaved PCM slabs or planar per-channel slices in a single streaming pass.
+
+#![allow(clippy::needless_range_loop)]
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+use std::sync::OnceLock;
 
 use md5::{Digest, Md5};
 
@@ -14,6 +19,273 @@ use crate::model::{
     AccurateRipReport, BitDepthReport, ClipReport, ClipStats, ForensicBitsReport, LsbStatus,
     Md5Report, Md5Status,
 };
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn cpu_has_avx2() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn cpu_has_neon() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::arch::is_aarch64_feature_detected!("neon"))
+}
+
+/// Computes `max(|s| as u32)` over a single `i32` slice via runtime SIMD + scalar fallback.
+pub fn peak_abs_i32(samples: &[i32]) -> u32 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if cpu_has_avx2() && samples.len() >= 16 {
+            // SAFETY: runtime-checked `avx2`; reads strictly within `samples`.
+            return unsafe { peak_abs_i32_avx2(samples) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu_has_neon() && samples.len() >= 16 {
+            // SAFETY: runtime-checked `neon`; reads strictly within `samples`.
+            return unsafe { peak_abs_i32_neon(samples) };
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if samples.len() >= 16 {
+            return peak_abs_i32_wasm128(samples);
+        }
+    }
+    peak_abs_i32_scalar(samples)
+}
+
+/// Computes `max(|s| as u32)` across planar channel slices `[..n_frames]`.
+pub fn peak_abs_planar(channels: &[&[i32]], n_frames: usize) -> u32 {
+    let mut mx: u32 = 0;
+    for &ch in channels {
+        let len = n_frames.min(ch.len());
+        let p = peak_abs_i32(&ch[..len]);
+        if p > mx {
+            mx = p;
+        }
+    }
+    mx
+}
+
+#[inline]
+fn peak_abs_i32_scalar(samples: &[i32]) -> u32 {
+    let mut mx0 = 0u32;
+    let mut mx1 = 0u32;
+    let mut mx2 = 0u32;
+    let mut mx3 = 0u32;
+    let mut chunks = samples.chunks_exact(4);
+    for c in &mut chunks {
+        mx0 = mx0.max(c[0].unsigned_abs());
+        mx1 = mx1.max(c[1].unsigned_abs());
+        mx2 = mx2.max(c[2].unsigned_abs());
+        mx3 = mx3.max(c[3].unsigned_abs());
+    }
+    let mut mx = mx0.max(mx1).max(mx2.max(mx3));
+    for &s in chunks.remainder() {
+        mx = mx.max(s.unsigned_abs());
+    }
+    mx
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn peak_abs_i32_avx2(samples: &[i32]) -> u32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = samples.len();
+    let ptr = samples.as_ptr();
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let a0 = _mm256_abs_epi32(_mm256_loadu_si256(ptr.add(i) as *const __m256i));
+        let a1 = _mm256_abs_epi32(_mm256_loadu_si256(ptr.add(i + 8) as *const __m256i));
+        acc0 = _mm256_max_epu32(acc0, a0);
+        acc1 = _mm256_max_epu32(acc1, a1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let a0 = _mm256_abs_epi32(_mm256_loadu_si256(ptr.add(i) as *const __m256i));
+        acc0 = _mm256_max_epu32(acc0, a0);
+        i += 8;
+    }
+    acc0 = _mm256_max_epu32(acc0, acc1);
+    let hi128 = _mm256_extracti128_si256::<1>(acc0);
+    let lo128 = _mm256_castsi256_si128(acc0);
+    let mut m128 = _mm_max_epu32(lo128, hi128);
+    let shuf1 = _mm_shuffle_epi32::<0x4E>(m128);
+    m128 = _mm_max_epu32(m128, shuf1);
+    let shuf2 = _mm_shuffle_epi32::<0xB1>(m128);
+    m128 = _mm_max_epu32(m128, shuf2);
+    let mut mx = _mm_cvtsi128_si32(m128) as u32;
+    for &s in &samples[i..] {
+        mx = mx.max(s.unsigned_abs());
+    }
+    mx
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn peak_abs_i32_neon(samples: &[i32]) -> u32 {
+    use std::arch::aarch64::*;
+    let n = samples.len();
+    let ptr = samples.as_ptr();
+    let mut acc = vdupq_n_u32(0);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let a0 = vreinterpretq_u32_s32(vabsq_s32(vld1q_s32(ptr.add(i))));
+        let a1 = vreinterpretq_u32_s32(vabsq_s32(vld1q_s32(ptr.add(i + 4))));
+        acc = vmaxq_u32(acc, vmaxq_u32(a0, a1));
+        i += 8;
+    }
+    while i + 4 <= n {
+        let a0 = vreinterpretq_u32_s32(vabsq_s32(vld1q_s32(ptr.add(i))));
+        acc = vmaxq_u32(acc, a0);
+        i += 4;
+    }
+    let mut mx = vmaxvq_u32(acc);
+    for &s in &samples[i..] {
+        mx = mx.max(s.unsigned_abs());
+    }
+    mx
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn peak_abs_i32_wasm128(samples: &[i32]) -> u32 {
+    use core::arch::wasm32::*;
+    let n = samples.len();
+    let ptr = samples.as_ptr();
+    let mut acc = u32x4_splat(0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        let v = unsafe { v128_load(ptr.add(i) as *const v128) };
+        let a = i32x4_abs(v);
+        acc = u32x4_max(acc, a);
+        i += 4;
+    }
+    let mut mx = u32x4_extract_lane::<0>(acc)
+        .max(u32x4_extract_lane::<1>(acc))
+        .max(u32x4_extract_lane::<2>(acc).max(u32x4_extract_lane::<3>(acc)));
+    for &s in &samples[i..] {
+        mx = mx.max(s.unsigned_abs());
+    }
+    mx
+}
+
+#[inline]
+fn block_or_abs_i32(samples: &[i32]) -> u32 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if cpu_has_avx2() && samples.len() >= 16 {
+            // SAFETY: runtime-checked `avx2`; reads strictly within `samples`.
+            return unsafe { block_or_abs_i32_avx2(samples) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu_has_neon() && samples.len() >= 8 {
+            // SAFETY: runtime-checked `neon`; reads strictly within `samples`.
+            return unsafe { block_or_abs_i32_neon(samples) };
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if samples.len() >= 8 {
+            return block_or_abs_i32_wasm128(samples);
+        }
+    }
+    block_or_abs_i32_scalar(samples)
+}
+
+#[inline]
+fn block_or_abs_i32_scalar(samples: &[i32]) -> u32 {
+    let mut acc = 0u32;
+    for &s in samples {
+        acc |= s.unsigned_abs();
+    }
+    acc
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn block_or_abs_i32_avx2(samples: &[i32]) -> u32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = samples.len();
+    let ptr = samples.as_ptr();
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let a0 = _mm256_abs_epi32(_mm256_loadu_si256(ptr.add(i) as *const __m256i));
+        let a1 = _mm256_abs_epi32(_mm256_loadu_si256(ptr.add(i + 8) as *const __m256i));
+        acc0 = _mm256_or_si256(acc0, a0);
+        acc1 = _mm256_or_si256(acc1, a1);
+        i += 16;
+    }
+    acc0 = _mm256_or_si256(acc0, acc1);
+    let hi128 = _mm256_extracti128_si256::<1>(acc0);
+    let lo128 = _mm256_castsi256_si128(acc0);
+    let mut m128 = _mm_or_si128(lo128, hi128);
+    m128 = _mm_or_si128(m128, _mm_shuffle_epi32::<0x4E>(m128));
+    m128 = _mm_or_si128(m128, _mm_shuffle_epi32::<0xB1>(m128));
+    let mut acc = _mm_cvtsi128_si32(m128) as u32;
+    acc |= block_or_abs_i32_scalar(&samples[i..]);
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn block_or_abs_i32_neon(samples: &[i32]) -> u32 {
+    use std::arch::aarch64::*;
+    let n = samples.len();
+    let ptr = samples.as_ptr();
+    let mut acc = vdupq_n_u32(0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let a = vreinterpretq_u32_s32(vabsq_s32(vld1q_s32(ptr.add(i))));
+        acc = vorrq_u32(acc, a);
+        i += 4;
+    }
+    let mut arr = [0u32; 4];
+    vst1q_u32(arr.as_mut_ptr(), acc);
+    let mut res = arr[0] | arr[1] | arr[2] | arr[3];
+    res |= block_or_abs_i32_scalar(&samples[i..]);
+    res
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn block_or_abs_i32_wasm128(samples: &[i32]) -> u32 {
+    use core::arch::wasm32::*;
+    let n = samples.len();
+    let ptr = samples.as_ptr();
+    let mut acc = u32x4_splat(0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        let a = i32x4_abs(unsafe { v128_load(ptr.add(i) as *const v128) });
+        acc = v128_or(acc, a);
+        i += 4;
+    }
+    let mut res = u32x4_extract_lane::<0>(acc)
+        | u32x4_extract_lane::<1>(acc)
+        | u32x4_extract_lane::<2>(acc)
+        | u32x4_extract_lane::<3>(acc);
+    res |= block_or_abs_i32_scalar(&samples[i..]);
+    res
+}
 
 pub const FRAMES_BY_BLOCK: usize = 1 << 18; // 262,144 frames (~6 s at 44.1 kHz)
 pub const MAX_SAMPLES_BITS: u64 = 1 << 20;  // 1,048,576 frames sampled for LSB test
@@ -89,40 +361,41 @@ impl Md5Accumulator {
         let (Some(hasher), Some(width)) = (self.hasher.as_mut(), self.width) else {
             return;
         };
+        if samples.is_empty() {
+            return;
+        }
+        if width == 4 && cfg!(target_endian = "little") {
+            // SAFETY: `i32` has no padding bytes and on little-endian targets its
+            // in-memory representation is identical to 4-byte LE PCM.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(samples.as_ptr() as *const u8, samples.len() * 4)
+            };
+            hasher.update(bytes);
+            return;
+        }
         // L1-cache-resident packing buffer (4,096 samples = 4..16 KiB) avoids
         // multi-MB heap scratch allocation and keeps MD5 input hot in L1 cache.
         const CHUNK_SAMPLES: usize = 4096;
-        let mut buf = [0u8; CHUNK_SAMPLES * 4];
+        let mut buf = [0u8; CHUNK_SAMPLES * 4 + 16];
         match width {
             1 => {
                 for chunk in samples.chunks(CHUNK_SAMPLES) {
-                    for (dst, &s) in buf[..chunk.len()].iter_mut().zip(chunk.iter()) {
-                        *dst = (s as i8) as u8;
-                    }
+                    pack_i32_to_le8(chunk, &mut buf[..chunk.len()]);
                     hasher.update(&buf[..chunk.len()]);
                 }
             }
             2 => {
                 for chunk in samples.chunks(CHUNK_SAMPLES) {
-                    let out = &mut buf[..chunk.len() * 2];
-                    for (dst, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(chunk.iter()) {
-                        let b = (s as i16).to_le_bytes();
-                        dst[0] = b[0];
-                        dst[1] = b[1];
-                    }
-                    hasher.update(out);
+                    let out_len = chunk.len() * 2;
+                    pack_i32_to_le16(chunk, &mut buf[..out_len + 16]);
+                    hasher.update(&buf[..out_len]);
                 }
             }
             3 => {
                 for chunk in samples.chunks(CHUNK_SAMPLES) {
-                    let out = &mut buf[..chunk.len() * 3];
-                    for (dst, &s) in out.as_chunks_mut::<3>().0.iter_mut().zip(chunk.iter()) {
-                        let b = s.to_le_bytes();
-                        dst[0] = b[0];
-                        dst[1] = b[1];
-                        dst[2] = b[2];
-                    }
-                    hasher.update(out);
+                    let out_len = chunk.len() * 3;
+                    pack_i32_to_le24(chunk, &mut buf[..out_len + 16]);
+                    hasher.update(&buf[..out_len]);
                 }
             }
             4 => {
@@ -139,6 +412,145 @@ impl Md5Accumulator {
                 }
             }
             _ => unreachable!(),
+        }
+    }
+
+    /// Packs planar per-channel `i32` slices in exact interleaved `[ch0[i], ch1[i], ...]`
+    /// little-endian PCM byte order into the MD5 hasher without intermediate slab copies.
+    pub fn update_planar(&mut self, channels: &[&[i32]], n_frames: usize) {
+        let (Some(hasher), Some(width)) = (self.hasher.as_mut(), self.width) else {
+            return;
+        };
+        let n_ch = channels.len();
+        if n_frames == 0 || n_ch == 0 {
+            return;
+        }
+        for &ch in channels {
+            assert!(ch.len() >= n_frames, "Md5Accumulator::update_planar channel shorter than n_frames");
+        }
+
+        if n_ch == 1 {
+            self.add_interleaved_i32(&channels[0][..n_frames]);
+            return;
+        }
+
+        const CHUNK_FRAMES: usize = 4096;
+        if n_ch == 2 {
+            let l_all = &channels[0][..n_frames];
+            let r_all = &channels[1][..n_frames];
+            let mut buf = [0u8; CHUNK_FRAMES * 8 + 32];
+            match width {
+                1 => {
+                    let mut off = 0usize;
+                    while off < n_frames {
+                        let take = (n_frames - off).min(CHUNK_FRAMES);
+                        let out_len = take * 2;
+                        pack_stereo_i32_to_le8(
+                            &l_all[off..off + take],
+                            &r_all[off..off + take],
+                            &mut buf[..out_len + 16],
+                        );
+                        hasher.update(&buf[..out_len]);
+                        off += take;
+                    }
+                }
+                2 => {
+                    let mut off = 0usize;
+                    while off < n_frames {
+                        let take = (n_frames - off).min(CHUNK_FRAMES);
+                        let out_len = take * 4;
+                        pack_stereo_i32_to_le16(
+                            &l_all[off..off + take],
+                            &r_all[off..off + take],
+                            &mut buf[..out_len + 16],
+                        );
+                        hasher.update(&buf[..out_len]);
+                        off += take;
+                    }
+                }
+                3 => {
+                    let mut off = 0usize;
+                    while off < n_frames {
+                        let take = (n_frames - off).min(CHUNK_FRAMES);
+                        let out_len = take * 6;
+                        pack_stereo_i32_to_le24(
+                            &l_all[off..off + take],
+                            &r_all[off..off + take],
+                            &mut buf[..out_len + 16],
+                        );
+                        hasher.update(&buf[..out_len]);
+                        off += take;
+                    }
+                }
+                4 => {
+                    let mut off = 0usize;
+                    while off < n_frames {
+                        let take = (n_frames - off).min(CHUNK_FRAMES);
+                        let out_len = take * 8;
+                        pack_stereo_i32_to_le32(
+                            &l_all[off..off + take],
+                            &r_all[off..off + take],
+                            &mut buf[..out_len + 32],
+                        );
+                        hasher.update(&buf[..out_len]);
+                        off += take;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
+
+        // General multi-channel (>2 channels): pack in L1-resident frame chunks.
+        let chunk_frames = (16384 / (n_ch * width)).max(1);
+        let mut buf = vec![0u8; chunk_frames * n_ch * width];
+        let mut off = 0usize;
+        while off < n_frames {
+            let take = (n_frames - off).min(chunk_frames);
+            let mut pos = 0usize;
+            match width {
+                1 => {
+                    for i in off..off + take {
+                        for ch in channels {
+                            buf[pos] = (ch[i] as i8) as u8;
+                            pos += 1;
+                        }
+                    }
+                }
+                2 => {
+                    for i in off..off + take {
+                        for ch in channels {
+                            let b = (ch[i] as i16).to_le_bytes();
+                            buf[pos] = b[0];
+                            buf[pos + 1] = b[1];
+                            pos += 2;
+                        }
+                    }
+                }
+                3 => {
+                    for i in off..off + take {
+                        for ch in channels {
+                            let b = ch[i].to_le_bytes();
+                            buf[pos] = b[0];
+                            buf[pos + 1] = b[1];
+                            buf[pos + 2] = b[2];
+                            pos += 3;
+                        }
+                    }
+                }
+                4 => {
+                    for i in off..off + take {
+                        for ch in channels {
+                            let b = ch[i].to_le_bytes();
+                            buf[pos..pos + 4].copy_from_slice(&b);
+                            pos += 4;
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            hasher.update(&buf[..pos]);
+            off += take;
         }
     }
 
@@ -177,6 +589,597 @@ impl Md5Accumulator {
             detail: None,
         }
     }
+}
+
+// ─── SIMD LITTLE-ENDIAN PCM PACKING HELPERS ──────────────────────────────────
+
+#[inline]
+fn pack_i32_to_le8(src: &[i32], dst: &mut [u8]) {
+    for (d, &s) in dst[..src.len()].iter_mut().zip(src.iter()) {
+        *d = (s as i8) as u8;
+    }
+}
+
+#[inline]
+fn pack_stereo_i32_to_le8(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    let n = l.len();
+    for i in 0..n {
+        dst[i * 2] = (l[i] as i8) as u8;
+        dst[i * 2 + 1] = (r[i] as i8) as u8;
+    }
+}
+
+#[inline]
+fn pack_i32_to_le16(src: &[i32], dst: &mut [u8]) {
+    assert!(dst.len() >= src.len() * 2 + 16);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if cpu_has_avx2() && src.len() >= 16 {
+            // SAFETY: runtime-checked `avx2`, `dst` slack verified above.
+            unsafe {
+                pack_i32_to_le16_avx2(src, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu_has_neon() && src.len() >= 16 {
+            // SAFETY: runtime-checked `neon`, `dst` slack verified above.
+            unsafe {
+                pack_i32_to_le16_neon(src, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if src.len() >= 16 {
+            pack_i32_to_le16_wasm128(src, dst);
+            return;
+        }
+    }
+    pack_i32_to_le16_scalar(src, dst);
+}
+
+#[inline]
+fn pack_i32_to_le16_scalar(src: &[i32], dst: &mut [u8]) {
+    for (i, &s) in src.iter().enumerate() {
+        let b = (s as i16).to_le_bytes();
+        dst[i * 2] = b[0];
+        dst[i * 2 + 1] = b[1];
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_i32_to_le16_avx2(src: &[i32], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = src.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let shuf = _mm256_setr_epi8(
+        0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1,
+        0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1,
+    );
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v = _mm256_loadu_si256(sp.add(i) as *const __m256i);
+        let p = _mm256_shuffle_epi8(v, shuf);
+        let c = _mm256_permute4x64_epi64::<0x08>(p);
+        _mm_storeu_si128(dp.add(i * 2) as *mut __m128i, _mm256_castsi256_si128(c));
+        i += 8;
+    }
+    pack_i32_to_le16_scalar(&src[i..], &mut dst[i * 2..]);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pack_i32_to_le16_neon(src: &[i32], dst: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let n = src.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let a = vmovn_s32(vld1q_s32(sp.add(i)));
+        let b = vmovn_s32(vld1q_s32(sp.add(i + 4)));
+        vst1q_s16(dp.add(i * 2) as *mut i16, vcombine_s16(a, b));
+        i += 8;
+    }
+    pack_i32_to_le16_scalar(&src[i..], &mut dst[i * 2..]);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn pack_i32_to_le16_wasm128(src: &[i32], dst: &mut [u8]) {
+    use core::arch::wasm32::*;
+    let n = src.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, `dst` has `n * 2 + 16` capacity.
+        unsafe {
+            let a = v128_load(sp.add(i) as *const v128);
+            let b = v128_load(sp.add(i + 4) as *const v128);
+            let packed = i16x8_shuffle::<0, 2, 4, 6, 8, 10, 12, 14>(a, b);
+            v128_store(dp.add(i * 2) as *mut v128, packed);
+        }
+        i += 8;
+    }
+    pack_i32_to_le16_scalar(&src[i..], &mut dst[i * 2..]);
+}
+
+#[inline]
+fn pack_i32_to_le24(src: &[i32], dst: &mut [u8]) {
+    assert!(dst.len() >= src.len() * 3 + 16);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if cpu_has_avx2() && src.len() >= 16 {
+            // SAFETY: runtime-checked `avx2`, `dst` slack verified above.
+            unsafe {
+                pack_i32_to_le24_avx2(src, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu_has_neon() && src.len() >= 16 {
+            // SAFETY: runtime-checked `neon`, `dst` slack verified above.
+            unsafe {
+                pack_i32_to_le24_neon(src, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if src.len() >= 16 {
+            pack_i32_to_le24_wasm128(src, dst);
+            return;
+        }
+    }
+    pack_i32_to_le24_scalar(src, dst);
+}
+
+#[inline]
+fn pack_i32_to_le24_scalar(src: &[i32], dst: &mut [u8]) {
+    for (i, &s) in src.iter().enumerate() {
+        let b = s.to_le_bytes();
+        dst[i * 3] = b[0];
+        dst[i * 3 + 1] = b[1];
+        dst[i * 3 + 2] = b[2];
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_i32_to_le24_avx2(src: &[i32], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = src.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mask = _mm256_setr_epi8(
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+    );
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v = _mm256_loadu_si256(sp.add(i) as *const __m256i);
+        let p = _mm256_shuffle_epi8(v, mask);
+        let off = i * 3;
+        _mm_storeu_si128(dp.add(off) as *mut __m128i, _mm256_castsi256_si128(p));
+        _mm_storeu_si128(dp.add(off + 12) as *mut __m128i, _mm256_extracti128_si256::<1>(p));
+        i += 8;
+    }
+    pack_i32_to_le24_scalar(&src[i..], &mut dst[i * 3..]);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pack_i32_to_le24_neon(src: &[i32], dst: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let n = src.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mask_arr: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255];
+    let mask = vld1q_u8(mask_arr.as_ptr());
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v = vreinterpretq_u8_s32(vld1q_s32(sp.add(i)));
+        let p = vqtbl1q_u8(v, mask);
+        vst1q_u8(dp.add(i * 3), p);
+        i += 4;
+    }
+    pack_i32_to_le24_scalar(&src[i..], &mut dst[i * 3..]);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn pack_i32_to_le24_wasm128(src: &[i32], dst: &mut [u8]) {
+    use core::arch::wasm32::*;
+    let n = src.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mask = u8x16(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`, `dst` has `n * 3 + 16` capacity.
+        unsafe {
+            let v = v128_load(sp.add(i) as *const v128);
+            let p = i8x16_swizzle(v, mask);
+            v128_store(dp.add(i * 3) as *mut v128, p);
+        }
+        i += 4;
+    }
+    pack_i32_to_le24_scalar(&src[i..], &mut dst[i * 3..]);
+}
+
+#[inline]
+fn pack_stereo_i32_to_le16(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    let n = l.len();
+    assert!(r.len() >= n && dst.len() >= n * 4 + 16);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if cpu_has_avx2() && n >= 16 {
+            // SAFETY: runtime-checked `avx2`, slice lengths verified above.
+            unsafe {
+                pack_stereo_i32_to_le16_avx2(l, r, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu_has_neon() && n >= 8 {
+            // SAFETY: runtime-checked `neon`, slice lengths verified above.
+            unsafe {
+                pack_stereo_i32_to_le16_neon(l, r, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if n >= 8 {
+            pack_stereo_i32_to_le16_wasm128(l, r, dst);
+            return;
+        }
+    }
+    pack_stereo_i32_to_le16_scalar(l, r, dst);
+}
+
+#[inline]
+fn pack_stereo_i32_to_le16_scalar(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    for i in 0..l.len() {
+        let lb = (l[i] as i16).to_le_bytes();
+        let rb = (r[i] as i16).to_le_bytes();
+        let off = i * 4;
+        dst[off] = lb[0];
+        dst[off + 1] = lb[1];
+        dst[off + 2] = rb[0];
+        dst[off + 3] = rb[1];
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_stereo_i32_to_le16_avx2(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = l.len();
+    let lp = l.as_ptr();
+    let rp = r.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let lv = _mm256_loadu_si256(lp.add(i) as *const __m256i);
+        let rv = _mm256_slli_epi32::<16>(_mm256_loadu_si256(rp.add(i) as *const __m256i));
+        let packed = _mm256_blend_epi16::<0xAA>(lv, rv);
+        _mm256_storeu_si256(dp.add(i * 4) as *mut __m256i, packed);
+        i += 8;
+    }
+    pack_stereo_i32_to_le16_scalar(&l[i..], &r[i..], &mut dst[i * 4..]);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pack_stereo_i32_to_le16_neon(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let n = l.len();
+    let lp = l.as_ptr();
+    let rp = r.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mask = vdupq_n_u32(0xFFFF);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let lv = vandq_u32(vreinterpretq_u32_s32(vld1q_s32(lp.add(i))), mask);
+        let rv = vshlq_n_u32::<16>(vreinterpretq_u32_s32(vld1q_s32(rp.add(i))));
+        vst1q_u32(dp.add(i * 4) as *mut u32, vorrq_u32(lv, rv));
+        i += 4;
+    }
+    pack_stereo_i32_to_le16_scalar(&l[i..], &r[i..], &mut dst[i * 4..]);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn pack_stereo_i32_to_le16_wasm128(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    use core::arch::wasm32::*;
+    let n = l.len();
+    let lp = l.as_ptr();
+    let rp = r.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mask = u32x4_splat(0xFFFF);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`, `dst` has `n * 4 + 16` capacity.
+        unsafe {
+            let lv = v128_and(v128_load(lp.add(i) as *const v128), mask);
+            let rv = i32x4_shl(v128_load(rp.add(i) as *const v128), 16);
+            v128_store(dp.add(i * 4) as *mut v128, v128_or(lv, rv));
+        }
+        i += 4;
+    }
+    pack_stereo_i32_to_le16_scalar(&l[i..], &r[i..], &mut dst[i * 4..]);
+}
+
+#[inline]
+fn pack_stereo_i32_to_le24(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    let n = l.len();
+    assert!(r.len() >= n && dst.len() >= n * 6 + 16);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if cpu_has_avx2() && n >= 16 {
+            // SAFETY: runtime-checked `avx2`, slice lengths verified above.
+            unsafe {
+                pack_stereo_i32_to_le24_avx2(l, r, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu_has_neon() && n >= 8 {
+            // SAFETY: runtime-checked `neon`, slice lengths verified above.
+            unsafe {
+                pack_stereo_i32_to_le24_neon(l, r, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if n >= 8 {
+            pack_stereo_i32_to_le24_wasm128(l, r, dst);
+            return;
+        }
+    }
+    pack_stereo_i32_to_le24_scalar(l, r, dst);
+}
+
+#[inline]
+fn pack_stereo_i32_to_le24_scalar(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    for i in 0..l.len() {
+        let lb = l[i].to_le_bytes();
+        let rb = r[i].to_le_bytes();
+        let off = i * 6;
+        dst[off] = lb[0];
+        dst[off + 1] = lb[1];
+        dst[off + 2] = lb[2];
+        dst[off + 3] = rb[0];
+        dst[off + 4] = rb[1];
+        dst[off + 5] = rb[2];
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_stereo_i32_to_le24_avx2(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = l.len();
+    let lp = l.as_ptr();
+    let rp = r.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mask = _mm256_setr_epi8(
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+    );
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let lv = _mm256_loadu_si256(lp.add(i) as *const __m256i);
+        let rv = _mm256_loadu_si256(rp.add(i) as *const __m256i);
+        let lo = _mm256_shuffle_epi8(_mm256_unpacklo_epi32(lv, rv), mask);
+        let hi = _mm256_shuffle_epi8(_mm256_unpackhi_epi32(lv, rv), mask);
+        let off = i * 6;
+        _mm_storeu_si128(dp.add(off) as *mut __m128i, _mm256_castsi256_si128(lo));
+        _mm_storeu_si128(dp.add(off + 12) as *mut __m128i, _mm256_castsi256_si128(hi));
+        _mm_storeu_si128(dp.add(off + 24) as *mut __m128i, _mm256_extracti128_si256::<1>(lo));
+        _mm_storeu_si128(dp.add(off + 36) as *mut __m128i, _mm256_extracti128_si256::<1>(hi));
+        i += 8;
+    }
+    pack_stereo_i32_to_le24_scalar(&l[i..], &r[i..], &mut dst[i * 6..]);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pack_stereo_i32_to_le24_neon(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let n = l.len();
+    let lp = l.as_ptr();
+    let rp = r.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mask_arr: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255];
+    let mask = vld1q_u8(mask_arr.as_ptr());
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let lv = vld1q_s32(lp.add(i));
+        let rv = vld1q_s32(rp.add(i));
+        let lo = vreinterpretq_u8_s32(vzip1q_s32(lv, rv));
+        let hi = vreinterpretq_u8_s32(vzip2q_s32(lv, rv));
+        let off = i * 6;
+        vst1q_u8(dp.add(off), vqtbl1q_u8(lo, mask));
+        vst1q_u8(dp.add(off + 12), vqtbl1q_u8(hi, mask));
+        i += 4;
+    }
+    pack_stereo_i32_to_le24_scalar(&l[i..], &r[i..], &mut dst[i * 6..]);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn pack_stereo_i32_to_le24_wasm128(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    use core::arch::wasm32::*;
+    let n = l.len();
+    let lp = l.as_ptr();
+    let rp = r.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mask = u8x16(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`, `dst` has `n * 6 + 16` capacity.
+        unsafe {
+            let lv = v128_load(lp.add(i) as *const v128);
+            let rv = v128_load(rp.add(i) as *const v128);
+            let lo = i32x4_shuffle::<0, 4, 1, 5>(lv, rv);
+            let hi = i32x4_shuffle::<2, 6, 3, 7>(lv, rv);
+            let off = i * 6;
+            v128_store(dp.add(off) as *mut v128, i8x16_swizzle(lo, mask));
+            v128_store(dp.add(off + 12) as *mut v128, i8x16_swizzle(hi, mask));
+        }
+        i += 4;
+    }
+    pack_stereo_i32_to_le24_scalar(&l[i..], &r[i..], &mut dst[i * 6..]);
+}
+
+#[inline]
+fn pack_stereo_i32_to_le32(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    let n = l.len();
+    assert!(r.len() >= n && dst.len() >= n * 8 + 32);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if cpu_has_avx2() && n >= 16 {
+            // SAFETY: runtime-checked `avx2`, slice lengths verified above.
+            unsafe {
+                pack_stereo_i32_to_le32_avx2(l, r, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu_has_neon() && n >= 8 {
+            // SAFETY: runtime-checked `neon`, slice lengths verified above.
+            unsafe {
+                pack_stereo_i32_to_le32_neon(l, r, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if n >= 8 {
+            pack_stereo_i32_to_le32_wasm128(l, r, dst);
+            return;
+        }
+    }
+    pack_stereo_i32_to_le32_scalar(l, r, dst);
+}
+
+#[inline]
+fn pack_stereo_i32_to_le32_scalar(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    for i in 0..l.len() {
+        let lb = l[i].to_le_bytes();
+        let rb = r[i].to_le_bytes();
+        let off = i * 8;
+        dst[off..off + 4].copy_from_slice(&lb);
+        dst[off + 4..off + 8].copy_from_slice(&rb);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_stereo_i32_to_le32_avx2(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = l.len();
+    let lp = l.as_ptr();
+    let rp = r.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let lv = _mm256_loadu_si256(lp.add(i) as *const __m256i);
+        let rv = _mm256_loadu_si256(rp.add(i) as *const __m256i);
+        let lo = _mm256_unpacklo_epi32(lv, rv);
+        let hi = _mm256_unpackhi_epi32(lv, rv);
+        let o0 = _mm256_permute2x128_si256::<0x20>(lo, hi);
+        let o1 = _mm256_permute2x128_si256::<0x31>(lo, hi);
+        let off = i * 8;
+        _mm256_storeu_si256(dp.add(off) as *mut __m256i, o0);
+        _mm256_storeu_si256(dp.add(off + 32) as *mut __m256i, o1);
+        i += 8;
+    }
+    pack_stereo_i32_to_le32_scalar(&l[i..], &r[i..], &mut dst[i * 8..]);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pack_stereo_i32_to_le32_neon(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let n = l.len();
+    let lp = l.as_ptr();
+    let rp = r.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let lv = vld1q_s32(lp.add(i));
+        let rv = vld1q_s32(rp.add(i));
+        let o0 = vzip1q_s32(lv, rv);
+        let o1 = vzip2q_s32(lv, rv);
+        let off = i * 8;
+        vst1q_s32(dp.add(off) as *mut i32, o0);
+        vst1q_s32(dp.add(off + 16) as *mut i32, o1);
+        i += 4;
+    }
+    pack_stereo_i32_to_le32_scalar(&l[i..], &r[i..], &mut dst[i * 8..]);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn pack_stereo_i32_to_le32_wasm128(l: &[i32], r: &[i32], dst: &mut [u8]) {
+    use core::arch::wasm32::*;
+    let n = l.len();
+    let lp = l.as_ptr();
+    let rp = r.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`, `dst` has `n * 8 + 32` capacity.
+        unsafe {
+            let lv = v128_load(lp.add(i) as *const v128);
+            let rv = v128_load(rp.add(i) as *const v128);
+            let o0 = i32x4_shuffle::<0, 4, 1, 5>(lv, rv);
+            let o1 = i32x4_shuffle::<2, 6, 3, 7>(lv, rv);
+            let off = i * 8;
+            v128_store(dp.add(off) as *mut v128, o0);
+            v128_store(dp.add(off + 16) as *mut v128, o1);
+        }
+        i += 4;
+    }
+    pack_stereo_i32_to_le32_scalar(&l[i..], &r[i..], &mut dst[i * 8..]);
 }
 
 // ─── ACCURATERIP v1/v2 ACCUMULATOR ───────────────────────────────────────────
@@ -288,6 +1291,79 @@ impl AccurateRipAccumulator {
         }
     }
 
+    /// Accumulates AccurateRip v1/v2 checksums directly from planar stereo slices
+    /// with bit-exact parity to `add_interleaved_i32`.
+    pub fn update_planar(&mut self, channels: &[&[i32]], n_frames: usize) {
+        if !self.applies || n_frames == 0 || channels.len() < 2 {
+            return;
+        }
+        let left = &channels[0][..n_frames];
+        let right = &channels[1][..n_frames];
+        let mut idx = self.frames + 1;
+        let mut v1 = self.v1;
+        let mut v2 = self.v2;
+
+        let head_rem = ACCURATERIP_FIRST_SKIP.saturating_sub(self.frames) as usize;
+        let head_n = head_rem.min(n_frames);
+        if head_n > 0 {
+            let mut v1_h = self.v1_head;
+            let mut v2_h = self.v2_head;
+            for i in 0..head_n {
+                let l = (left[i] as i16) as u16;
+                let r = (right[i] as i16) as u16;
+                let u: u32 = (l as u32) | ((r as u32) << 16);
+                let prod = (u as u64).wrapping_mul(idx);
+                let lo = prod as u32;
+                let hi = (prod >> 32) as u32;
+                v1 = v1.wrapping_add(lo);
+                v2 = v2.wrapping_add(lo).wrapping_add(hi);
+                v1_h = v1_h.wrapping_add(lo);
+                v2_h = v2_h.wrapping_add(lo).wrapping_add(hi);
+                idx += 1;
+            }
+            self.v1_head = v1_h;
+            self.v2_head = v2_h;
+        }
+
+        if head_n < n_frames {
+            let (d_v1, d_v2) = ar_accum_planar_body(&left[head_n..], &right[head_n..], idx);
+            v1 = v1.wrapping_add(d_v1);
+            v2 = v2.wrapping_add(d_v2);
+        }
+
+        self.v1 = v1;
+        self.v2 = v2;
+        self.frames += n_frames as u64;
+
+        if n_frames >= ACCURATERIP_LAST_SKIP {
+            let start = n_frames - ACCURATERIP_LAST_SKIP;
+            for (dst, (&lv, &rv)) in self
+                .tail
+                .iter_mut()
+                .zip(left[start..].iter().zip(right[start..].iter()))
+            {
+                let l = (lv as i16) as u16;
+                let r = (rv as i16) as u16;
+                *dst = (l as u32) | ((r as u32) << 16);
+            }
+            self.tail_pos = 0;
+            self.tail_len = ACCURATERIP_LAST_SKIP;
+        } else {
+            for (&lv, &rv) in left.iter().zip(right.iter()) {
+                let l = (lv as i16) as u16;
+                let r = (rv as i16) as u16;
+                self.tail[self.tail_pos] = (l as u32) | ((r as u32) << 16);
+                self.tail_pos += 1;
+                if self.tail_pos == ACCURATERIP_LAST_SKIP {
+                    self.tail_pos = 0;
+                }
+                if self.tail_len < ACCURATERIP_LAST_SKIP {
+                    self.tail_len += 1;
+                }
+            }
+        }
+    }
+
     pub fn finalize(&self) -> AccurateRipReport {
         if !self.applies {
             return AccurateRipReport {
@@ -338,6 +1414,226 @@ impl AccurateRipAccumulator {
             v2_last: Some(format!("{v2_last:08X}")),
         }
     }
+}
+
+#[inline]
+fn ar_accum_planar_body(left: &[i32], right: &[i32], start_idx: u64) -> (u32, u32) {
+    let n = left.len().min(right.len());
+    if start_idx.saturating_add(n as u64) <= (u32::MAX as u64) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if cpu_has_avx2() && n >= 16 {
+                // SAFETY: runtime-checked `avx2`, `n <= left.len().min(right.len())`,
+                // and `start_idx + n <= u32::MAX`.
+                return unsafe { ar_accum_planar_avx2(left, right, start_idx) };
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if cpu_has_neon() && n >= 8 {
+                // SAFETY: runtime-checked `neon`, `n <= left.len().min(right.len())`,
+                // and `start_idx + n <= u32::MAX`.
+                return unsafe { ar_accum_planar_neon(left, right, start_idx) };
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            if n >= 8 {
+                return ar_accum_planar_wasm128(left, right, start_idx);
+            }
+        }
+    }
+    ar_accum_planar_scalar(left, right, start_idx)
+}
+
+#[inline]
+fn ar_accum_planar_scalar(left: &[i32], right: &[i32], start_idx: u64) -> (u32, u32) {
+    let n = left.len().min(right.len());
+    let mut v1: u32 = 0;
+    let mut v2: u32 = 0;
+    for (i, (&lv, &rv)) in left[..n].iter().zip(right[..n].iter()).enumerate() {
+        let idx = start_idx + (i as u64);
+        let l = (lv as i16) as u16;
+        let r = (rv as i16) as u16;
+        let u: u32 = (l as u32) | ((r as u32) << 16);
+        let prod = (u as u64).wrapping_mul(idx);
+        let lo = prod as u32;
+        let hi = (prod >> 32) as u32;
+        v1 = v1.wrapping_add(lo);
+        v2 = v2.wrapping_add(lo).wrapping_add(hi);
+    }
+    (v1, v2)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn ar_accum_planar_avx2(left: &[i32], right: &[i32], start_idx: u64) -> (u32, u32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = left.len().min(right.len());
+    let lp = left.as_ptr();
+    let rp = right.as_ptr();
+
+    let mut idx_even = _mm256_setr_epi64x(
+        start_idx as i64,
+        (start_idx + 2) as i64,
+        (start_idx + 4) as i64,
+        (start_idx + 6) as i64,
+    );
+    let mut idx_odd = _mm256_add_epi64(idx_even, _mm256_set1_epi64x(1));
+    let step8 = _mm256_set1_epi64x(8);
+
+    let mut lo_sum = _mm256_setzero_si256();
+    let mut hi_sum = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let lv = _mm256_loadu_si256(lp.add(i) as *const __m256i);
+        let rv = _mm256_slli_epi32::<16>(_mm256_loadu_si256(rp.add(i) as *const __m256i));
+        let u = _mm256_blend_epi16::<0xAA>(lv, rv);
+        let u_odd = _mm256_srli_epi64::<32>(u);
+
+        let pe = _mm256_mul_epu32(u, idx_even);
+        let po = _mm256_mul_epu32(u_odd, idx_odd);
+
+        lo_sum = _mm256_add_epi32(lo_sum, pe);
+        lo_sum = _mm256_add_epi32(lo_sum, po);
+        hi_sum = _mm256_add_epi32(hi_sum, _mm256_srli_epi64::<32>(pe));
+        hi_sum = _mm256_add_epi32(hi_sum, _mm256_srli_epi64::<32>(po));
+
+        idx_even = _mm256_add_epi64(idx_even, step8);
+        idx_odd = _mm256_add_epi64(idx_odd, step8);
+        i += 8;
+    }
+
+    let mut lo_arr = [0u32; 8];
+    let mut hi_arr = [0u32; 8];
+    _mm256_storeu_si256(lo_arr.as_mut_ptr() as *mut __m256i, lo_sum);
+    _mm256_storeu_si256(hi_arr.as_mut_ptr() as *mut __m256i, hi_sum);
+    let d_lo = lo_arr[0]
+        .wrapping_add(lo_arr[2])
+        .wrapping_add(lo_arr[4])
+        .wrapping_add(lo_arr[6]);
+    let d_hi = hi_arr[0]
+        .wrapping_add(hi_arr[2])
+        .wrapping_add(hi_arr[4])
+        .wrapping_add(hi_arr[6]);
+    let (t_v1, t_v2) = ar_accum_planar_scalar(&left[i..n], &right[i..n], start_idx + i as u64);
+    (
+        d_lo.wrapping_add(t_v1),
+        d_lo.wrapping_add(d_hi).wrapping_add(t_v2),
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn ar_accum_planar_neon(left: &[i32], right: &[i32], start_idx: u64) -> (u32, u32) {
+    use std::arch::aarch64::*;
+
+    let n = left.len().min(right.len());
+    let lp = left.as_ptr();
+    let rp = right.as_ptr();
+    let mask = vdupq_n_u32(0xFFFF);
+
+    let idx_init: [u32; 4] = [
+        start_idx as u32,
+        (start_idx + 1) as u32,
+        (start_idx + 2) as u32,
+        (start_idx + 3) as u32,
+    ];
+    let mut idx_v = vld1q_u32(idx_init.as_ptr());
+    let step4 = vdupq_n_u32(4);
+
+    let mut lo_sum = vdupq_n_u32(0);
+    let mut hi_sum = vdupq_n_u32(0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let lv = vandq_u32(vreinterpretq_u32_s32(vld1q_s32(lp.add(i))), mask);
+        let rv = vshlq_n_u32::<16>(vreinterpretq_u32_s32(vld1q_s32(rp.add(i))));
+        let u = vorrq_u32(lv, rv);
+
+        let p_lo = vmull_u32(vget_low_u32(u), vget_low_u32(idx_v));
+        let p_hi = vmull_u32(vget_high_u32(u), vget_high_u32(idx_v));
+
+        let prod_lo = vuzp1q_u32(vreinterpretq_u32_u64(p_lo), vreinterpretq_u32_u64(p_hi));
+        let prod_hi = vuzp2q_u32(vreinterpretq_u32_u64(p_lo), vreinterpretq_u32_u64(p_hi));
+        lo_sum = vaddq_u32(lo_sum, prod_lo);
+        hi_sum = vaddq_u32(hi_sum, prod_hi);
+
+        idx_v = vaddq_u32(idx_v, step4);
+        i += 4;
+    }
+
+    let mut lo_arr = [0u32; 4];
+    let mut hi_arr = [0u32; 4];
+    vst1q_u32(lo_arr.as_mut_ptr(), lo_sum);
+    vst1q_u32(hi_arr.as_mut_ptr(), hi_sum);
+    let d_lo = lo_arr[0]
+        .wrapping_add(lo_arr[1])
+        .wrapping_add(lo_arr[2])
+        .wrapping_add(lo_arr[3]);
+    let d_hi = hi_arr[0]
+        .wrapping_add(hi_arr[1])
+        .wrapping_add(hi_arr[2])
+        .wrapping_add(hi_arr[3]);
+    let (t_v1, t_v2) = ar_accum_planar_scalar(&left[i..n], &right[i..n], start_idx + i as u64);
+    (
+        d_lo.wrapping_add(t_v1),
+        d_lo.wrapping_add(d_hi).wrapping_add(t_v2),
+    )
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn ar_accum_planar_wasm128(left: &[i32], right: &[i32], start_idx: u64) -> (u32, u32) {
+    use core::arch::wasm32::*;
+
+    let n = left.len().min(right.len());
+    let lp = left.as_ptr();
+    let rp = right.as_ptr();
+    let mask = u32x4_splat(0xFFFF);
+
+    let mut idx_even = u64x2(start_idx, start_idx + 2);
+    let mut idx_odd = u64x2(start_idx + 1, start_idx + 3);
+    let step4 = u64x2_splat(4);
+
+    let mut lo_sum = u32x4_splat(0);
+    let mut hi_sum = u32x4_splat(0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let lv = v128_and(v128_load(lp.add(i) as *const v128), mask);
+            let rv = i32x4_shl(v128_load(rp.add(i) as *const v128), 16);
+            let u = v128_or(lv, rv);
+            let u_even = u32x4_shuffle::<0, 0, 2, 2>(u, u);
+            let u_odd = u32x4_shuffle::<1, 1, 3, 3>(u, u);
+            // `u64x2_extmul_low_u32x4` takes lanes 0,1 of u32x4; shuffle puts 0,2 in lanes 0,1:
+            let ue = u32x4_shuffle::<0, 2, 0, 2>(u_even, u_even);
+            let uo = u32x4_shuffle::<0, 2, 0, 2>(u_odd, u_odd);
+            let ie = u32x4_shuffle::<0, 2, 0, 2>(idx_even, idx_even);
+            let io = u32x4_shuffle::<0, 2, 0, 2>(idx_odd, idx_odd);
+            let pe = u64x2_extmul_low_u32x4(ue, ie);
+            let po = u64x2_extmul_low_u32x4(uo, io);
+
+            lo_sum = i32x4_add(lo_sum, pe);
+            lo_sum = i32x4_add(lo_sum, po);
+            hi_sum = i32x4_add(hi_sum, u64x2_shr(pe, 32));
+            hi_sum = i32x4_add(hi_sum, u64x2_shr(po, 32));
+        }
+        idx_even = u64x2_add(idx_even, step4);
+        idx_odd = u64x2_add(idx_odd, step4);
+        i += 4;
+    }
+
+    let d_lo = u32x4_extract_lane::<0>(lo_sum).wrapping_add(u32x4_extract_lane::<2>(lo_sum));
+    let d_hi = u32x4_extract_lane::<0>(hi_sum).wrapping_add(u32x4_extract_lane::<2>(hi_sum));
+    let (t_v1, t_v2) = ar_accum_planar_scalar(&left[i..n], &right[i..n], start_idx + i as u64);
+    (
+        d_lo.wrapping_add(t_v1),
+        d_lo.wrapping_add(d_hi).wrapping_add(t_v2),
+    )
 }
 
 // ─── CLIPPING STREAK ACCUMULATOR ─────────────────────────────────────────────
@@ -432,6 +1728,65 @@ impl ClippingAccumulator {
                     self.close_run(prev);
                 }
             }
+        }
+    }
+
+    /// Accumulates clipping streaks directly from planar channel slices.
+    pub fn update_planar(&mut self, channels: &[&[i32]], n_frames: usize, block_max_abs: i64) {
+        if n_frames == 0 || channels.is_empty() {
+            return;
+        }
+        let sub_threshold = if let Some(thr) = self.int_threshold {
+            block_max_abs < thr
+        } else {
+            (block_max_abs as f64) * self.scale < 0.9999
+        };
+        if sub_threshold {
+            self.flush_zeros();
+            return;
+        }
+
+        let n_ch = self.channels.min(channels.len());
+        for ch in 0..n_ch {
+            let slice = &channels[ch][..n_frames];
+            if n_ch > 1 {
+                let ch_max = peak_abs_i32(slice) as i64;
+                let ch_sub = if let Some(thr) = self.int_threshold {
+                    ch_max < thr
+                } else {
+                    (ch_max as f64) * self.scale < 0.9999
+                };
+                if ch_sub {
+                    let prev = self.open[ch];
+                    if prev > 0 {
+                        self.open[ch] = 0;
+                        self.close_run(prev);
+                    }
+                    continue;
+                }
+            }
+            let mut open = self.open[ch];
+            if let Some(thr) = self.int_threshold {
+                for &s in slice {
+                    if (s as i64).abs() >= thr {
+                        open += 1;
+                    } else if open > 0 {
+                        self.close_run(open);
+                        open = 0;
+                    }
+                }
+            } else {
+                let scale = self.scale;
+                for &s in slice {
+                    if ((s as f64) * scale).abs() >= 0.9999 {
+                        open += 1;
+                    } else if open > 0 {
+                        self.close_run(open);
+                        open = 0;
+                    }
+                }
+            }
+            self.open[ch] = open;
         }
     }
 
@@ -646,6 +2001,114 @@ impl DrAccumulator {
         }
     }
 
+    /// Accumulates 3-second DR RMS blocks directly from planar channel slices.
+    pub fn update_planar(&mut self, channels: &[&[i32]], n_frames: usize) {
+        if n_frames == 0 || channels.is_empty() || self.dr_block == 0 {
+            return;
+        }
+        let n_ch = self.channels.min(channels.len());
+        let dr_block = self.dr_block;
+
+        match n_ch {
+            2 => {
+                let left = &channels[0][..n_frames];
+                let right = &channels[1][..n_frames];
+                let half_scale = 0.5 * self.scale;
+                let half_scale_sq = half_scale * half_scale;
+                let mut pos = 0usize;
+                let mut max_abs_sum = 0.0_f64;
+                while pos < n_frames {
+                    let take = (dr_block - self.current_count).min(n_frames - pos);
+                    let (sum_sq_raw, blk_max) =
+                        dr_stereo_sum_sq_max(&left[pos..pos + take], &right[pos..pos + take]);
+                    if blk_max > max_abs_sum {
+                        max_abs_sum = blk_max;
+                    }
+                    self.current_sum_sq += sum_sq_raw * half_scale_sq;
+                    self.current_count += take;
+                    pos += take;
+                    if self.current_count == dr_block {
+                        self.block_sum_sqs.push(self.current_sum_sq);
+                        self.current_sum_sq = 0.0;
+                        self.current_count = 0;
+                    }
+                }
+                let blk_peak = max_abs_sum * half_scale;
+                if blk_peak > self.dr_peak {
+                    self.dr_peak = blk_peak;
+                }
+            }
+            1 => {
+                let mono = &channels[0][..n_frames];
+                let scale = self.scale;
+                let scale_sq = scale * scale;
+                let mut pos = 0usize;
+                let mut max_abs_s = 0.0_f64;
+                while pos < n_frames {
+                    let take = (dr_block - self.current_count).min(n_frames - pos);
+                    let (sum_sq_raw, blk_max) = dr_mono_sum_sq_max(&mono[pos..pos + take]);
+                    if blk_max > max_abs_s {
+                        max_abs_s = blk_max;
+                    }
+                    self.current_sum_sq += sum_sq_raw * scale_sq;
+                    self.current_count += take;
+                    pos += take;
+                    if self.current_count == dr_block {
+                        self.block_sum_sqs.push(self.current_sum_sq);
+                        self.current_sum_sq = 0.0;
+                        self.current_count = 0;
+                    }
+                }
+                let blk_peak = max_abs_s * scale;
+                if blk_peak > self.dr_peak {
+                    self.dr_peak = blk_peak;
+                }
+            }
+            _ => {
+                let inv_ch_scale = self.scale / (n_ch as f64);
+                let mut pos = 0usize;
+                let mut sum_buf = [0i64; 64];
+                while pos < n_frames {
+                    let take = (dr_block - self.current_count).min(n_frames - pos);
+                    let mut peak = self.dr_peak;
+                    let mut sum_sq = self.current_sum_sq;
+                    let mut sub = 0usize;
+                    while sub < take {
+                        let chunk = (take - sub).min(64);
+                        let base = pos + sub;
+                        for j in 0..chunk {
+                            sum_buf[j] = channels[0][base + j] as i64;
+                        }
+                        for ch in 1..n_ch {
+                            let c_slice = &channels[ch][base..base + chunk];
+                            for j in 0..chunk {
+                                sum_buf[j] += c_slice[j] as i64;
+                            }
+                        }
+                        for j in 0..chunk {
+                            let m = (sum_buf[j] as f64) * inv_ch_scale;
+                            let am = m.abs();
+                            if am > peak {
+                                peak = am;
+                            }
+                            sum_sq += m * m;
+                        }
+                        sub += chunk;
+                    }
+                    self.dr_peak = peak;
+                    self.current_sum_sq = sum_sq;
+                    self.current_count += take;
+                    pos += take;
+                    if self.current_count == dr_block {
+                        self.block_sum_sqs.push(self.current_sum_sq);
+                        self.current_sum_sq = 0.0;
+                        self.current_count = 0;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn finalize(&self) -> Option<f64> {
         let n_blocks = self.block_sum_sqs.len();
         if n_blocks < 2 || self.dr_peak <= 0.0 || self.dr_block == 0 {
@@ -667,6 +2130,316 @@ impl DrAccumulator {
         let dr = 20.0 * (self.dr_peak / (rms_top + 1e-30)).log10();
         Some(round_half_even(dr, 1))
     }
+}
+
+#[inline]
+fn dr_stereo_sum_sq_max(left: &[i32], right: &[i32]) -> (f64, f64) {
+    let n = left.len().min(right.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if cpu_has_avx2() && n >= 16 {
+            // SAFETY: runtime-checked `avx2`, `n <= left.len().min(right.len())`.
+            return unsafe { dr_stereo_sum_sq_max_avx2(&left[..n], &right[..n]) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu_has_neon() && n >= 8 {
+            // SAFETY: runtime-checked `neon`, `n <= left.len().min(right.len())`.
+            return unsafe { dr_stereo_sum_sq_max_neon(&left[..n], &right[..n]) };
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if n >= 8 {
+            return dr_stereo_sum_sq_max_wasm128(&left[..n], &right[..n]);
+        }
+    }
+    dr_stereo_sum_sq_max_scalar(&left[..n], &right[..n])
+}
+
+#[inline]
+fn dr_stereo_sum_sq_max_scalar(left: &[i32], right: &[i32]) -> (f64, f64) {
+    let mut sum_sq = 0.0_f64;
+    let mut max_abs: i64 = 0;
+    for (&l, &r) in left.iter().zip(right.iter()) {
+        let s = (l as i64) + (r as i64);
+        let a = s.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+        let sf = s as f64;
+        sum_sq += sf * sf;
+    }
+    (sum_sq, max_abs as f64)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn dr_stereo_sum_sq_max_avx2(left: &[i32], right: &[i32]) -> (f64, f64) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = left.len().min(right.len());
+    let lp = left.as_ptr();
+    let rp = right.as_ptr();
+    let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF));
+    let mut sum0 = _mm256_setzero_pd();
+    let mut sum1 = _mm256_setzero_pd();
+    let mut max_v = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let lv0 = _mm_loadu_si128(lp.add(i) as *const __m128i);
+        let rv0 = _mm_loadu_si128(rp.add(i) as *const __m128i);
+        let lv1 = _mm_loadu_si128(lp.add(i + 4) as *const __m128i);
+        let rv1 = _mm_loadu_si128(rp.add(i + 4) as *const __m128i);
+
+        let s0 = _mm256_add_pd(_mm256_cvtepi32_pd(lv0), _mm256_cvtepi32_pd(rv0));
+        let s1 = _mm256_add_pd(_mm256_cvtepi32_pd(lv1), _mm256_cvtepi32_pd(rv1));
+
+        let a0 = _mm256_and_pd(s0, abs_mask);
+        let a1 = _mm256_and_pd(s1, abs_mask);
+        max_v = _mm256_max_pd(max_v, _mm256_max_pd(a0, a1));
+
+        sum0 = _mm256_add_pd(sum0, _mm256_mul_pd(s0, s0));
+        sum1 = _mm256_add_pd(sum1, _mm256_mul_pd(s1, s1));
+        i += 8;
+    }
+    while i + 4 <= n {
+        let lv0 = _mm_loadu_si128(lp.add(i) as *const __m128i);
+        let rv0 = _mm_loadu_si128(rp.add(i) as *const __m128i);
+        let s0 = _mm256_add_pd(_mm256_cvtepi32_pd(lv0), _mm256_cvtepi32_pd(rv0));
+        max_v = _mm256_max_pd(max_v, _mm256_and_pd(s0, abs_mask));
+        sum0 = _mm256_add_pd(sum0, _mm256_mul_pd(s0, s0));
+        i += 4;
+    }
+    let mut sum_arr = [0.0_f64; 4];
+    let mut max_arr = [0.0_f64; 4];
+    _mm256_storeu_pd(sum_arr.as_mut_ptr(), _mm256_add_pd(sum0, sum1));
+    _mm256_storeu_pd(max_arr.as_mut_ptr(), max_v);
+    let mut sum_sq = (sum_arr[0] + sum_arr[1]) + (sum_arr[2] + sum_arr[3]);
+    let mut mx = max_arr[0].max(max_arr[1]).max(max_arr[2].max(max_arr[3]));
+    let (ts, tm) = dr_stereo_sum_sq_max_scalar(&left[i..n], &right[i..n]);
+    sum_sq += ts;
+    if tm > mx {
+        mx = tm;
+    }
+    (sum_sq, mx)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dr_stereo_sum_sq_max_neon(left: &[i32], right: &[i32]) -> (f64, f64) {
+    use std::arch::aarch64::*;
+    let n = left.len().min(right.len());
+    let lp = left.as_ptr();
+    let rp = right.as_ptr();
+    let mut sum0 = vdupq_n_f64(0.0);
+    let mut sum1 = vdupq_n_f64(0.0);
+    let mut max_v = vdupq_n_f64(0.0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let l4 = vld1q_s32(lp.add(i));
+        let r4 = vld1q_s32(rp.add(i));
+        let sl = vaddl_s32(vget_low_s32(l4), vget_low_s32(r4));
+        let sh = vaddl_high_s32(l4, r4);
+        let fl = vcvtq_f64_s64(sl);
+        let fh = vcvtq_f64_s64(sh);
+        max_v = vmaxq_f64(max_v, vmaxq_f64(vabsq_f64(fl), vabsq_f64(fh)));
+        sum0 = vaddq_f64(sum0, vmulq_f64(fl, fl));
+        sum1 = vaddq_f64(sum1, vmulq_f64(fh, fh));
+        i += 4;
+    }
+    let sum_pair = vaddq_f64(sum0, sum1);
+    let mut sum_sq = vgetq_lane_f64::<0>(sum_pair) + vgetq_lane_f64::<1>(sum_pair);
+    let mut mx = vmaxvq_f64(max_v);
+    let (ts, tm) = dr_stereo_sum_sq_max_scalar(&left[i..n], &right[i..n]);
+    sum_sq += ts;
+    if tm > mx {
+        mx = tm;
+    }
+    (sum_sq, mx)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn dr_stereo_sum_sq_max_wasm128(left: &[i32], right: &[i32]) -> (f64, f64) {
+    use core::arch::wasm32::*;
+    let n = left.len().min(right.len());
+    let lp = left.as_ptr();
+    let rp = right.as_ptr();
+    let mut sum0 = f64x2_splat(0.0);
+    let mut sum1 = f64x2_splat(0.0);
+    let mut max_v = f64x2_splat(0.0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let l4 = v128_load(lp.add(i) as *const v128);
+            let r4 = v128_load(rp.add(i) as *const v128);
+            let l4_hi = i32x4_shuffle::<2, 3, 2, 3>(l4, l4);
+            let r4_hi = i32x4_shuffle::<2, 3, 2, 3>(r4, r4);
+            let sl = f64x2_add(f64x2_convert_low_i32x4(l4), f64x2_convert_low_i32x4(r4));
+            let sh = f64x2_add(f64x2_convert_low_i32x4(l4_hi), f64x2_convert_low_i32x4(r4_hi));
+            max_v = f64x2_max(max_v, f64x2_max(f64x2_abs(sl), f64x2_abs(sh)));
+            sum0 = f64x2_add(sum0, f64x2_mul(sl, sl));
+            sum1 = f64x2_add(sum1, f64x2_mul(sh, sh));
+        }
+        i += 4;
+    }
+    let sum_pair = f64x2_add(sum0, sum1);
+    let mut sum_sq = f64x2_extract_lane::<0>(sum_pair) + f64x2_extract_lane::<1>(sum_pair);
+    let mut mx = f64x2_extract_lane::<0>(max_v).max(f64x2_extract_lane::<1>(max_v));
+    let (ts, tm) = dr_stereo_sum_sq_max_scalar(&left[i..n], &right[i..n]);
+    sum_sq += ts;
+    if tm > mx {
+        mx = tm;
+    }
+    (sum_sq, mx)
+}
+
+#[inline]
+fn dr_mono_sum_sq_max(mono: &[i32]) -> (f64, f64) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if cpu_has_avx2() && mono.len() >= 16 {
+            // SAFETY: runtime-checked `avx2`, reads strictly within `mono`.
+            return unsafe { dr_mono_sum_sq_max_avx2(mono) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if cpu_has_neon() && mono.len() >= 8 {
+            // SAFETY: runtime-checked `neon`, reads strictly within `mono`.
+            return unsafe { dr_mono_sum_sq_max_neon(mono) };
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if mono.len() >= 8 {
+            return dr_mono_sum_sq_max_wasm128(mono);
+        }
+    }
+    dr_mono_sum_sq_max_scalar(mono)
+}
+
+#[inline]
+fn dr_mono_sum_sq_max_scalar(mono: &[i32]) -> (f64, f64) {
+    let mut sum_sq = 0.0_f64;
+    let mut max_abs: u32 = 0;
+    for &s in mono {
+        let a = s.unsigned_abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+        let sf = s as f64;
+        sum_sq += sf * sf;
+    }
+    (sum_sq, max_abs as f64)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn dr_mono_sum_sq_max_avx2(mono: &[i32]) -> (f64, f64) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = mono.len();
+    let ptr = mono.as_ptr();
+    let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF));
+    let mut sum0 = _mm256_setzero_pd();
+    let mut sum1 = _mm256_setzero_pd();
+    let mut max_v = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v0 = _mm256_cvtepi32_pd(_mm_loadu_si128(ptr.add(i) as *const __m128i));
+        let v1 = _mm256_cvtepi32_pd(_mm_loadu_si128(ptr.add(i + 4) as *const __m128i));
+        max_v = _mm256_max_pd(
+            max_v,
+            _mm256_max_pd(_mm256_and_pd(v0, abs_mask), _mm256_and_pd(v1, abs_mask)),
+        );
+        sum0 = _mm256_add_pd(sum0, _mm256_mul_pd(v0, v0));
+        sum1 = _mm256_add_pd(sum1, _mm256_mul_pd(v1, v1));
+        i += 8;
+    }
+    let mut sum_arr = [0.0_f64; 4];
+    let mut max_arr = [0.0_f64; 4];
+    _mm256_storeu_pd(sum_arr.as_mut_ptr(), _mm256_add_pd(sum0, sum1));
+    _mm256_storeu_pd(max_arr.as_mut_ptr(), max_v);
+    let mut sum_sq = (sum_arr[0] + sum_arr[1]) + (sum_arr[2] + sum_arr[3]);
+    let mut mx = max_arr[0].max(max_arr[1]).max(max_arr[2].max(max_arr[3]));
+    let (ts, tm) = dr_mono_sum_sq_max_scalar(&mono[i..]);
+    sum_sq += ts;
+    if tm > mx {
+        mx = tm;
+    }
+    (sum_sq, mx)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dr_mono_sum_sq_max_neon(mono: &[i32]) -> (f64, f64) {
+    use std::arch::aarch64::*;
+    let n = mono.len();
+    let ptr = mono.as_ptr();
+    let mut sum0 = vdupq_n_f64(0.0);
+    let mut sum1 = vdupq_n_f64(0.0);
+    let mut max_v = vdupq_n_f64(0.0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v4 = vld1q_s32(ptr.add(i));
+        let fl = vcvtq_f64_s64(vmovl_s32(vget_low_s32(v4)));
+        let fh = vcvtq_f64_s64(vmovl_high_s32(v4));
+        max_v = vmaxq_f64(max_v, vmaxq_f64(vabsq_f64(fl), vabsq_f64(fh)));
+        sum0 = vaddq_f64(sum0, vmulq_f64(fl, fl));
+        sum1 = vaddq_f64(sum1, vmulq_f64(fh, fh));
+        i += 4;
+    }
+    let sum_pair = vaddq_f64(sum0, sum1);
+    let mut sum_sq = vgetq_lane_f64::<0>(sum_pair) + vgetq_lane_f64::<1>(sum_pair);
+    let mut mx = vmaxvq_f64(max_v);
+    let (ts, tm) = dr_mono_sum_sq_max_scalar(&mono[i..]);
+    sum_sq += ts;
+    if tm > mx {
+        mx = tm;
+    }
+    (sum_sq, mx)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn dr_mono_sum_sq_max_wasm128(mono: &[i32]) -> (f64, f64) {
+    use core::arch::wasm32::*;
+    let n = mono.len();
+    let ptr = mono.as_ptr();
+    let mut sum0 = f64x2_splat(0.0);
+    let mut sum1 = f64x2_splat(0.0);
+    let mut max_v = f64x2_splat(0.0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let v4 = v128_load(ptr.add(i) as *const v128);
+            let v4_hi = i32x4_shuffle::<2, 3, 2, 3>(v4, v4);
+            let fl = f64x2_convert_low_i32x4(v4);
+            let fh = f64x2_convert_low_i32x4(v4_hi);
+            max_v = f64x2_max(max_v, f64x2_max(f64x2_abs(fl), f64x2_abs(fh)));
+            sum0 = f64x2_add(sum0, f64x2_mul(fl, fl));
+            sum1 = f64x2_add(sum1, f64x2_mul(fh, fh));
+        }
+        i += 4;
+    }
+    let sum_pair = f64x2_add(sum0, sum1);
+    let mut sum_sq = f64x2_extract_lane::<0>(sum_pair) + f64x2_extract_lane::<1>(sum_pair);
+    let mut mx = f64x2_extract_lane::<0>(max_v).max(f64x2_extract_lane::<1>(max_v));
+    let (ts, tm) = dr_mono_sum_sq_max_scalar(&mono[i..]);
+    sum_sq += ts;
+    if tm > mx {
+        mx = tm;
+    }
+    (sum_sq, mx)
 }
 
 // ─── STREAMING BIT-DEPTH (LSB) ACCUMULATOR ───────────────────────────────────
@@ -733,6 +2506,46 @@ impl StreamingBitDepthAccumulator {
                     if q != 0 {
                         let tz = (q as u32).trailing_zeros() as usize;
                         self.counts_zeros[tz] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Accumulates 24/32-bit LSB utilization directly from planar channel slices.
+    pub fn update_planar(&mut self, channels: &[&[i32]], n_frames: usize, offset: u64) {
+        if self.bits <= 16 || self.sampled_frames >= MAX_SAMPLES_BITS || n_frames == 0 || channels.is_empty() {
+            return;
+        }
+        if !(offset / (FRAMES_BY_BLOCK as u64)).is_multiple_of(self.sampling_step) {
+            return;
+        }
+        self.sampled_frames += n_frames as u64;
+
+        if self.bits == 24 {
+            for &ch in channels {
+                bdi_24bit_slice(
+                    &ch[..n_frames],
+                    &mut self.n_active,
+                    &mut self.n_grid16,
+                    &mut self.counts_zeros,
+                );
+            }
+        } else {
+            let scale = self.scale;
+            for &ch in channels {
+                for &q in &ch[..n_frames] {
+                    let s = (q as f64) * scale;
+                    if s.abs() > 0.001 {
+                        self.n_active += 1;
+                        let upscaled = s * 32768.0;
+                        if (upscaled - upscaled.round_ties_even()).abs() < (12.5 / 256.0) {
+                            self.n_grid16 += 1;
+                        }
+                        if q != 0 {
+                            let tz = (q as u32).trailing_zeros() as usize;
+                            self.counts_zeros[tz] += 1;
+                        }
                     }
                 }
             }
@@ -812,6 +2625,39 @@ impl StreamingBitDepthAccumulator {
             forensic_bits: forensic,
         }
     }
+}
+
+#[inline]
+fn bdi_24bit_slice(
+    samples: &[i32],
+    n_active: &mut u64,
+    n_grid16: &mut u64,
+    counts_zeros: &mut [u64; 32],
+) {
+    bdi_24bit_slice_scalar(samples, n_active, n_grid16, counts_zeros);
+}
+
+#[inline]
+fn bdi_24bit_slice_scalar(
+    samples: &[i32],
+    n_active: &mut u64,
+    n_grid16: &mut u64,
+    counts_zeros: &mut [u64; 32],
+) {
+    let mut act = *n_active;
+    let mut grd = *n_grid16;
+    for &q in samples {
+        if q.unsigned_abs() >= 8389 {
+            act += 1;
+            if (q.wrapping_add(12) & 0xFF) <= 24 {
+                grd += 1;
+            }
+            let tz = (q as u32).trailing_zeros() as usize;
+            counts_zeros[tz] += 1;
+        }
+    }
+    *n_active = act;
+    *n_grid16 = grd;
 }
 
 // ─── VECTOR 4: NATIVE 24/32-BIT LATTICE & DoP 1.0 ACCUMULATOR ────────────────
@@ -1255,6 +3101,324 @@ impl ForensicBitsAccumulator {
         }
     }
 
+    fn follow_dop_planar(&mut self, channels: &[&[i32]], n_frames: usize) {
+        let n_ch = self.channels.min(channels.len());
+        if n_frames == 0 || n_ch == 0 {
+            return;
+        }
+        let mut prev = match self.dop_last.take() {
+            Some(v) if v.len() == n_ch => v,
+            _ => Vec::new(),
+        };
+        let has_prev = !prev.is_empty();
+        if !has_prev {
+            prev.resize(n_ch, 0);
+        }
+        let start_idx = if has_prev { 0 } else { 1 };
+        let mut valid_add = 0u64;
+        for ch in 0..n_ch {
+            let slice = &channels[ch][..n_frames];
+            let mut a = if has_prev {
+                prev[ch]
+            } else {
+                ((slice[0] >> 16) & 0xFF) as u8
+            };
+            for &q in &slice[start_idx..] {
+                let b = ((q >> 16) & 0xFF) as u8;
+                if (a == 0x05 && b == 0xFA)
+                    || (a == 0xFA && b == 0x05)
+                    || (a == 0x06 && b == 0xF9)
+                    || (a == 0xF9 && b == 0x06)
+                {
+                    valid_add += 1;
+                }
+                a = b;
+            }
+            prev[ch] = a;
+        }
+        self.dop_pairs += ((n_frames - start_idx) * n_ch) as u64;
+        self.dop_valid += valid_add;
+        self.dop_last = Some(prev);
+    }
+
+    /// Accumulates Vector 4 24/32-bit lattice occupancy and DoP 1.0 markers
+    /// directly from planar channel slices with exact parity to `add_interleaved_i32`.
+    pub fn update_planar(&mut self, channels: &[&[i32]], n_frames: usize) {
+        if (self.bits != 24 && self.bits != 32) || n_frames == 0 || channels.is_empty() {
+            return;
+        }
+        let n_ch = self.channels.min(channels.len());
+        self.samples += (n_frames * n_ch) as u64;
+        let low_span = (self.high_int - self.low_int) as u32;
+        let low_base = self.low_int as u32;
+        const GRID_MAX_U32: u32 = GRID_MAX as u32;
+
+        if self.bits == 24 {
+            if self.hi16_only {
+                let mut block_or: u32 = 0;
+                for &ch in &channels[..n_ch] {
+                    block_or |= block_or_abs_i32(&ch[..n_frames]);
+                }
+                self.or_mask |= block_or;
+                if (block_or & 0xFF) == 0 {
+                    let hi16 = self.bitmap_hi16.as_mut().unwrap();
+                    let mut samples_low = self.samples_low;
+                    let mut samples_reb1 = self.samples_reb1;
+                    let mut samples_reb2 = self.samples_reb2;
+                    let mut samples_active = self.samples_active;
+                    for &ch in &channels[..n_ch] {
+                        for &q in &ch[..n_frames] {
+                            let a = q.unsigned_abs().min(GRID_MAX_U32);
+                            hi16.set((a >> 8) as usize);
+                            if a.wrapping_sub(low_base) <= low_span {
+                                samples_low += 1;
+                            }
+                            if samples_reb1 < 2048
+                                && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
+                            {
+                                samples_reb1 += 1;
+                            }
+                            if samples_reb2 < 2048
+                                && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
+                            {
+                                samples_reb2 += 1;
+                            }
+                            if samples_active < 2048 && a != 0 {
+                                samples_active += 1;
+                            }
+                        }
+                    }
+                    self.samples_low = samples_low;
+                    self.samples_reb1 = samples_reb1;
+                    self.samples_reb2 = samples_reb2;
+                    self.samples_active = samples_active;
+                } else {
+                    self.flush_hi16();
+                    let mut samples_low = self.samples_low;
+                    let mut samples_reb1 = self.samples_reb1;
+                    let mut samples_reb2 = self.samples_reb2;
+                    let mut samples_active = self.samples_active;
+                    let bitmap = &mut self.bitmap_global;
+                    for &ch in &channels[..n_ch] {
+                        for &q in &ch[..n_frames] {
+                            let a = q.unsigned_abs().min(GRID_MAX_U32);
+                            if a != 0 {
+                                bitmap.set(a as usize);
+                                if samples_active < 2048 {
+                                    samples_active += 1;
+                                }
+                            }
+                            if a.wrapping_sub(low_base) <= low_span {
+                                samples_low += 1;
+                            }
+                            if samples_reb1 < 2048
+                                && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
+                            {
+                                samples_reb1 += 1;
+                            }
+                            if samples_reb2 < 2048
+                                && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
+                            {
+                                samples_reb2 += 1;
+                            }
+                        }
+                    }
+                    self.samples_low = samples_low;
+                    self.samples_reb1 = samples_reb1;
+                    self.samples_reb2 = samples_reb2;
+                    self.samples_active = samples_active;
+                }
+            } else if self.samples_active >= 2048
+                && self.samples_reb1 >= 2048
+                && self.samples_reb2 >= 2048
+            {
+                let mut block_or = self.or_mask;
+                let mut samples_low = self.samples_low;
+                let bitmap = &mut self.bitmap_global;
+                for &ch in &channels[..n_ch] {
+                    for &q in &ch[..n_frames] {
+                        let raw_a = q.unsigned_abs();
+                        block_or |= raw_a;
+                        let a = raw_a.min(GRID_MAX_U32);
+                        if a != 0 {
+                            bitmap.set(a as usize);
+                        }
+                        if a.wrapping_sub(low_base) <= low_span {
+                            samples_low += 1;
+                        }
+                    }
+                }
+                self.or_mask = block_or;
+                self.samples_low = samples_low;
+            } else {
+                let mut block_or = self.or_mask;
+                let mut samples_low = self.samples_low;
+                let mut samples_reb1 = self.samples_reb1;
+                let mut samples_reb2 = self.samples_reb2;
+                let mut samples_active = self.samples_active;
+                let bitmap = &mut self.bitmap_global;
+                for &ch in &channels[..n_ch] {
+                    for &q in &ch[..n_frames] {
+                        let raw_a = q.unsigned_abs();
+                        block_or |= raw_a;
+                        let a = raw_a.min(GRID_MAX_U32);
+                        if a != 0 {
+                            bitmap.set(a as usize);
+                            if samples_active < 2048 {
+                                samples_active += 1;
+                            }
+                        }
+                        if a.wrapping_sub(low_base) <= low_span {
+                            samples_low += 1;
+                        }
+                        if samples_reb1 < 2048
+                            && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
+                        {
+                            samples_reb1 += 1;
+                        }
+                        if samples_reb2 < 2048
+                            && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
+                        {
+                            samples_reb2 += 1;
+                        }
+                    }
+                }
+                self.or_mask = block_or;
+                self.samples_low = samples_low;
+                self.samples_reb1 = samples_reb1;
+                self.samples_reb2 = samples_reb2;
+                self.samples_active = samples_active;
+            }
+
+            if self.sr >= 176_400 {
+                self.follow_dop_planar(&channels[..n_ch], n_frames);
+            }
+        } else {
+            if self.hi16_only {
+                let mut block_or_q: u32 = 0;
+                let mut block_or_abs: u32 = 0;
+                for &ch in &channels[..n_ch] {
+                    for &q in &ch[..n_frames] {
+                        block_or_q |= q as u32;
+                        let a = (q.unsigned_abs() >> 8).min(GRID_MAX_U32);
+                        block_or_abs |= a;
+                    }
+                }
+                self.or_mask |= block_or_q;
+                if (block_or_abs & 0xFF) == 0 {
+                    let hi16 = self.bitmap_hi16.as_mut().unwrap();
+                    for &ch in &channels[..n_ch] {
+                        for &q in &ch[..n_frames] {
+                            let a = (q.unsigned_abs() >> 8).min(GRID_MAX_U32);
+                            hi16.set((a >> 8) as usize);
+                            if a.wrapping_sub(low_base) <= low_span {
+                                self.samples_low += 1;
+                            }
+                            if self.samples_reb1 < 2048
+                                && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
+                            {
+                                self.samples_reb1 += 1;
+                            }
+                            if self.samples_reb2 < 2048
+                                && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
+                            {
+                                self.samples_reb2 += 1;
+                            }
+                            if self.samples_active < 2048 && a != 0 {
+                                self.samples_active += 1;
+                            }
+                        }
+                    }
+                } else {
+                    self.flush_hi16();
+                    let bitmap = &mut self.bitmap_global;
+                    for &ch in &channels[..n_ch] {
+                        for &q in &ch[..n_frames] {
+                            let a = (q.unsigned_abs() >> 8).min(GRID_MAX_U32);
+                            if a != 0 {
+                                bitmap.set(a as usize);
+                                if self.samples_active < 2048 {
+                                    self.samples_active += 1;
+                                }
+                            }
+                            if a.wrapping_sub(low_base) <= low_span {
+                                self.samples_low += 1;
+                            }
+                            if self.samples_reb1 < 2048
+                                && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
+                            {
+                                self.samples_reb1 += 1;
+                            }
+                            if self.samples_reb2 < 2048
+                                && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
+                            {
+                                self.samples_reb2 += 1;
+                            }
+                        }
+                    }
+                }
+            } else if self.samples_active >= 2048
+                && self.samples_reb1 >= 2048
+                && self.samples_reb2 >= 2048
+            {
+                let mut block_or_q = self.or_mask;
+                let mut samples_low = self.samples_low;
+                let bitmap = &mut self.bitmap_global;
+                for &ch in &channels[..n_ch] {
+                    for &q in &ch[..n_frames] {
+                        block_or_q |= q as u32;
+                        let a = (q.unsigned_abs() >> 8).min(GRID_MAX_U32);
+                        if a != 0 {
+                            bitmap.set(a as usize);
+                        }
+                        if a.wrapping_sub(low_base) <= low_span {
+                            samples_low += 1;
+                        }
+                    }
+                }
+                self.or_mask = block_or_q;
+                self.samples_low = samples_low;
+            } else {
+                let mut block_or_q = self.or_mask;
+                let mut samples_low = self.samples_low;
+                let mut samples_reb1 = self.samples_reb1;
+                let mut samples_reb2 = self.samples_reb2;
+                let mut samples_active = self.samples_active;
+                let bitmap = &mut self.bitmap_global;
+                for &ch in &channels[..n_ch] {
+                    for &q in &ch[..n_frames] {
+                        block_or_q |= q as u32;
+                        let a = (q.unsigned_abs() >> 8).min(GRID_MAX_U32);
+                        if a != 0 {
+                            bitmap.set(a as usize);
+                            if samples_active < 2048 {
+                                samples_active += 1;
+                            }
+                        }
+                        if a.wrapping_sub(low_base) <= low_span {
+                            samples_low += 1;
+                        }
+                        if samples_reb1 < 2048
+                            && a.wrapping_sub(SLICE_1_BASE as u32) < SLICE_WIDTH as u32
+                        {
+                            samples_reb1 += 1;
+                        }
+                        if samples_reb2 < 2048
+                            && a.wrapping_sub(SLICE_2_BASE as u32) < SLICE_WIDTH as u32
+                        {
+                            samples_reb2 += 1;
+                        }
+                    }
+                }
+                self.or_mask = block_or_q;
+                self.samples_low = samples_low;
+                self.samples_reb1 = samples_reb1;
+                self.samples_reb2 = samples_reb2;
+                self.samples_active = samples_active;
+            }
+        }
+    }
+
     fn evaluate_range(bitmap: &BitSet, start: usize, end: usize, n_samples: u64) -> BitmapEval {
         let mut n_unique: usize = 0;
         let mut hist_mod = [0u64; 256];
@@ -1560,5 +3724,360 @@ mod tests {
         let mut acc32 = ForensicBitsAccumulator::new(32, 48_000, 1);
         acc32.add_interleaved_i32(&[i32::MIN, i32::MAX, 0x0200_0000, 0]);
         let _ = acc32.finalize();
+    }
+
+    fn gen_i32_pattern(len: usize, seed: u64) -> Vec<i32> {
+        let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let v = match i % 11 {
+                0 => 0,
+                1 => i32::MIN,
+                2 => i32::MAX,
+                3 => -1,
+                _ => x as i32,
+            };
+            out.push(v);
+        }
+        out
+    }
+
+    #[test]
+    fn simd_peak_and_or_abs_match_scalar_across_boundary_lengths_and_unaligned() {
+        let raw = gen_i32_pattern(300, 1);
+        for &len in &[0usize, 1, 3, 7, 8, 15, 17, 31, 63, 257] {
+            for &offset in &[0usize, 1, 2, 3, 5] {
+                let s = &raw[offset..offset + len];
+                assert_eq!(
+                    peak_abs_i32(s),
+                    peak_abs_i32_scalar(s),
+                    "peak_abs mismatch len={len} offset={offset}"
+                );
+                assert_eq!(
+                    block_or_abs_i32(s),
+                    block_or_abs_i32_scalar(s),
+                    "block_or_abs mismatch len={len} offset={offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simd_md5_packers_and_planar_match_interleaved_bit_for_bit() {
+        let stored = [0x11u8; 16];
+        for &bits in &[8u32, 16, 24, 32] {
+            for &n_ch in &[1usize, 2, 6, 8] {
+                for &n_frames in &[0usize, 1, 3, 7, 8, 15, 17, 65, 513] {
+                    // Add 3 leading slack elements so we test unaligned sub-slices cleanly.
+                    let ch_vecs: Vec<Vec<i32>> = (0..n_ch)
+                        .map(|c| gen_i32_pattern(n_frames + 3, 100 + c as u64 + bits as u64))
+                        .collect();
+                    let ch_slices: Vec<&[i32]> = ch_vecs
+                        .iter()
+                        .map(|v| &v[1..1 + n_frames])
+                        .collect();
+
+                    let mut interleaved = Vec::with_capacity(n_frames * n_ch);
+                    for i in 0..n_frames {
+                        for c in 0..n_ch {
+                            interleaved.push(ch_slices[c][i]);
+                        }
+                    }
+
+                    let mut acc_int = Md5Accumulator::new(bits, stored);
+                    acc_int.add_interleaved_i32(&interleaved);
+
+                    let mut acc_pln = Md5Accumulator::new(bits, stored);
+                    acc_pln.update_planar(&ch_slices, n_frames);
+
+                    // Also test split boundary chunks (1, 3, 7, 8, 15, 17...).
+                    let mut acc_chunked = Md5Accumulator::new(bits, stored);
+                    let mut pos = 0usize;
+                    let splits = [1usize, 3, 7, 8, 15, 17, 64];
+                    let mut si = 0usize;
+                    while pos < n_frames {
+                        let take = splits[si % splits.len()].min(n_frames - pos);
+                        let sub: Vec<&[i32]> = ch_slices.iter().map(|s| &s[pos..pos + take]).collect();
+                        acc_chunked.update_planar(&sub, take);
+                        pos += take;
+                        si += 1;
+                    }
+
+                    let r_int = acc_int.finalize();
+                    let r_pln = acc_pln.finalize();
+                    let r_chk = acc_chunked.finalize();
+                    assert_eq!(
+                        r_pln.calculated, r_int.calculated,
+                        "MD5 planar mismatch bits={bits} ch={n_ch} n={n_frames}"
+                    );
+                    assert_eq!(
+                        r_chk.calculated, r_int.calculated,
+                        "MD5 chunked planar mismatch bits={bits} ch={n_ch} n={n_frames}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accuraterip_planar_matches_interleaved_and_scalar_across_boundaries() {
+        for &n_frames in &[0usize, 1, 3, 7, 8, 15, 17, 2939, 2940, 2941, 6123] {
+            let l_buf = gen_i32_pattern(n_frames + 5, 42);
+            let r_buf = gen_i32_pattern(n_frames + 5, 99);
+            let l = &l_buf[3..3 + n_frames];
+            let r = &r_buf[1..1 + n_frames];
+
+            // Direct kernel scalar vs SIMD parity across start_idx values
+            for &start_idx in &[1u64, 2940, 100_000] {
+                assert_eq!(
+                    ar_accum_planar_body(l, r, start_idx),
+                    ar_accum_planar_scalar(l, r, start_idx),
+                    "ar_accum_planar_body mismatch n={n_frames} start_idx={start_idx}"
+                );
+            }
+
+            let mut interleaved = Vec::with_capacity(n_frames * 2);
+            for i in 0..n_frames {
+                interleaved.push(l[i]);
+                interleaved.push(r[i]);
+            }
+
+            let mut acc_int = AccurateRipAccumulator::new(16, 44_100, 2);
+            acc_int.add_interleaved_i32(&interleaved);
+
+            let mut acc_pln = AccurateRipAccumulator::new(16, 44_100, 2);
+            let mut pos = 0usize;
+            let splits = [0usize, 1, 3, 7, 8, 15, 17, 588, 1500];
+            let mut si = 0usize;
+            while pos < n_frames {
+                let take = splits[si % splits.len()].min(n_frames - pos);
+                acc_pln.update_planar(&[&l[pos..pos + take], &r[pos..pos + take]], take);
+                pos += take;
+                si += 1;
+            }
+
+            let r_int = acc_int.finalize();
+            let r_pln = acc_pln.finalize();
+            assert_eq!(r_pln.v1, r_int.v1, "v1 mismatch n={n_frames}");
+            assert_eq!(r_pln.v2, r_int.v2, "v2 mismatch n={n_frames}");
+            assert_eq!(r_pln.v1_first, r_int.v1_first, "v1_first mismatch n={n_frames}");
+            assert_eq!(r_pln.v2_first, r_int.v2_first, "v2_first mismatch n={n_frames}");
+            assert_eq!(r_pln.v1_last, r_int.v1_last, "v1_last mismatch n={n_frames}");
+            assert_eq!(r_pln.v2_last, r_int.v2_last, "v2_last mismatch n={n_frames}");
+            assert_eq!(r_pln.sector_aligned, r_int.sector_aligned);
+        }
+    }
+
+    #[test]
+    fn clipping_planar_matches_interleaved_for_1_2_6_8_channels_and_bit_depths() {
+        for &bits in &[8u32, 16, 24, 32] {
+            let peak_val: i32 = match bits {
+                8 => 127,
+                16 => 32767,
+                24 => 8_388_607,
+                _ => i32::MAX,
+            };
+            for &n_ch in &[1usize, 2, 6, 8] {
+                let n_frames = 120;
+                let mut ch_vecs = vec![vec![0i32; n_frames]; n_ch];
+                for i in 0..n_frames {
+                    // Alternating streaks across channels and chunk boundaries
+                    if (10..=14).contains(&i) || i == 30 || (50..=52).contains(&i) {
+                        ch_vecs[0][i] = peak_val;
+                    }
+                    if n_ch > 1 && (20..=23).contains(&i) {
+                        ch_vecs[n_ch - 1][i] = -peak_val;
+                    }
+                }
+                let mut acc_int = ClippingAccumulator::new(n_ch, bits);
+                let mut acc_pln = ClippingAccumulator::new(n_ch, bits);
+
+                let splits = [0usize, 1, 3, 7, 8, 15, 17, 12, 25, 32];
+                let mut pos = 0usize;
+                let mut si = 0usize;
+                while pos < n_frames {
+                    let take = splits[si % splits.len()].min(n_frames - pos);
+                    let sub_slices: Vec<&[i32]> =
+                        ch_vecs.iter().map(|v| &v[pos..pos + take]).collect();
+                    let mut inter = Vec::with_capacity(take * n_ch);
+                    for i in 0..take {
+                        for c in 0..n_ch {
+                            inter.push(sub_slices[c][i]);
+                        }
+                    }
+                    let bm = peak_abs_planar(&sub_slices, take) as i64;
+                    acc_int.add_interleaved_i32(&inter, bm);
+                    acc_pln.update_planar(&sub_slices, take, bm);
+                    pos += take;
+                    si += 1;
+                }
+
+                let (rep_i, st_i) = acc_int.finalize();
+                let (rep_p, st_p) = acc_pln.finalize();
+                assert_eq!(rep_p.runs_clip, rep_i.runs_clip, "bits={bits} ch={n_ch}");
+                assert_eq!(rep_p.has_clipping, rep_i.has_clipping);
+                assert_eq!(st_p.events, st_i.events);
+                assert_eq!(st_p.short_events, st_i.short_events);
+                assert_eq!(st_p.clip_runs, st_i.clip_runs);
+                assert_eq!(st_p.max_streak, st_i.max_streak);
+                assert_eq!(st_p.total_samples, st_i.total_samples);
+            }
+        }
+    }
+
+    #[test]
+    fn dr_planar_matches_interleaved_and_scalar_for_1_2_6_8_channels_and_bit_depths() {
+        // Direct SIMD vs scalar kernel parity on unaligned boundary lengths
+        let l_raw = gen_i32_pattern(300, 777);
+        let r_raw = gen_i32_pattern(300, 888);
+        for &len in &[0usize, 1, 3, 7, 8, 15, 17, 63, 257] {
+            let l = &l_raw[1..1 + len];
+            let r = &r_raw[2..2 + len];
+            let (s_simd, m_simd) = dr_stereo_sum_sq_max(l, r);
+            let (s_scal, m_scal) = dr_stereo_sum_sq_max_scalar(l, r);
+            assert_eq!(m_simd, m_scal, "stereo max_abs mismatch len={len}");
+            let rel = if s_scal > 0.0 {
+                (s_simd - s_scal).abs() / s_scal
+            } else {
+                (s_simd - s_scal).abs()
+            };
+            assert!(rel < 1e-13, "stereo sum_sq rel={rel} len={len}");
+
+            let (ms_simd, mm_simd) = dr_mono_sum_sq_max(l);
+            let (ms_scal, mm_scal) = dr_mono_sum_sq_max_scalar(l);
+            assert_eq!(mm_simd, mm_scal, "mono max_abs mismatch len={len}");
+            let m_rel = if ms_scal > 0.0 {
+                (ms_simd - ms_scal).abs() / ms_scal
+            } else {
+                (ms_simd - ms_scal).abs()
+            };
+            assert!(m_rel < 1e-13, "mono sum_sq rel={m_rel} len={len}");
+        }
+
+        // End-to-end DrAccumulator parity across 1/2/6/8 channels & 8/16/24/32-bit
+        for &bits in &[8u32, 16, 24, 32] {
+            let mask: i32 = match bits {
+                8 => 0x7F,
+                16 => 0x7FFF,
+                24 => 0x7F_FFFF,
+                _ => i32::MAX,
+            };
+            for &n_ch in &[1usize, 2, 6, 8] {
+                let n_frames = 350;
+                let ch_vecs: Vec<Vec<i32>> = (0..n_ch)
+                    .map(|c| {
+                        (0..n_frames)
+                            .map(|i| {
+                                let t = ((i as i64 * 131 + c as i64 * 37) % 1000) - 500;
+                                ((t * (mask as i64)) / 600) as i32
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                let mut acc_int = DrAccumulator::new(40, n_ch, bits); // 120 frames/block -> ~3 blocks
+                let mut acc_pln = DrAccumulator::new(40, n_ch, bits);
+
+                let splits = [1usize, 3, 7, 8, 15, 17, 100, 199];
+                let mut pos = 0usize;
+                let mut si = 0usize;
+                while pos < n_frames {
+                    let take = splits[si % splits.len()].min(n_frames - pos);
+                    let sub_slices: Vec<&[i32]> =
+                        ch_vecs.iter().map(|v| &v[pos..pos + take]).collect();
+                    let mut inter = Vec::with_capacity(take * n_ch);
+                    for i in 0..take {
+                        for c in 0..n_ch {
+                            inter.push(sub_slices[c][i]);
+                        }
+                    }
+                    acc_int.add_interleaved_i32(&inter);
+                    acc_pln.update_planar(&sub_slices, take);
+                    pos += take;
+                    si += 1;
+                }
+                assert_eq!(acc_pln.finalize(), acc_int.finalize(), "DR mismatch bits={bits} ch={n_ch}");
+            }
+        }
+    }
+
+    #[test]
+    fn bdi_and_forensic_bits_planar_match_interleaved_bit_for_bit() {
+        // 1. Direct bdi_24bit_slice scalar vs SIMD on unaligned boundary lengths
+        let raw = gen_i32_pattern(300, 2424);
+        for &len in &[0usize, 1, 3, 7, 8, 15, 17, 63, 257] {
+            let s = &raw[2..2 + len];
+            let (mut a1, mut g1, mut z1) = (0u64, 0u64, [0u64; 32]);
+            let (mut a2, mut g2, mut z2) = (0u64, 0u64, [0u64; 32]);
+            bdi_24bit_slice(s, &mut a1, &mut g1, &mut z1);
+            bdi_24bit_slice_scalar(s, &mut a2, &mut g2, &mut z2);
+            assert_eq!((a1, g1, z1), (a2, g2, z2), "bdi_24bit_slice mismatch len={len}");
+        }
+
+        // 2. Full StreamingBitDepthAccumulator + ForensicBitsAccumulator planar vs interleaved
+        for &bits in &[24u32, 32] {
+            for &n_ch in &[1usize, 2, 6, 8] {
+                let n_frames = 2500;
+                let ch_vecs: Vec<Vec<i32>> = (0..n_ch)
+                    .map(|c| {
+                        (0..n_frames)
+                            .map(|i| {
+                                let base = ((i as i32).wrapping_mul(97 + c as i32) & 0x3F_FFFF) - 0x20_0000;
+                                if bits == 32 { base << 8 } else { base }
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                let mut bdi_int = StreamingBitDepthAccumulator::new(bits, n_frames as u64);
+                let mut bdi_pln = StreamingBitDepthAccumulator::new(bits, n_frames as u64);
+                let mut fb_int = ForensicBitsAccumulator::new(bits, 176_400, n_ch);
+                let mut fb_pln = ForensicBitsAccumulator::new(bits, 176_400, n_ch);
+
+                let splits = [1usize, 3, 7, 8, 15, 17, 500, 1949];
+                let mut pos = 0usize;
+                let mut si = 0usize;
+                while pos < n_frames {
+                    let take = splits[si % splits.len()].min(n_frames - pos);
+                    let sub_slices: Vec<&[i32]> =
+                        ch_vecs.iter().map(|v| &v[pos..pos + take]).collect();
+                    let mut inter = Vec::with_capacity(take * n_ch);
+                    for i in 0..take {
+                        for c in 0..n_ch {
+                            inter.push(sub_slices[c][i]);
+                        }
+                    }
+                    bdi_int.add_block_i32(&inter, take, 0);
+                    bdi_pln.update_planar(&sub_slices, take, 0);
+                    fb_int.add_interleaved_i32(&inter);
+                    fb_pln.update_planar(&sub_slices, take);
+                    pos += take;
+                    si += 1;
+                }
+
+                let f_int = fb_int.finalize();
+                let f_pln = fb_pln.finalize();
+                assert_eq!(f_pln.is_padded_16_in_24, f_int.is_padded_16_in_24);
+                assert_eq!(f_pln.trailing_zeros_lsb, f_int.trailing_zeros_lsb);
+                assert_eq!(f_pln.lsb8_entropy_bits, f_int.lsb8_entropy_bits);
+                assert_eq!(f_pln.lsb8_occupied_bins, f_int.lsb8_occupied_bins);
+                assert_eq!(f_pln.lsb8_inner_occupancy, f_int.lsb8_inner_occupancy);
+                assert_eq!(f_pln.low_passage_samples, f_int.low_passage_samples);
+                assert_eq!(f_pln.median_lattice_step, f_int.median_lattice_step);
+                assert_eq!(f_pln.is_24bit_scaled_comb, f_int.is_24bit_scaled_comb);
+                assert_eq!(f_pln.is_dop_stream, f_int.is_dop_stream);
+                assert_eq!(f_pln.dop_pairs_inspected, f_int.dop_pairs_inspected);
+                assert_eq!(f_pln.dop_ratio, f_int.dop_ratio);
+
+                let r_int = bdi_int.finalize(Some(f_int));
+                let r_pln = bdi_pln.finalize(Some(f_pln));
+                assert_eq!(r_pln.grid16_fraction_pct, r_int.grid16_fraction_pct);
+                assert_eq!(r_pln.effective_resolution_bits, r_int.effective_resolution_bits);
+                assert_eq!(r_pln.lsbs, r_int.lsbs);
+            }
+        }
     }
 }

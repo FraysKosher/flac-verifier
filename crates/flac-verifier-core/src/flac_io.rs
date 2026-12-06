@@ -351,6 +351,290 @@ pub fn parse_flac_header_reader<R: Read>(reader: &mut R) -> Result<ParsedFlacHea
     })
 }
 
+/// Maximum embedded picture payload accepted (25 MiB).
+pub const MAX_FLAC_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+
+/// Combined header, Vorbis tags, and optional front-cover picture extracted in one open.
+#[derive(Debug, Clone)]
+pub struct FlacHeaderMetadataBundle {
+    pub header: ParsedFlacHeader,
+    pub tags: FlacVorbisTags,
+    pub first_picture: Option<FlacPicture>,
+}
+
+fn parse_vorbis_comment_payload(payload: &[u8]) -> (Option<String>, Option<FlacVorbisTags>) {
+    if payload.len() < 4 {
+        return (None, None);
+    }
+    let vlen = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    let Some(end) = 4usize.checked_add(vlen).filter(|&e| e <= payload.len()) else {
+        return (None, None);
+    };
+    let raw = String::from_utf8_lossy(&payload[4..end]);
+    let trimmed = raw.trim();
+    let vendor = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    };
+    if end + 4 > payload.len() {
+        return (vendor, None);
+    }
+    let count = u32::from_le_bytes([
+        payload[end],
+        payload[end + 1],
+        payload[end + 2],
+        payload[end + 3],
+    ]) as usize;
+    let mut pos = end + 4;
+    let mut tags = FlacVorbisTags::default();
+    let mut date_fallback = String::new();
+    let mut orig_date = String::new();
+    let mut album_artist_space = String::new();
+    let mut track_fallback = String::new();
+    let mut disc_fallback = String::new();
+
+    for _ in 0..count.min(4096) {
+        if pos + 4 > payload.len() {
+            break;
+        }
+        let clen = u32::from_le_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ]) as usize;
+        pos += 4;
+        let Some(cend) = pos.checked_add(clen).filter(|&e| e <= payload.len()) else {
+            break;
+        };
+        let entry = String::from_utf8_lossy(&payload[pos..cend]);
+        pos = cend;
+        if let Some((k_raw, v_raw)) = entry.split_once('=') {
+            let val = v_raw.trim();
+            if val.is_empty() {
+                continue;
+            }
+            let key = k_raw.trim().to_ascii_lowercase();
+            match key.as_str() {
+                "title" if tags.title.is_empty() => tags.title = val.to_string(),
+                "artist" if tags.artist.is_empty() => tags.artist = val.to_string(),
+                "albumartist" if tags.album_artist.is_empty() => {
+                    tags.album_artist = val.to_string()
+                }
+                "album artist" if album_artist_space.is_empty() => {
+                    album_artist_space = val.to_string()
+                }
+                "album" if tags.album.is_empty() => tags.album = val.to_string(),
+                "date" if tags.date.is_empty() => tags.date = val.to_string(),
+                "year" if date_fallback.is_empty() => date_fallback = val.to_string(),
+                "originaldate" if orig_date.is_empty() => orig_date = val.to_string(),
+                "tracknumber" if tags.track_number.is_empty() => {
+                    tags.track_number = val.to_string()
+                }
+                "track" if track_fallback.is_empty() => track_fallback = val.to_string(),
+                "discnumber" if tags.disc_number.is_empty() => {
+                    tags.disc_number = val.to_string()
+                }
+                "disc" if disc_fallback.is_empty() => disc_fallback = val.to_string(),
+                _ => {}
+            }
+        }
+    }
+    if tags.album_artist.is_empty() {
+        tags.album_artist = album_artist_space;
+    }
+    if tags.date.is_empty() {
+        tags.date = if !date_fallback.is_empty() {
+            date_fallback
+        } else {
+            orig_date
+        };
+    }
+    if tags.track_number.is_empty() {
+        tags.track_number = track_fallback;
+    }
+    if tags.disc_number.is_empty() {
+        tags.disc_number = disc_fallback;
+    }
+    (vendor, Some(tags))
+}
+
+/// Parses FLAC STREAMINFO, Vorbis comments, and optionally the front-cover picture
+/// in a single sequential stream pass (`picture_type == 3` prioritized, capped at 25 MiB).
+pub fn read_flac_header_bundle_reader<R: Read + Seek>(
+    mut reader: R,
+    include_picture: bool,
+) -> Result<FlacHeaderMetadataBundle, String> {
+    let start_pos = reader
+        .stream_position()
+        .map_err(|e| format!("FLACHeaderError: {e}"))?;
+    let total_len = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| format!("FLACHeaderError: {e}"))?;
+    reader
+        .seek(SeekFrom::Start(start_pos))
+        .map_err(|e| format!("FLACHeaderError: {e}"))?;
+
+    let mut bytes_read: u64 = 0;
+
+    let mut magic = [0u8; 4];
+    reader
+        .read_exact(&mut magic)
+        .map_err(|e| format!("FLACNoHeaderError: {e}"))?;
+    bytes_read += 4;
+    if &magic != b"fLaC" {
+        return Err("FLACNoHeaderError: missing fLaC signature".to_string());
+    }
+
+    let mut hdr = [0u8; 4];
+    reader
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("FLACHeaderError: {e}"))?;
+    bytes_read += 4;
+    let mut is_last = (hdr[0] & 0x80) != 0;
+    let block_type = hdr[0] & 0x7F;
+    let block_len = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+
+    if block_type != 0 || block_len != 34 {
+        return Err(format!(
+            "FLACHeaderError: expected STREAMINFO (type 0, len 34), got type {block_type} len {block_len}"
+        ));
+    }
+
+    let mut si = [0u8; 34];
+    reader
+        .read_exact(&mut si)
+        .map_err(|e| format!("FLACHeaderError: truncated STREAMINFO ({e})"))?;
+    bytes_read += 34;
+
+    let packed = u64::from_be_bytes([
+        si[10], si[11], si[12], si[13], si[14], si[15], si[16], si[17],
+    ]);
+    let sample_rate = ((packed >> 44) & 0xF_FFFF) as u32;
+    let channels = (((packed >> 41) & 0x7) as u32) + 1;
+    let bits_per_sample = (((packed >> 36) & 0x1F) as u32) + 1;
+    let total_samples = packed & 0xF_FFFF_FFFF;
+
+    if sample_rate == 0 {
+        return Err("FLACHeaderError: sample_rate is 0".to_string());
+    }
+
+    let mut md5_bytes = [0u8; 16];
+    md5_bytes.copy_from_slice(&si[18..34]);
+
+    let mut vendor: Option<String> = None;
+    let mut album_tag: Option<String> = None;
+    let mut tags = FlacVorbisTags::default();
+    let mut parsed_tags = false;
+    let mut front_pic: Option<FlacPicture> = None;
+    let mut fallback_pic: Option<FlacPicture> = None;
+
+    while !is_last {
+        reader
+            .read_exact(&mut hdr)
+            .map_err(|e| format!("FLACHeaderError: truncated metadata header ({e})"))?;
+        bytes_read += 4;
+        is_last = (hdr[0] & 0x80) != 0;
+        let btype = hdr[0] & 0x7F;
+        let blen = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+
+        if btype == 127 {
+            return Err("FLACHeaderError: invalid metadata block type 127".to_string());
+        }
+
+        if btype == 4 && blen >= 4 && !parsed_tags {
+            let mut payload = Vec::with_capacity(blen.min(65_536));
+            reader
+                .by_ref()
+                .take(blen as u64)
+                .read_to_end(&mut payload)
+                .map_err(|e| format!("FLACHeaderError: truncated VORBIS_COMMENT ({e})"))?;
+            if payload.len() != blen {
+                return Err(
+                    "FLACHeaderError: truncated VORBIS_COMMENT (failed to fill whole buffer)"
+                        .to_string(),
+                );
+            }
+            bytes_read += blen as u64;
+            let (v, t_opt) = parse_vorbis_comment_payload(&payload);
+            if vendor.is_none() {
+                vendor = v;
+            }
+            if let Some(t) = t_opt {
+                if !t.album.is_empty() {
+                    album_tag = Some(t.album.clone());
+                }
+                tags = t;
+                parsed_tags = true;
+            }
+        } else if btype == 6
+            && include_picture
+            && front_pic.is_none()
+            && blen >= 32
+            && blen <= MAX_FLAC_IMAGE_BYTES.saturating_add(4096)
+        {
+            let mut payload = Vec::with_capacity(blen.min(65_536));
+            reader
+                .by_ref()
+                .take(blen as u64)
+                .read_to_end(&mut payload)
+                .map_err(|e| format!("FLACHeaderError: truncated PICTURE ({e})"))?;
+            if payload.len() != blen {
+                return Err(
+                    "FLACHeaderError: truncated PICTURE (failed to fill whole buffer)".to_string(),
+                );
+            }
+            bytes_read += blen as u64;
+            if let Some(pic) = parse_picture_block(&payload, MAX_FLAC_IMAGE_BYTES) {
+                if pic.picture_type == 3 {
+                    front_pic = Some(pic);
+                } else if fallback_pic.is_none() {
+                    fallback_pic = Some(pic);
+                }
+            }
+        } else {
+            let rem = blen as u64;
+            if start_pos.saturating_add(bytes_read).saturating_add(rem) > total_len {
+                return Err("FLACHeaderError: truncated metadata block (unexpected EOF)".to_string());
+            }
+            if rem > 0 {
+                reader
+                    .seek(SeekFrom::Current(rem as i64))
+                    .map_err(|e| format!("FLACHeaderError: truncated metadata block ({e})"))?;
+                bytes_read += rem;
+            }
+        }
+    }
+
+    Ok(FlacHeaderMetadataBundle {
+        header: ParsedFlacHeader {
+            sample_rate,
+            channels,
+            bits_per_sample,
+            total_samples,
+            md5_bytes,
+            vendor,
+            album_tag,
+            audio_data_offset: bytes_read,
+        },
+        tags,
+        first_picture: front_pic.or(fallback_pic),
+    })
+}
+
+/// Convenience file-path wrapper around `read_flac_header_bundle_reader`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_flac_header_bundle(
+    path: &Path,
+    include_picture: bool,
+) -> Result<FlacHeaderMetadataBundle, String> {
+    let norm = normalize_path_fs(path);
+    let file = retry_io(|| File::open(&norm)).map_err(|e| format!("OSError: {e}"))?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    read_flac_header_bundle_reader(reader, include_picture)
+}
+
 /// Parses FLAC STREAMINFO and Vorbis vendor metadata without decoding frames.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn parse_flac_header(path: &Path) -> Result<ParsedFlacHeader, String> {
@@ -411,27 +695,106 @@ const fn build_crc16_table() -> [u16; 256] {
     table
 }
 
-const CRC8_TABLE: [u8; 256] = build_crc8_table();
-const CRC16_TABLE: [u16; 256] = build_crc16_table();
+const fn build_crc8_slice8() -> [[u8; 256]; 8] {
+    let mut tables = [[0u8; 256]; 8];
+    tables[0] = build_crc8_table();
+    let mut k = 1usize;
+    while k < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            tables[k][i] = tables[0][tables[k - 1][i] as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    tables
+}
+
+const fn build_crc16_slice8() -> [[u16; 256]; 8] {
+    let mut tables = [[0u16; 256]; 8];
+    tables[0] = build_crc16_table();
+    let mut k = 1usize;
+    while k < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[k - 1][i];
+            tables[k][i] = (prev << 8) ^ tables[0][(prev >> 8) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    tables
+}
+
+const CRC8_SLICE8: [[u8; 256]; 8] = build_crc8_slice8();
+const CRC16_SLICE8: [[u16; 256]; 8] = build_crc16_slice8();
+
+/// Slicing-by-8 incremental FLAC CRC-8 (polynomial 0x07).
+#[inline]
+fn crc8_flac_update(mut crc: u8, data: &[u8]) -> u8 {
+    let mut i = 0usize;
+    let len = data.len();
+    let t = &CRC8_SLICE8;
+    while i + 8 <= len {
+        let d = &data[i..i + 8];
+        crc = t[7][(crc ^ d[0]) as usize]
+            ^ t[6][d[1] as usize]
+            ^ t[5][d[2] as usize]
+            ^ t[4][d[3] as usize]
+            ^ t[3][d[4] as usize]
+            ^ t[2][d[5] as usize]
+            ^ t[1][d[6] as usize]
+            ^ t[0][d[7] as usize];
+        i += 8;
+    }
+    let t0 = &t[0];
+    while i < len {
+        crc = t0[(crc ^ data[i]) as usize];
+        i += 1;
+    }
+    crc
+}
 
 /// Table-driven FLAC CRC-8 (polynomial 0x07).
+#[cfg(test)]
 #[inline]
 fn crc8_flac(data: &[u8]) -> u8 {
-    let mut crc = 0u8;
-    for &b in data {
-        crc = CRC8_TABLE[(crc ^ b) as usize];
+    crc8_flac_update(0, data)
+}
+
+/// Slicing-by-8 incremental FLAC CRC-16 (polynomial 0x8005).
+#[inline]
+fn crc16_flac_update(mut crc: u16, data: &[u8]) -> u16 {
+    let mut i = 0usize;
+    let len = data.len();
+    let t = &CRC16_SLICE8;
+    while i + 8 <= len {
+        let d = &data[i..i + 8];
+        let a0 = ((crc >> 8) as u8 ^ d[0]) as usize;
+        let a1 = ((crc as u8) ^ d[1]) as usize;
+        crc = t[7][a0]
+            ^ t[6][a1]
+            ^ t[5][d[2] as usize]
+            ^ t[4][d[3] as usize]
+            ^ t[3][d[4] as usize]
+            ^ t[2][d[5] as usize]
+            ^ t[1][d[6] as usize]
+            ^ t[0][d[7] as usize];
+        i += 8;
+    }
+    let t0 = &t[0];
+    while i < len {
+        crc = (crc << 8) ^ t0[((crc >> 8) as u8 ^ data[i]) as usize];
+        i += 1;
     }
     crc
 }
 
 /// Table-driven FLAC CRC-16 (polynomial 0x8005).
+#[cfg(test)]
 #[inline]
 fn crc16_flac(data: &[u8]) -> u16 {
-    let mut crc = 0u16;
-    for &b in data {
-        crc = (crc << 8) ^ CRC16_TABLE[((crc >> 8) as u8 ^ b) as usize];
-    }
-    crc
+    crc16_flac_update(0, data)
 }
 
 struct FlacBitReader<R: Read> {
@@ -443,7 +806,12 @@ struct FlacBitReader<R: Read> {
     bit_buf: u64,
     bits_in_buf: u32,
     eof: bool,
-    frame_bytes: Vec<u8>,
+    frame_bytes_len: usize,
+    in_frame_header: bool,
+    crc8_acc: u8,
+    crc16_acc: u16,
+    crc_tail: [u8; 16],
+    crc_tail_len: usize,
 }
 
 impl<R: Read> FlacBitReader<R> {
@@ -457,40 +825,126 @@ impl<R: Read> FlacBitReader<R> {
             bit_buf: 0,
             bits_in_buf: 0,
             eof: false,
-            frame_bytes: Vec::with_capacity(65536),
+            frame_bytes_len: 0,
+            in_frame_header: false,
+            crc8_acc: 0,
+            crc16_acc: 0,
+            crc_tail: [0u8; 16],
+            crc_tail_len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_crc_span_fields(
+        span: &[u8],
+        crc_tail: &mut [u8; 16],
+        crc_tail_len: &mut usize,
+        crc8_acc: &mut u8,
+        crc16_acc: &mut u16,
+        in_frame_header: bool,
+    ) {
+        if span.is_empty() {
+            return;
+        }
+        if span.len() >= 8 {
+            if *crc_tail_len > 0 {
+                let tail = &crc_tail[..*crc_tail_len];
+                if in_frame_header {
+                    *crc8_acc = crc8_flac_update(*crc8_acc, tail);
+                }
+                *crc16_acc = crc16_flac_update(*crc16_acc, tail);
+            }
+            let body = &span[..span.len() - 8];
+            if !body.is_empty() {
+                if in_frame_header {
+                    *crc8_acc = crc8_flac_update(*crc8_acc, body);
+                }
+                *crc16_acc = crc16_flac_update(*crc16_acc, body);
+            }
+            crc_tail[..8].copy_from_slice(&span[span.len() - 8..]);
+            *crc_tail_len = 8;
+        } else {
+            let combined = *crc_tail_len + span.len();
+            crc_tail[*crc_tail_len..combined].copy_from_slice(span);
+            if combined > 8 {
+                let flush_n = combined - 8;
+                let flush_slice = &crc_tail[..flush_n];
+                if in_frame_header {
+                    *crc8_acc = crc8_flac_update(*crc8_acc, flush_slice);
+                }
+                *crc16_acc = crc16_flac_update(*crc16_acc, flush_slice);
+                crc_tail.copy_within(flush_n..combined, 0);
+                *crc_tail_len = 8;
+            } else {
+                *crc_tail_len = combined;
+            }
         }
     }
 
     fn flush_crc_slice(&mut self) -> Result<(), FlacIoError> {
         let pending = self.pos - self.crc_buf_start;
         if pending > 0 {
-            if self.frame_bytes.len().saturating_add(pending) > Self::MAX_FLAC_FRAME_BYTES {
+            if self.frame_bytes_len.saturating_add(pending) > Self::MAX_FLAC_FRAME_BYTES {
                 return Err(FlacIoError::Decode(
                     "FLAC frame exceeds maximum allowed byte size".into(),
                 ));
             }
-            self.frame_bytes
-                .extend_from_slice(&self.buf[self.crc_buf_start..self.pos]);
+            self.frame_bytes_len += pending;
+            let span = &self.buf[self.crc_buf_start..self.pos];
+            Self::push_crc_span_fields(
+                span,
+                &mut self.crc_tail,
+                &mut self.crc_tail_len,
+                &mut self.crc8_acc,
+                &mut self.crc16_acc,
+                self.in_frame_header,
+            );
             self.crc_buf_start = self.pos;
         }
         Ok(())
     }
 
     fn start_frame_crc(&mut self) {
-        self.frame_bytes.clear();
+        self.in_frame_header = true;
+        self.crc8_acc = 0;
+        self.crc16_acc = 0;
         let rem_bytes = (self.bits_in_buf / 8) as usize;
-        for i in (0..rem_bytes).rev() {
-            let b = ((self.bit_buf >> (i * 8)) & 0xFF) as u8;
-            self.frame_bytes.push(b);
+        self.frame_bytes_len = rem_bytes;
+        for idx in 0..rem_bytes {
+            let shift = (rem_bytes - 1 - idx) * 8;
+            self.crc_tail[idx] = ((self.bit_buf >> shift) & 0xFF) as u8;
         }
+        self.crc_tail_len = rem_bytes;
         self.crc_buf_start = self.pos;
     }
 
-    fn consumed_frame_bytes(&mut self) -> Result<&[u8], FlacIoError> {
+    fn finish_frame_crc8(&mut self) -> Result<u8, FlacIoError> {
         self.flush_crc_slice()?;
-        let unread_bytes = (self.bits_in_buf / 8) as usize;
-        let end = self.frame_bytes.len().saturating_sub(unread_bytes);
-        Ok(&self.frame_bytes[..end])
+        debug_assert_eq!(self.bits_in_buf % 8, 0);
+        let unread = (self.bits_in_buf / 8) as usize;
+        let take = self.crc_tail_len.saturating_sub(unread);
+        if take > 0 {
+            let slice = &self.crc_tail[..take];
+            self.crc8_acc = crc8_flac_update(self.crc8_acc, slice);
+            self.crc16_acc = crc16_flac_update(self.crc16_acc, slice);
+            self.crc_tail.copy_within(take..self.crc_tail_len, 0);
+            self.crc_tail_len -= take;
+        }
+        self.in_frame_header = false;
+        Ok(self.crc8_acc)
+    }
+
+    fn finish_frame_crc16(&mut self) -> Result<u16, FlacIoError> {
+        self.flush_crc_slice()?;
+        debug_assert_eq!(self.bits_in_buf % 8, 0);
+        let unread = (self.bits_in_buf / 8) as usize;
+        let take = self.crc_tail_len.saturating_sub(unread);
+        if take > 0 {
+            self.crc16_acc = crc16_flac_update(self.crc16_acc, &self.crc_tail[..take]);
+            self.crc_tail.copy_within(take..self.crc_tail_len, 0);
+            self.crc_tail_len -= take;
+        }
+        Ok(self.crc16_acc)
     }
 
     #[inline]
@@ -535,7 +989,7 @@ impl<R: Read> FlacBitReader<R> {
                 return Ok(None);
             }
         }
-        if self.frame_bytes.len() + (self.pos - self.crc_buf_start) >= Self::MAX_FLAC_FRAME_BYTES {
+        if self.frame_bytes_len + (self.pos - self.crc_buf_start) >= Self::MAX_FLAC_FRAME_BYTES {
             return Err(FlacIoError::Decode(
                 "FLAC frame exceeds maximum allowed byte size".into(),
             ));
@@ -579,7 +1033,7 @@ impl<R: Read> FlacBitReader<R> {
             return Ok(true);
         }
         if self.pos + 8 <= self.len
-            && self.frame_bytes.len() + (self.pos - self.crc_buf_start) + 8
+            && self.frame_bytes_len + (self.pos - self.crc_buf_start) + 8
                 <= Self::MAX_FLAC_FRAME_BYTES
         {
             self.refill_fast();
@@ -765,25 +1219,18 @@ fn decode_residual_i64<R: Read>(
             let k = param as u32;
             if k == 0 {
                 for slot in &mut out[idx..idx + count] {
-                    let u = br.read_unary_zeros()?;
-                    *slot = ((u >> 1) as i64) ^ -((u & 1) as i64);
-                }
-            } else {
-                let r_mask = (1u64 << k) - 1;
-                let need_fast = k + 1;
-                for slot in &mut out[idx..idx + count] {
-                    if br.bits_in_buf < 32
+                    if br.bits_in_buf < 16
                         && br.pos + 8 <= br.len
-                        && br.frame_bytes.len() + (br.pos - br.crc_buf_start) + 8
+                        && br.frame_bytes_len + (br.pos - br.crc_buf_start) + 8
                             <= FlacBitReader::<R>::MAX_FLAC_FRAME_BYTES
                     {
                         br.refill_fast();
                     }
                     let avail = br.bits_in_buf;
-                    let q = if avail > need_fast {
+                    let u = if avail > 0 {
                         let mask = if avail == 64 { !0u64 } else { (1u64 << avail) - 1 };
                         let lz = ((br.bit_buf & mask) << (64 - avail)).leading_zeros();
-                        if lz + need_fast <= avail {
+                        if lz < avail {
                             br.bits_in_buf = avail - lz - 1;
                             lz as u64
                         } else {
@@ -792,13 +1239,38 @@ fn decode_residual_i64<R: Read>(
                     } else {
                         br.read_unary_zeros()?
                     };
-                    let r = if br.bits_in_buf >= k {
-                        br.bits_in_buf -= k;
-                        (br.bit_buf >> br.bits_in_buf) & r_mask
+                    *slot = ((u >> 1) as i64) ^ -((u & 1) as i64);
+                }
+            } else {
+                let r_mask = (1u64 << k) - 1;
+                let need_fast = k + 1;
+                for slot in &mut out[idx..idx + count] {
+                    if br.bits_in_buf < 32
+                        && br.pos + 8 <= br.len
+                        && br.frame_bytes_len + (br.pos - br.crc_buf_start) + 8
+                            <= FlacBitReader::<R>::MAX_FLAC_FRAME_BYTES
+                    {
+                        br.refill_fast();
+                    }
+                    let avail = br.bits_in_buf;
+                    let u = if avail >= need_fast {
+                        let mask = if avail == 64 { !0u64 } else { (1u64 << avail) - 1 };
+                        let lz = ((br.bit_buf & mask) << (64 - avail)).leading_zeros();
+                        if lz + need_fast <= avail {
+                            let rem = avail - lz - 1 - k;
+                            let r = (br.bit_buf >> rem) & r_mask;
+                            br.bits_in_buf = rem;
+                            ((lz as u64) << k) | r
+                        } else {
+                            let q = br.read_unary_zeros()?;
+                            let r = br.read_bits(k)?;
+                            (q << k) | r
+                        }
                     } else {
-                        br.read_bits(k)?
+                        let q = br.read_unary_zeros()?;
+                        let r = br.read_bits(k)?;
+                        (q << k) | r
                     };
-                    let u = (q << k) | r;
                     *slot = ((u >> 1) as i64) ^ -((u & 1) as i64);
                 }
             }
@@ -907,6 +1379,79 @@ fn decode_subframe_i64<R: Read>(
         }
         decode_residual_i64(br, block_size, order, out)?;
         match order {
+            1 => {
+                let c0 = coeffs[0];
+                let mut s0 = out[0];
+                for slot in &mut out[1..block_size] {
+                    let v = slot.wrapping_add(c0.wrapping_mul(s0) >> shift);
+                    *slot = v;
+                    s0 = v;
+                }
+            }
+            2 => {
+                let [c0, c1] = [coeffs[0], coeffs[1]];
+                let [mut s1, mut s0] = [out[0], out[1]];
+                for slot in &mut out[2..block_size] {
+                    let sum = c0.wrapping_mul(s0).wrapping_add(c1.wrapping_mul(s1));
+                    let v = slot.wrapping_add(sum >> shift);
+                    *slot = v;
+                    s1 = s0;
+                    s0 = v;
+                }
+            }
+            3 => {
+                let [c0, c1, c2] = [coeffs[0], coeffs[1], coeffs[2]];
+                let [mut s2, mut s1, mut s0] = [out[0], out[1], out[2]];
+                for slot in &mut out[3..block_size] {
+                    let sum = c0.wrapping_mul(s0)
+                        .wrapping_add(c1.wrapping_mul(s1))
+                        .wrapping_add(c2.wrapping_mul(s2));
+                    let v = slot.wrapping_add(sum >> shift);
+                    *slot = v;
+                    s2 = s1;
+                    s1 = s0;
+                    s0 = v;
+                }
+            }
+            4 => {
+                let [c0, c1, c2, c3] = [coeffs[0], coeffs[1], coeffs[2], coeffs[3]];
+                let [mut s3, mut s2, mut s1, mut s0] = [out[0], out[1], out[2], out[3]];
+                for slot in &mut out[4..block_size] {
+                    let sum = c0.wrapping_mul(s0)
+                        .wrapping_add(c1.wrapping_mul(s1))
+                        .wrapping_add(c2.wrapping_mul(s2))
+                        .wrapping_add(c3.wrapping_mul(s3));
+                    let v = slot.wrapping_add(sum >> shift);
+                    *slot = v;
+                    s3 = s2;
+                    s2 = s1;
+                    s1 = s0;
+                    s0 = v;
+                }
+            }
+            6 => {
+                let [c0, c1, c2, c3, c4, c5] = [
+                    coeffs[0], coeffs[1], coeffs[2], coeffs[3], coeffs[4], coeffs[5],
+                ];
+                let [mut s5, mut s4, mut s3, mut s2, mut s1, mut s0] =
+                    [out[0], out[1], out[2], out[3], out[4], out[5]];
+                for slot in &mut out[6..block_size] {
+                    let sum = c0.wrapping_mul(s0)
+                        .wrapping_add(c1.wrapping_mul(s1))
+                        .wrapping_add(c2.wrapping_mul(s2))
+                        .wrapping_add(c3.wrapping_mul(s3))
+                        .wrapping_add(c4.wrapping_mul(s4))
+                        .wrapping_add(c5.wrapping_mul(s5));
+                    let v = slot.wrapping_add(sum >> shift);
+                    *slot = v;
+                    s5 = s4;
+                    s4 = s3;
+                    s3 = s2;
+                    s2 = s1;
+                    s1 = s0;
+                    s0 = v;
+                }
+            }
             8 => {
                 let [c0, c1, c2, c3, c4, c5, c6, c7] = [
                     coeffs[0], coeffs[1], coeffs[2], coeffs[3],
@@ -941,27 +1486,77 @@ fn decode_subframe_i64<R: Read>(
                     s0 = v;
                 }
             }
+            10 => {
+                let [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9] = [
+                    coeffs[0], coeffs[1], coeffs[2], coeffs[3], coeffs[4],
+                    coeffs[5], coeffs[6], coeffs[7], coeffs[8], coeffs[9],
+                ];
+                let [mut s9, mut s8, mut s7, mut s6, mut s5, mut s4, mut s3, mut s2, mut s1, mut s0] = [
+                    out[0], out[1], out[2], out[3], out[4],
+                    out[5], out[6], out[7], out[8], out[9],
+                ];
+                for slot in &mut out[10..block_size] {
+                    let sum = c0.wrapping_mul(s0)
+                        .wrapping_add(c1.wrapping_mul(s1))
+                        .wrapping_add(c2.wrapping_mul(s2))
+                        .wrapping_add(c3.wrapping_mul(s3))
+                        .wrapping_add(c4.wrapping_mul(s4))
+                        .wrapping_add(c5.wrapping_mul(s5))
+                        .wrapping_add(c6.wrapping_mul(s6))
+                        .wrapping_add(c7.wrapping_mul(s7))
+                        .wrapping_add(c8.wrapping_mul(s8))
+                        .wrapping_add(c9.wrapping_mul(s9));
+                    let v = slot.wrapping_add(sum >> shift);
+                    *slot = v;
+                    s9 = s8;
+                    s8 = s7;
+                    s7 = s6;
+                    s6 = s5;
+                    s5 = s4;
+                    s4 = s3;
+                    s3 = s2;
+                    s2 = s1;
+                    s1 = s0;
+                    s0 = v;
+                }
+            }
             12 => {
                 let [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11] = [
                     coeffs[0], coeffs[1], coeffs[2], coeffs[3],
                     coeffs[4], coeffs[5], coeffs[6], coeffs[7],
                     coeffs[8], coeffs[9], coeffs[10], coeffs[11],
                 ];
-                for i in 12..block_size {
-                    let w = &out[i - 12..i];
-                    let sum = c0.wrapping_mul(w[11])
-                        .wrapping_add(c1.wrapping_mul(w[10]))
-                        .wrapping_add(c2.wrapping_mul(w[9]))
-                        .wrapping_add(c3.wrapping_mul(w[8]))
-                        .wrapping_add(c4.wrapping_mul(w[7]))
-                        .wrapping_add(c5.wrapping_mul(w[6]))
-                        .wrapping_add(c6.wrapping_mul(w[5]))
-                        .wrapping_add(c7.wrapping_mul(w[4]))
-                        .wrapping_add(c8.wrapping_mul(w[3]))
-                        .wrapping_add(c9.wrapping_mul(w[2]))
-                        .wrapping_add(c10.wrapping_mul(w[1]))
-                        .wrapping_add(c11.wrapping_mul(w[0]));
-                    out[i] = out[i].wrapping_add(sum >> shift);
+                let [mut s11, mut s10, mut s9, mut s8, mut s7, mut s6, mut s5, mut s4, mut s3, mut s2, mut s1, mut s0] = [
+                    out[0], out[1], out[2], out[3], out[4], out[5],
+                    out[6], out[7], out[8], out[9], out[10], out[11],
+                ];
+                for slot in &mut out[12..block_size] {
+                    let sum = c0.wrapping_mul(s0)
+                        .wrapping_add(c1.wrapping_mul(s1))
+                        .wrapping_add(c2.wrapping_mul(s2))
+                        .wrapping_add(c3.wrapping_mul(s3))
+                        .wrapping_add(c4.wrapping_mul(s4))
+                        .wrapping_add(c5.wrapping_mul(s5))
+                        .wrapping_add(c6.wrapping_mul(s6))
+                        .wrapping_add(c7.wrapping_mul(s7))
+                        .wrapping_add(c8.wrapping_mul(s8))
+                        .wrapping_add(c9.wrapping_mul(s9))
+                        .wrapping_add(c10.wrapping_mul(s10))
+                        .wrapping_add(c11.wrapping_mul(s11));
+                    let v = slot.wrapping_add(sum >> shift);
+                    *slot = v;
+                    s11 = s10;
+                    s10 = s9;
+                    s9 = s8;
+                    s8 = s7;
+                    s7 = s6;
+                    s6 = s5;
+                    s5 = s4;
+                    s4 = s3;
+                    s3 = s2;
+                    s2 = s1;
+                    s1 = s0;
+                    s0 = v;
                 }
             }
             _ => {
@@ -970,11 +1565,26 @@ fn decode_subframe_i64<R: Read>(
                     c_rev[j] = coeffs[order - 1 - j];
                 }
                 let c_slice = &c_rev[..order];
+                let chunks4 = order / 4;
+                let rem4 = chunks4 * 4;
                 for i in order..block_size {
                     let w = &out[i - order..i];
-                    let mut sum = 0i64;
-                    for j in 0..order {
+                    let mut sum0 = 0i64;
+                    let mut sum1 = 0i64;
+                    let mut sum2 = 0i64;
+                    let mut sum3 = 0i64;
+                    let mut j = 0usize;
+                    while j < rem4 {
+                        sum0 = sum0.wrapping_add(c_slice[j].wrapping_mul(w[j]));
+                        sum1 = sum1.wrapping_add(c_slice[j + 1].wrapping_mul(w[j + 1]));
+                        sum2 = sum2.wrapping_add(c_slice[j + 2].wrapping_mul(w[j + 2]));
+                        sum3 = sum3.wrapping_add(c_slice[j + 3].wrapping_mul(w[j + 3]));
+                        j += 4;
+                    }
+                    let mut sum = sum0.wrapping_add(sum1).wrapping_add(sum2.wrapping_add(sum3));
+                    while j < order {
                         sum = sum.wrapping_add(c_slice[j].wrapping_mul(w[j]));
+                        j += 1;
                     }
                     out[i] = out[i].wrapping_add(sum >> shift);
                 }
@@ -994,25 +1604,21 @@ fn decode_subframe_i64<R: Read>(
     Ok(())
 }
 
-/// Pure-Rust RFC 9639 streaming decoder supporting 32-bit integer FLAC (`PCM_32`)
-/// over any `Read + Seek` stream.
-fn stream_flac_blocks_rfc9639_reader<R, F>(
+fn decode_rfc9639_frames<R, F>(
     mut reader: R,
     header: &ParsedFlacHeader,
     cancel: Option<&AtomicBool>,
-    mut on_block: F,
+    mut on_frame: F,
 ) -> Result<u64, FlacIoError>
 where
     R: Read + Seek,
-    F: FnMut(&[i32], usize, u64),
+    F: FnMut(&[Vec<i64>], usize, u64),
 {
     reader.seek(SeekFrom::Start(header.audio_data_offset))?;
     let mut br = FlacBitReader::new(reader);
 
     let expected_channels = header.channels as usize;
     let mut ch_bufs: Vec<Vec<i64>> = (0..expected_channels).map(|_| Vec::new()).collect();
-    let mut slab: Vec<i32> = Vec::with_capacity(FRAMES_BY_BLOCK * expected_channels);
-    let mut slab_offset: u64 = 0;
     let mut total_decoded: u64 = 0;
 
     while let Some(sync_word) = {
@@ -1058,7 +1664,7 @@ where
             _ => {}
         }
 
-        let expected_crc8 = crc8_flac(br.consumed_frame_bytes()?);
+        let expected_crc8 = br.finish_frame_crc8()?;
         let crc8 = br.read_bits(8)? as u8;
         if crc8 != expected_crc8 {
             return Err(FlacIoError::Decode(format!(
@@ -1103,7 +1709,7 @@ where
         }
 
         br.align_to_byte();
-        let expected_crc16 = crc16_flac(br.consumed_frame_bytes()?);
+        let expected_crc16 = br.finish_frame_crc16()?;
         let crc16 = br.read_bits(16)? as u16;
         if crc16 != expected_crc16 {
             return Err(FlacIoError::Decode(format!(
@@ -1142,6 +1748,30 @@ where
             _ => {}
         }
 
+        on_frame(&ch_bufs, block_size, total_decoded);
+        total_decoded += block_size as u64;
+    }
+
+    Ok(total_decoded)
+}
+
+/// Pure-Rust RFC 9639 streaming decoder supporting 32-bit integer FLAC (`PCM_32`)
+/// over any `Read + Seek` stream (interleaved `FRAMES_BY_BLOCK` slab output).
+fn stream_flac_blocks_rfc9639_reader<R, F>(
+    reader: R,
+    header: &ParsedFlacHeader,
+    cancel: Option<&AtomicBool>,
+    mut on_block: F,
+) -> Result<u64, FlacIoError>
+where
+    R: Read + Seek,
+    F: FnMut(&[i32], usize, u64),
+{
+    let expected_channels = header.channels as usize;
+    let mut slab: Vec<i32> = Vec::with_capacity(FRAMES_BY_BLOCK * expected_channels);
+    let mut slab_offset: u64 = 0;
+
+    let total_decoded = decode_rfc9639_frames(reader, header, cancel, |ch_bufs, block_size, _| {
         let mut frame_idx = 0usize;
         while frame_idx < block_size {
             let slab_frames = slab.len() / expected_channels;
@@ -1167,7 +1797,7 @@ where
                 }
             } else {
                 for i in frame_idx..frame_idx + take {
-                    for c in &ch_bufs {
+                    for c in ch_bufs {
                         slab.push(c[i] as i32);
                     }
                 }
@@ -1180,14 +1810,63 @@ where
                 slab.clear();
             }
         }
-
-        total_decoded += block_size as u64;
-    }
+    })?;
 
     if !slab.is_empty() {
         let rem_frames = slab.len() / expected_channels;
         on_block(&slab, rem_frames, slab_offset);
     }
+
+    if header.total_samples > 0 && total_decoded != header.total_samples {
+        return Err(FlacIoError::TruncatedStream {
+            decoded: total_decoded,
+            declared: header.total_samples,
+        });
+    }
+
+    Ok(total_decoded)
+}
+
+/// Pure-Rust RFC 9639 planar streaming decoder supporting 32-bit integer FLAC (`PCM_32`)
+/// without an intermediate 2 MiB interleave slab.
+fn stream_flac_planar_rfc9639_reader<R, F>(
+    reader: R,
+    header: &ParsedFlacHeader,
+    cancel: Option<&AtomicBool>,
+    mut on_block: F,
+) -> Result<u64, FlacIoError>
+where
+    R: Read + Seek,
+    F: FnMut(&[&[i32]], usize, u64),
+{
+    let expected_channels = header.channels as usize;
+    let mut ch_i32: Vec<Vec<i32>> = (0..expected_channels).map(|_| Vec::new()).collect();
+
+    let total_decoded = decode_rfc9639_frames(reader, header, cancel, |ch_bufs, block_size, offset| {
+        for ch in 0..expected_channels {
+            if ch_i32[ch].len() < block_size {
+                ch_i32[ch].resize(block_size, 0);
+            }
+            for (dst, &src) in ch_i32[ch][..block_size]
+                .iter_mut()
+                .zip(ch_bufs[ch][..block_size].iter())
+            {
+                *dst = src as i32;
+            }
+        }
+        if expected_channels <= 8 {
+            let mut slices: [&[i32]; 8] = [&[]; 8];
+            for ch in 0..expected_channels {
+                slices[ch] = &ch_i32[ch][..block_size];
+            }
+            on_block(&slices[..expected_channels], block_size, offset);
+        } else {
+            let slices: Vec<&[i32]> = (0..expected_channels)
+                .map(|ch| &ch_i32[ch][..block_size])
+                .collect();
+            on_block(&slices, block_size, offset);
+        }
+    })?;
 
     if header.total_samples > 0 && total_decoded != header.total_samples {
         return Err(FlacIoError::TruncatedStream {
@@ -1305,6 +1984,81 @@ where
     if !slab.is_empty() {
         let rem_frames = slab.len() / channels;
         on_block(&slab, rem_frames, slab_offset);
+    }
+
+    if header.total_samples > 0 && total_decoded != header.total_samples {
+        return Err(FlacIoError::TruncatedStream {
+            decoded: total_decoded,
+            declared: header.total_samples,
+        });
+    }
+
+    Ok(total_decoded)
+}
+
+/// Cancellable planar FLAC streaming decoder that yields per-channel `i32` slices
+/// directly (`&[&[i32]]`, `n_frames`, `sample_offset`) with zero 2 MiB interleave slab copy.
+pub fn stream_flac_planar_cancellable<R, F>(
+    mut reader: R,
+    header: &ParsedFlacHeader,
+    cancel: Option<&AtomicBool>,
+    mut on_block: F,
+) -> Result<u64, FlacIoError>
+where
+    R: Read + Seek,
+    F: FnMut(&[&[i32]], usize, u64),
+{
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(FlacIoError::Cancelled);
+    }
+    if header.bits_per_sample > 24 {
+        return stream_flac_planar_rfc9639_reader(reader, header, cancel, on_block);
+    }
+
+    reader.seek(SeekFrom::Start(0))?;
+    let mut flac_reader =
+        claxon::FlacReader::new(reader).map_err(|e| FlacIoError::Decode(e.to_string()))?;
+
+    let channels = header.channels as usize;
+    let mut blocks = flac_reader.blocks();
+    let mut decode_buf: Vec<i32> = Vec::new();
+    let mut total_decoded: u64 = 0;
+
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(FlacIoError::Cancelled);
+        }
+        match blocks.read_next_or_eof(decode_buf) {
+            Ok(Some(block)) => {
+                let n_frames = block.duration() as usize;
+                let block_ch = block.channels() as usize;
+                if block_ch != channels {
+                    return Err(FlacIoError::Decode(format!(
+                        "channel count changed mid-stream: expected {channels}, got {block_ch}"
+                    )));
+                }
+
+                if n_frames > 0 {
+                    if channels <= 8 {
+                        let mut slices: [&[i32]; 8] = [&[]; 8];
+                        for ch in 0..channels {
+                            slices[ch] = &block.channel(ch as u32)[..n_frames];
+                        }
+                        on_block(&slices[..channels], n_frames, total_decoded);
+                    } else {
+                        let slices: Vec<&[i32]> = (0..channels)
+                            .map(|ch| &block.channel(ch as u32)[..n_frames])
+                            .collect();
+                        on_block(&slices, n_frames, total_decoded);
+                    }
+                }
+
+                total_decoded += n_frames as u64;
+                decode_buf = block.into_buffer();
+            }
+            Ok(None) => break,
+            Err(err) => return Err(FlacIoError::Decode(err.to_string())),
+        }
     }
 
     if header.total_samples > 0 && total_decoded != header.total_samples {
@@ -1546,7 +2300,6 @@ pub fn read_flac_pictures(path: &Path, max_bytes: usize) -> Vec<FlacPicture> {
     pics
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn parse_picture_block(payload: &[u8], max_bytes: usize) -> Option<FlacPicture> {
     let mut pos = 0usize;
     let read_u32 = |buf: &[u8], p: &mut usize| -> Option<u32> {
@@ -2001,5 +2754,313 @@ mod tests {
             matches!(err16, FlacIoError::Decode(ref m) if m.contains("CRC-16")),
             "expected CRC-16 mismatch, got: {err16:?}"
         );
+
+        // 4. Planar stream on the same 32-bit LPC+Rice multi-frame FLAC must match bit-for-bit.
+        let mut decoded_planar = Vec::new();
+        let mut expected_off = 0u64;
+        let n_pln = stream_flac_planar_cancellable(
+            std::io::Cursor::new(&flac),
+            &header,
+            None,
+            |channels, nf, off| {
+                assert_eq!(channels.len(), 1);
+                assert_eq!(channels[0].len(), nf);
+                assert_eq!(off, expected_off);
+                expected_off += nf as u64;
+                decoded_planar.extend_from_slice(channels[0]);
+            },
+        )
+        .expect("planar decode 32-bit LPC+Rice");
+        assert_eq!(n_pln, total_samples);
+        assert_eq!(decoded_planar, expected_all);
+    }
+
+    #[test]
+    fn crc8_and_crc16_slicing8_match_bitwise_reference_all_alignments_and_lengths() {
+        fn crc8_ref(data: &[u8]) -> u8 {
+            let mut crc = 0u8;
+            for &b in data {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if (crc & 0x80) != 0 { (crc << 1) ^ 0x07 } else { crc << 1 };
+                }
+            }
+            crc
+        }
+        fn crc16_ref(data: &[u8]) -> u16 {
+            let mut crc = 0u16;
+            for &b in data {
+                crc ^= (b as u16) << 8;
+                for _ in 0..8 {
+                    crc = if (crc & 0x8000) != 0 { (crc << 1) ^ 0x8005 } else { crc << 1 };
+                }
+            }
+            crc
+        }
+        let mut buf = Vec::with_capacity(4200);
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        for _ in 0..4200 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            buf.push((x & 0xFF) as u8);
+        }
+        for &offset in &[0usize, 1, 2, 3, 7] {
+            for &len in &[0usize, 1, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257, 4099] {
+                let sl = &buf[offset..offset + len];
+                assert_eq!(crc8_flac(sl), crc8_ref(sl), "crc8 off={offset} len={len}");
+                assert_eq!(crc16_flac(sl), crc16_ref(sl), "crc16 off={offset} len={len}");
+                // Split across odd boundary to verify incremental update
+                let split = (len / 3).min(len);
+                let c8 = crc8_flac_update(crc8_flac_update(0, &sl[..split]), &sl[split..]);
+                let c16 = crc16_flac_update(crc16_flac_update(0, &sl[..split]), &sl[split..]);
+                assert_eq!(c8, crc8_ref(sl));
+                assert_eq!(c16, crc16_ref(sl));
+            }
+        }
+    }
+
+    #[test]
+    fn stream_flac_planar_matches_interleaved_for_8_16_24_32bit_and_1_2_6_8_channels() {
+        fn build_verbatim_flac(bits: u32, channels: usize, frames_per_block: &[usize]) -> Vec<u8> {
+            let total_frames: usize = frames_per_block.iter().sum();
+            let bps_bytes = (bits / 8) as usize;
+            let mut out = Vec::new();
+            out.extend_from_slice(b"fLaC");
+            let mut si = [0u8; 34];
+            let max_bs = frames_per_block.iter().copied().max().unwrap_or(16) as u16;
+            si[0..2].copy_from_slice(&16u16.to_be_bytes());
+            si[2..4].copy_from_slice(&max_bs.to_be_bytes());
+            let sr = 48_000u32;
+            let packed = ((sr as u64) << 44)
+                | (((channels as u64) - 1) << 41)
+                | (((bits as u64) - 1) << 36)
+                | (total_frames as u64);
+            si[10..18].copy_from_slice(&packed.to_be_bytes());
+            out.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+            out.extend_from_slice(&si);
+
+            let bps_code: u8 = match bits {
+                8 => 1,
+                16 => 4,
+                24 => 6,
+                _ => 0,
+            };
+            let mask: i64 = if bits == 32 {
+                -1
+            } else {
+                (1i64 << (bits - 1)) - 1
+            };
+
+            let mut sample_idx = 0usize;
+            for (frame_no, &nf) in frames_per_block.iter().enumerate() {
+                let bs1 = (nf - 1) as u16;
+                let mut fb = vec![
+                    0xFF,
+                    0xF8,
+                    0x7A, // explicit 16-bit bs, 48 kHz
+                    (((channels as u8) - 1) << 4) | (bps_code << 1),
+                    frame_no as u8,
+                    (bs1 >> 8) as u8,
+                    (bs1 & 0xFF) as u8,
+                ];
+                let c8 = crc8_flac(&fb);
+                fb.push(c8);
+
+                for ch in 0..channels {
+                    fb.push(0x02); // verbatim
+                    for i in 0..nf {
+                        let raw = ((sample_idx + i) as i64 * 131 + ch as i64 * 997) % 1000 - 500;
+                        let val = if bits == 32 {
+                            (raw * 1_000_000) as i32
+                        } else {
+                            ((raw * mask) / 600) as i32
+                        };
+                        for b in (0..bps_bytes).rev() {
+                            fb.push(((val >> (b * 8)) & 0xFF) as u8);
+                        }
+                    }
+                }
+                let c16 = crc16_flac(&fb);
+                fb.push((c16 >> 8) as u8);
+                fb.push((c16 & 0xFF) as u8);
+                out.extend_from_slice(&fb);
+                sample_idx += nf;
+            }
+            out
+        }
+
+        for &bits in &[8u32, 16, 24, 32] {
+            for &channels in &[1usize, 2, 6, 8] {
+                let block_lens = if bits == 32 && channels == 8 {
+                    // >64 KiB single frame to exercise FlacBitReader::fill_bytes() mid-frame CRC flush!
+                    vec![17usize, 2500, 15]
+                } else {
+                    vec![1usize, 3, 7, 8, 15, 17, 64]
+                };
+                let flac = build_verbatim_flac(bits, channels, &block_lens);
+                let mut cur = std::io::Cursor::new(&flac);
+                let header = parse_flac_header_reader(&mut cur).expect("parse header");
+
+                let mut inter_samples = Vec::new();
+                let n_int = stream_flac_blocks_reader_cancellable(
+                    std::io::Cursor::new(&flac),
+                    &header,
+                    None,
+                    |slab, nf, _| {
+                        assert_eq!(slab.len(), nf * channels);
+                        inter_samples.extend_from_slice(slab);
+                    },
+                )
+                .expect("interleaved decode");
+
+                let mut planar_interleaved = Vec::new();
+                let mut expected_off = 0u64;
+                let n_pln = stream_flac_planar_cancellable(
+                    std::io::Cursor::new(&flac),
+                    &header,
+                    None,
+                    |ch_slices, nf, off| {
+                        assert_eq!(ch_slices.len(), channels);
+                        assert_eq!(off, expected_off);
+                        expected_off += nf as u64;
+                        for i in 0..nf {
+                            for ch in ch_slices {
+                                planar_interleaved.push(ch[i]);
+                            }
+                        }
+                    },
+                )
+                .expect("planar decode");
+
+                assert_eq!(n_pln, n_int, "sample count mismatch bits={bits} ch={channels}");
+                assert_eq!(
+                    planar_interleaved, inter_samples,
+                    "sample data mismatch bits={bits} ch={channels}"
+                );
+
+                // Verify truncated stream error on planar path
+                let truncated = &flac[..flac.len() - 4];
+                let trunc_err = stream_flac_planar_cancellable(
+                    std::io::Cursor::new(truncated),
+                    &header,
+                    None,
+                    |_, _, _| {},
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(trunc_err, FlacIoError::Decode(_) | FlacIoError::TruncatedStream { .. }),
+                    "expected error on truncated stream, got: {trunc_err:?}"
+                );
+
+                // Verify cancellation on planar path
+                let cancel = AtomicBool::new(true);
+                let cancel_err = stream_flac_planar_cancellable(
+                    std::io::Cursor::new(&flac),
+                    &header,
+                    Some(&cancel),
+                    |_, _, _| {},
+                )
+                .unwrap_err();
+                assert!(matches!(cancel_err, FlacIoError::Cancelled));
+            }
+        }
+    }
+
+    #[test]
+    fn read_flac_header_bundle_extracts_tags_and_prioritizes_front_cover_and_respects_cap() {
+        fn make_vorbis_block(vendor: &str, entries: &[&str]) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+            p.extend_from_slice(vendor.as_bytes());
+            p.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for e in entries {
+                p.extend_from_slice(&(e.len() as u32).to_le_bytes());
+                p.extend_from_slice(e.as_bytes());
+            }
+            p
+        }
+
+        fn make_picture_block(pic_type: u32, mime: &str, data: &[u8]) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&pic_type.to_be_bytes());
+            p.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+            p.extend_from_slice(mime.as_bytes());
+            p.extend_from_slice(&0u32.to_be_bytes()); // desc len
+            p.extend_from_slice(&[0u8; 16]); // w, h, depth, colors
+            p.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            p.extend_from_slice(data);
+            p
+        }
+
+        fn push_meta_block(out: &mut Vec<u8>, is_last: bool, btype: u8, payload: &[u8]) {
+            let flag = if is_last { 0x80 | btype } else { btype };
+            let len = payload.len();
+            out.push(flag);
+            out.push(((len >> 16) & 0xFF) as u8);
+            out.push(((len >> 8) & 0xFF) as u8);
+            out.push((len & 0xFF) as u8);
+            out.extend_from_slice(payload);
+        }
+
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        let mut si = [0u8; 34];
+        let packed = (44_100u64 << 44) | (1u64 << 41) | (15u64 << 36) | 88_200u64;
+        si[10..18].copy_from_slice(&packed.to_be_bytes());
+        si[18..34].copy_from_slice(&[0xAAu8; 16]);
+        push_meta_block(&mut flac, false, 0, &si);
+
+        let vc = make_vorbis_block(
+            "reference libFLAC 1.4.3",
+            &[
+                "TITLE=Track One",
+                "ARTIST=Artist A",
+                "ALBUMARTIST=Album Artist A",
+                "ALBUM=My Album",
+                "DATE=2024",
+                "TRACKNUMBER=01",
+                "DISCNUMBER=1",
+            ],
+        );
+        push_meta_block(&mut flac, false, 4, &vc);
+
+        // Picture type 0 appears BEFORE picture type 3 (Front Cover)
+        let pic0 = make_picture_block(0, "image/png", b"PNGDATA");
+        let pic3 = make_picture_block(3, "image/jpeg", b"JPEGFRONT");
+        push_meta_block(&mut flac, false, 6, &pic0);
+        push_meta_block(&mut flac, false, 6, &pic3);
+        push_meta_block(&mut flac, true, 1, &[0u8; 64]); // PADDING
+        let expected_audio_offset = flac.len() as u64;
+
+        let bundle_no_pic =
+            read_flac_header_bundle_reader(std::io::Cursor::new(&flac), false).expect("bundle no pic");
+        assert!(bundle_no_pic.first_picture.is_none());
+        assert_eq!(bundle_no_pic.header.audio_data_offset, expected_audio_offset);
+        assert_eq!(bundle_no_pic.header.vendor.as_deref(), Some("reference libFLAC 1.4.3"));
+        assert_eq!(bundle_no_pic.header.album_tag.as_deref(), Some("My Album"));
+        assert_eq!(bundle_no_pic.tags.title, "Track One");
+        assert_eq!(bundle_no_pic.tags.artist, "Artist A");
+        assert_eq!(bundle_no_pic.tags.album_artist, "Album Artist A");
+        assert_eq!(bundle_no_pic.tags.date, "2024");
+        assert_eq!(bundle_no_pic.tags.track_number, "01");
+        assert_eq!(bundle_no_pic.tags.disc_number, "1");
+
+        let bundle_pic =
+            read_flac_header_bundle_reader(std::io::Cursor::new(&flac), true).expect("bundle with pic");
+        let pic = bundle_pic.first_picture.expect("expected front cover");
+        assert_eq!(pic.picture_type, 3);
+        assert_eq!(pic.mime_type, "image/jpeg");
+        assert_eq!(pic.data, b"JPEGFRONT");
+
+        // Oversized picture (> MAX_FLAC_IMAGE_BYTES) must be rejected cleanly by parse_picture_block.
+        let mut oversized_hdr = Vec::new();
+        oversized_hdr.extend_from_slice(&3u32.to_be_bytes());
+        oversized_hdr.extend_from_slice(&10u32.to_be_bytes());
+        oversized_hdr.extend_from_slice(b"image/jpeg");
+        oversized_hdr.extend_from_slice(&0u32.to_be_bytes());
+        oversized_hdr.extend_from_slice(&[0u8; 16]);
+        oversized_hdr.extend_from_slice(&((MAX_FLAC_IMAGE_BYTES as u32) + 1).to_be_bytes());
+        assert!(parse_picture_block(&oversized_hdr, MAX_FLAC_IMAGE_BYTES).is_none());
     }
 }

@@ -7,9 +7,10 @@
 use serde_json::{json, Map, Value};
 
 use crate::bits::round_half_even;
-use crate::fft::{Complex32, RealFftPlan};
+use crate::fft::{cached_radix2_plan, cached_rfft_plan, Complex32};
 use crate::spectral::{
-    freq_slice, median_f64, percentile_linear, periodic_hann_f32, white_noise_gain, FLOOR_F32,
+    freq_slice, median_f64, percentile_in_place, percentile_linear, periodic_hann_f32,
+    white_noise_gain, FLOOR_F32,
 };
 
 const FLOOR_F64: f64 = 1e-28_f64;
@@ -377,16 +378,19 @@ pub fn assess_hires_authenticity(
         && std_ddof0(&band_upper) > 0.5
         && upper_mean > -115.0
     {
-        let t_idx: Vec<f64> = (0..48).map(|i| i as f64).collect();
-        let detrend = |vals: &[f64]| -> Vec<f64> {
-            let (s, b) = ols_linear_fit(&t_idx, vals);
-            t_idx
-                .iter()
-                .zip(vals.iter())
-                .map(|(&ti, &vi)| vi - (s * ti + b))
-                .collect()
-        };
-        pearson_corrcoef(&detrend(&band_lower), &detrend(&band_upper))
+        let mut t_idx = [0.0_f64; 48];
+        for (i, slot) in t_idx.iter_mut().enumerate() {
+            *slot = i as f64;
+        }
+        let mut lower_detrend = [0.0_f64; 48];
+        let mut upper_detrend = [0.0_f64; 48];
+        let (sl, bl) = ols_linear_fit(&t_idx, &band_lower);
+        let (su, bu) = ols_linear_fit(&t_idx, &band_upper);
+        for i in 0..48 {
+            lower_detrend[i] = band_lower[i] - (sl * t_idx[i] + bl);
+            upper_detrend[i] = band_upper[i] - (su * t_idx[i] + bu);
+        }
+        pearson_corrcoef(&lower_detrend, &upper_detrend)
     } else {
         0.0
     };
@@ -611,6 +615,307 @@ pub fn assess_hires_authenticity(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn unpack_batch8_band_power(
+    batch_re: &[[f32; 8]],
+    batch_im: &[[f32; 8]],
+    unpack_tw: &[Complex32],
+    half: usize,
+    b_start: usize,
+    b_end: usize,
+    gain: f64,
+    n_stft_frames: usize,
+    f_idx: usize,
+    out_mat: &mut [f64],
+) {
+    let n_band = b_end.saturating_sub(b_start);
+    assert!(
+        batch_re.len() >= half
+            && batch_im.len() >= half
+            && unpack_tw.len() > half
+            && b_end <= half + 1
+            && f_idx + 8 <= n_stft_frames
+            && out_mat.len() >= n_band * n_stft_frames,
+        "unpack_batch8_band_power buffer invariant violated"
+    );
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if crate::fft::cpu_has_avx2_fma() {
+        // SAFETY: all bounds asserted above; runtime `avx2` + `fma` verified.
+        unsafe {
+            unpack_batch8_band_power_avx2(
+                batch_re,
+                batch_im,
+                unpack_tw,
+                half,
+                b_start,
+                b_end,
+                gain,
+                n_stft_frames,
+                f_idx,
+                out_mat,
+            );
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::fft::cpu_has_neon() {
+        // SAFETY: all bounds asserted above; runtime `neon` verified.
+        unsafe {
+            unpack_batch8_band_power_neon(
+                batch_re,
+                batch_im,
+                unpack_tw,
+                half,
+                b_start,
+                b_end,
+                gain,
+                n_stft_frames,
+                f_idx,
+                out_mat,
+            );
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: all bounds asserted above; `simd128` active.
+        unsafe {
+            unpack_batch8_band_power_wasm_simd128(
+                batch_re,
+                batch_im,
+                unpack_tw,
+                half,
+                b_start,
+                b_end,
+                gain,
+                n_stft_frames,
+                f_idx,
+                out_mat,
+            );
+        }
+        return;
+    }
+
+    #[allow(unreachable_code)]
+    for (j, bin) in (b_start..b_end).enumerate() {
+        let dst = &mut out_mat[j * n_stft_frames + f_idx..j * n_stft_frames + f_idx + 8];
+        if bin == 0 {
+            for lane in 0..8 {
+                let re = batch_re[0][lane] + batch_im[0][lane];
+                dst[lane] = ((re * re).max(FLOOR_F32) as f64) / gain;
+            }
+        } else if bin == half {
+            for lane in 0..8 {
+                let re = batch_re[0][lane] - batch_im[0][lane];
+                dst[lane] = ((re * re).max(FLOOR_F32) as f64) / gain;
+            }
+        } else {
+            let zr_p = batch_re[bin];
+            let zi_p = batch_im[bin];
+            let zr_m = batch_re[half - bin];
+            let zi_m = batch_im[half - bin];
+            let tw = unpack_tw[bin];
+            for lane in 0..8 {
+                let even_r = 0.5_f32 * (zr_p[lane] + zr_m[lane]);
+                let even_i = 0.5_f32 * (zi_p[lane] - zi_m[lane]);
+                let odd_r = 0.5_f32 * (zi_p[lane] + zi_m[lane]);
+                let odd_i = 0.5_f32 * (zr_m[lane] - zr_p[lane]);
+                let out_r = even_r + (odd_r * tw.re - odd_i * tw.im);
+                let out_i = even_i + (odd_r * tw.im + odd_i * tw.re);
+                dst[lane] = ((out_r * out_r + out_i * out_i).max(FLOOR_F32) as f64) / gain;
+            }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn unpack_batch8_band_power_avx2(
+    batch_re: &[[f32; 8]],
+    batch_im: &[[f32; 8]],
+    unpack_tw: &[Complex32],
+    half: usize,
+    b_start: usize,
+    b_end: usize,
+    gain: f64,
+    n_stft_frames: usize,
+    f_idx: usize,
+    out_mat: &mut [f64],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let re_ptr = batch_re.as_ptr() as *const f32;
+    let im_ptr = batch_im.as_ptr() as *const f32;
+    let out_ptr = out_mat.as_mut_ptr();
+    let half_v = _mm256_set1_ps(0.5_f32);
+    let floor_v = _mm256_set1_ps(FLOOR_F32);
+    let gain_v = _mm256_set1_pd(gain);
+
+    for (j, bin) in (b_start..b_end).enumerate() {
+        let p_vec = if bin == 0 {
+            let re = _mm256_add_ps(_mm256_loadu_ps(re_ptr), _mm256_loadu_ps(im_ptr));
+            _mm256_max_ps(_mm256_mul_ps(re, re), floor_v)
+        } else if bin == half {
+            let re = _mm256_sub_ps(_mm256_loadu_ps(re_ptr), _mm256_loadu_ps(im_ptr));
+            _mm256_max_ps(_mm256_mul_ps(re, re), floor_v)
+        } else {
+            let zr_p = _mm256_loadu_ps(re_ptr.add(bin * 8));
+            let zi_p = _mm256_loadu_ps(im_ptr.add(bin * 8));
+            let zr_m = _mm256_loadu_ps(re_ptr.add((half - bin) * 8));
+            let zi_m = _mm256_loadu_ps(im_ptr.add((half - bin) * 8));
+            let even_r = _mm256_mul_ps(half_v, _mm256_add_ps(zr_p, zr_m));
+            let even_i = _mm256_mul_ps(half_v, _mm256_sub_ps(zi_p, zi_m));
+            let odd_r = _mm256_mul_ps(half_v, _mm256_add_ps(zi_p, zi_m));
+            let odd_i = _mm256_mul_ps(half_v, _mm256_sub_ps(zr_m, zr_p));
+            let tw = *unpack_tw.get_unchecked(bin);
+            let tr = _mm256_set1_ps(tw.re);
+            let ti = _mm256_set1_ps(tw.im);
+            let tw_r = _mm256_fmsub_ps(odd_r, tr, _mm256_mul_ps(odd_i, ti));
+            let tw_i = _mm256_fmadd_ps(odd_r, ti, _mm256_mul_ps(odd_i, tr));
+            let out_r = _mm256_add_ps(even_r, tw_r);
+            let out_i = _mm256_add_ps(even_i, tw_i);
+            _mm256_max_ps(
+                _mm256_fmadd_ps(out_r, out_r, _mm256_mul_ps(out_i, out_i)),
+                floor_v,
+            )
+        };
+        let d_lo = _mm256_div_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(p_vec)), gain_v);
+        let d_hi = _mm256_div_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(p_vec, 1)), gain_v);
+        let row_ptr = out_ptr.add(j * n_stft_frames + f_idx);
+        _mm256_storeu_pd(row_ptr, d_lo);
+        _mm256_storeu_pd(row_ptr.add(4), d_hi);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn unpack_batch8_band_power_neon(
+    batch_re: &[[f32; 8]],
+    batch_im: &[[f32; 8]],
+    unpack_tw: &[Complex32],
+    half: usize,
+    b_start: usize,
+    b_end: usize,
+    gain: f64,
+    n_stft_frames: usize,
+    f_idx: usize,
+    out_mat: &mut [f64],
+) {
+    use std::arch::aarch64::*;
+
+    let re_ptr = batch_re.as_ptr() as *const f32;
+    let im_ptr = batch_im.as_ptr() as *const f32;
+    let out_ptr = out_mat.as_mut_ptr();
+    let half_v = vdupq_n_f32(0.5_f32);
+    let floor_v = vdupq_n_f32(FLOOR_F32);
+    let gain_v = vdupq_n_f64(gain);
+
+    for (j, bin) in (b_start..b_end).enumerate() {
+        let row_ptr = out_ptr.add(j * n_stft_frames + f_idx);
+        for h in [0usize, 4usize] {
+            let p_vec = if bin == 0 {
+                let re = vaddq_f32(vld1q_f32(re_ptr.add(h)), vld1q_f32(im_ptr.add(h)));
+                vmaxq_f32(vmulq_f32(re, re), floor_v)
+            } else if bin == half {
+                let re = vsubq_f32(vld1q_f32(re_ptr.add(h)), vld1q_f32(im_ptr.add(h)));
+                vmaxq_f32(vmulq_f32(re, re), floor_v)
+            } else {
+                let zr_p = vld1q_f32(re_ptr.add(bin * 8 + h));
+                let zi_p = vld1q_f32(im_ptr.add(bin * 8 + h));
+                let zr_m = vld1q_f32(re_ptr.add((half - bin) * 8 + h));
+                let zi_m = vld1q_f32(im_ptr.add((half - bin) * 8 + h));
+                let even_r = vmulq_f32(half_v, vaddq_f32(zr_p, zr_m));
+                let even_i = vmulq_f32(half_v, vsubq_f32(zi_p, zi_m));
+                let odd_r = vmulq_f32(half_v, vaddq_f32(zi_p, zi_m));
+                let odd_i = vmulq_f32(half_v, vsubq_f32(zr_m, zr_p));
+                let tw = *unpack_tw.get_unchecked(bin);
+                let tr = vdupq_n_f32(tw.re);
+                let ti = vdupq_n_f32(tw.im);
+                let tw_r = vfmsq_f32(vmulq_f32(odd_r, tr), odd_i, ti);
+                let tw_i = vfmaq_f32(vmulq_f32(odd_i, tr), odd_r, ti);
+                let out_r = vaddq_f32(even_r, tw_r);
+                let out_i = vaddq_f32(even_i, tw_i);
+                vmaxq_f32(vfmaq_f32(vmulq_f32(out_r, out_r), out_i, out_i), floor_v)
+            };
+            let d0 = vdivq_f64(vcvt_f64_f32(vget_low_f32(p_vec)), gain_v);
+            let d1 = vdivq_f64(vcvt_high_f64_f32(p_vec), gain_v);
+            vst1q_f64(row_ptr.add(h), d0);
+            vst1q_f64(row_ptr.add(h + 2), d1);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn unpack_batch8_band_power_wasm_simd128(
+    batch_re: &[[f32; 8]],
+    batch_im: &[[f32; 8]],
+    unpack_tw: &[Complex32],
+    half: usize,
+    b_start: usize,
+    b_end: usize,
+    gain: f64,
+    n_stft_frames: usize,
+    f_idx: usize,
+    out_mat: &mut [f64],
+) {
+    use core::arch::wasm32::*;
+
+    let re_ptr = batch_re.as_ptr() as *const v128;
+    let im_ptr = batch_im.as_ptr() as *const v128;
+    let out_ptr = out_mat.as_mut_ptr();
+    let half_v = f32x4_splat(0.5_f32);
+    let floor_v = f32x4_splat(FLOOR_F32);
+    let gain_v = f64x2_splat(gain);
+
+    for (j, bin) in (b_start..b_end).enumerate() {
+        let row_ptr = out_ptr.add(j * n_stft_frames + f_idx);
+        for h in 0..2usize {
+            let p_vec = if bin == 0 {
+                let re = f32x4_add(v128_load(re_ptr.add(h)), v128_load(im_ptr.add(h)));
+                f32x4_pmax(floor_v, f32x4_mul(re, re))
+            } else if bin == half {
+                let re = f32x4_sub(v128_load(re_ptr.add(h)), v128_load(im_ptr.add(h)));
+                f32x4_pmax(floor_v, f32x4_mul(re, re))
+            } else {
+                let zr_p = v128_load(re_ptr.add(bin * 2 + h));
+                let zi_p = v128_load(im_ptr.add(bin * 2 + h));
+                let zr_m = v128_load(re_ptr.add((half - bin) * 2 + h));
+                let zi_m = v128_load(im_ptr.add((half - bin) * 2 + h));
+                let even_r = f32x4_mul(half_v, f32x4_add(zr_p, zr_m));
+                let even_i = f32x4_mul(half_v, f32x4_sub(zi_p, zi_m));
+                let odd_r = f32x4_mul(half_v, f32x4_add(zi_p, zi_m));
+                let odd_i = f32x4_mul(half_v, f32x4_sub(zr_m, zr_p));
+                let tw = *unpack_tw.get_unchecked(bin);
+                let tr = f32x4_splat(tw.re);
+                let ti = f32x4_splat(tw.im);
+                let tw_r = f32x4_sub(f32x4_mul(odd_r, tr), f32x4_mul(odd_i, ti));
+                let tw_i = f32x4_add(f32x4_mul(odd_r, ti), f32x4_mul(odd_i, tr));
+                let out_r = f32x4_add(even_r, tw_r);
+                let out_i = f32x4_add(even_i, tw_i);
+                f32x4_pmax(
+                    floor_v,
+                    f32x4_add(f32x4_mul(out_r, out_r), f32x4_mul(out_i, out_i)),
+                )
+            };
+            let d0 = f64x2_div(f64x2_promote_low_f32x4(p_vec), gain_v);
+            let d1 = f64x2_div(
+                f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 0, 1>(p_vec, p_vec)),
+                gain_v,
+            );
+            v128_store(row_ptr.add(h * 4) as *mut v128, d0);
+            v128_store(row_ptr.add(h * 4 + 2) as *mut v128, d1);
+        }
+    }
+}
+
 /// Audits one quiet non-silent block (`RMS` in `[-92, -40] dBFS`) of a >16-bit
 /// <=48 kHz container using channel 0's per-bin 10th percentile across STFT frames.
 pub fn analyze_quiet_24bit_floor(
@@ -664,49 +969,119 @@ pub fn analyze_quiet_24bit_floor(
         return neutral;
     }
 
-    let r2c = RealFftPlan::new(nperseg);
+    let r2c = cached_rfft_plan(nperseg);
     let mut fft_in = vec![0.0_f32; nperseg];
     let mut fft_out = vec![Complex32::default(); n_bins];
     let mut fft_scratch = r2c.make_scratch();
 
     let n_mid = m1 - m0;
     let n_hi = h1 - h0;
-    let mut mid_cols: Vec<Vec<f64>> = (0..n_mid).map(|_| Vec::with_capacity(n_stft_frames)).collect();
-    let mut hi_cols: Vec<Vec<f64>> = (0..n_hi).map(|_| Vec::with_capacity(n_stft_frames)).collect();
+    let mut mid_mat = vec![0.0_f64; n_mid * n_stft_frames];
+    let mut hi_mat = vec![0.0_f64; n_hi * n_stft_frames];
 
-    for f_idx in 0..n_stft_frames {
+    let mut f_idx = 0usize;
+    if n_stft_frames >= 8 {
+        if let Some(kernel_half) = r2c.kernel_radix2() {
+            let half = nperseg / 2;
+            let radix2_half = cached_radix2_plan(kernel_half.len());
+            let unpack_tw = r2c.unpack_tw();
+            let mut batch_re = vec![[0.0_f32; 8]; half];
+            let mut batch_im = vec![[0.0_f32; 8]; half];
+
+            while f_idx + 8 <= n_stft_frames {
+                for lane in 0..8usize {
+                    let base = (f_idx + lane) * hop;
+                    if channels == 1 {
+                        let sig_s = &quiet_audio_interleaved[base..base + nperseg];
+                        for k in 0..half {
+                            batch_re[k][lane] = sig_s[2 * k] * scaled_window[2 * k];
+                            batch_im[k][lane] = sig_s[2 * k + 1] * scaled_window[2 * k + 1];
+                        }
+                    } else {
+                        for k in 0..half {
+                            let idx0 = (base + 2 * k) * channels;
+                            let idx1 = idx0 + channels;
+                            batch_re[k][lane] =
+                                quiet_audio_interleaved[idx0] * scaled_window[2 * k];
+                            batch_im[k][lane] =
+                                quiet_audio_interleaved[idx1] * scaled_window[2 * k + 1];
+                        }
+                    }
+                }
+
+                radix2_half.process_batch8_fwd(&mut batch_re, &mut batch_im);
+
+                unpack_batch8_band_power(
+                    &batch_re,
+                    &batch_im,
+                    unpack_tw,
+                    half,
+                    m0,
+                    m1,
+                    gain,
+                    n_stft_frames,
+                    f_idx,
+                    &mut mid_mat,
+                );
+                unpack_batch8_band_power(
+                    &batch_re,
+                    &batch_im,
+                    unpack_tw,
+                    half,
+                    h0,
+                    h1,
+                    gain,
+                    n_stft_frames,
+                    f_idx,
+                    &mut hi_mat,
+                );
+
+                f_idx += 8;
+            }
+        }
+    }
+
+    while f_idx < n_stft_frames {
         let base = f_idx * hop;
-        for k in 0..nperseg {
-            fft_in[k] = quiet_audio_interleaved[(base + k) * channels] * scaled_window[k];
+        if channels == 1 {
+            let sig_s = &quiet_audio_interleaved[base..base + nperseg];
+            for k in 0..nperseg {
+                fft_in[k] = sig_s[k] * scaled_window[k];
+            }
+        } else {
+            for k in 0..nperseg {
+                fft_in[k] = quiet_audio_interleaved[(base + k) * channels] * scaled_window[k];
+            }
         }
         r2c.process(&fft_in, &mut fft_out, &mut fft_scratch);
         for (j, bin) in (m0..m1).enumerate() {
             let c = fft_out[bin];
             let p = (c.re * c.re + c.im * c.im).max(FLOOR_F32) as f64 / gain;
-            mid_cols[j].push(p);
+            mid_mat[j * n_stft_frames + f_idx] = p;
         }
         for (j, bin) in (h0..h1).enumerate() {
             let c = fft_out[bin];
             let p = (c.re * c.re + c.im * c.im).max(FLOOR_F32) as f64 / gain;
-            hi_cols[j].push(p);
+            hi_mat[j * n_stft_frames + f_idx] = p;
         }
+        f_idx += 1;
     }
 
     let inv_exp1_p10 = 1.0 / (-(0.9_f64.ln()));
-    let mid_vals: Vec<f64> = mid_cols
-        .iter()
-        .map(|col| (percentile_linear(col, 10.0) * inv_exp1_p10).max(FLOOR_F64))
-        .collect();
-    let hi_vals: Vec<f64> = hi_cols
-        .iter()
-        .map(|col| (percentile_linear(col, 10.0) * inv_exp1_p10).max(FLOOR_F64))
-        .collect();
+    let mut mid_vals = Vec::with_capacity(n_mid);
+    for col in mid_mat.chunks_exact_mut(n_stft_frames) {
+        mid_vals.push((percentile_in_place(col, 10.0) * inv_exp1_p10).max(FLOOR_F64));
+    }
+    let mut hi_vals = Vec::with_capacity(n_hi);
+    for col in hi_mat.chunks_exact_mut(n_stft_frames) {
+        hi_vals.push((percentile_in_place(col, 10.0) * inv_exp1_p10).max(FLOOR_F64));
+    }
 
-    let mid_db = 10.0 * median_f64(&mid_vals).max(FLOOR_F64).log10();
-    let hi_db = 10.0 * median_f64(&hi_vals).max(FLOOR_F64).log10();
-    let slope_db = hi_db - mid_db;
     let hi_mean_log = hi_vals.iter().map(|&v| v.ln()).sum::<f64>() / (hi_vals.len() as f64);
     let hi_mean = hi_vals.iter().sum::<f64>() / (hi_vals.len() as f64);
+    let mid_db = 10.0 * percentile_in_place(&mut mid_vals, 50.0).max(FLOOR_F64).log10();
+    let hi_db = 10.0 * percentile_in_place(&mut hi_vals, 50.0).max(FLOOR_F64).log10();
+    let slope_db = hi_db - mid_db;
     let flatness = hi_mean_log.exp() / hi_mean;
 
     if !(slope_db.is_finite() && flatness.is_finite() && hi_db.is_finite()) {
@@ -759,5 +1134,130 @@ mod tests {
         let res = assess_hires_authenticity(&freqs, &spec, sr, None, Some(48000.0));
         assert_eq!(res.morphology, HiresMorphology::DsdTransfer);
         assert_eq!(res.dsd_profile, Some(DsdProfile::Direct24_40k));
+    }
+
+    #[test]
+    fn assess_hires_authenticity_handles_boundary_lengths() {
+        for &len in &[0usize, 1, 3, 7, 8, 15, 17] {
+            let freqs: Vec<f64> = (0..len).map(|k| (k as f64) * 1000.0).collect();
+            let spec = vec![-60.0_f64; len];
+            let res = assess_hires_authenticity(&freqs, &spec, 96000, None, None);
+            let expected = if len < 8 {
+                HiresMorphology::NotApplicable
+            } else {
+                HiresMorphology::FullbandNormal
+            };
+            assert_eq!(res.morphology, expected, "len={len}");
+        }
+    }
+
+    #[test]
+    fn analyze_quiet_24bit_floor_handles_boundaries_mono_and_stereo_batch8() {
+        // Hostile / short lengths must safely return neutral map.
+        for &len in &[0usize, 1, 3, 7, 8, 15, 17, 4095] {
+            let short = vec![0.001_f32; len * 2];
+            let res = analyze_quiet_24bit_floor(&short, 2, 44100, false);
+            assert_eq!(res["noise_shaped_16_in_24"], false);
+            assert_eq!(res["quiet_hf_floor_dbfs"], Value::Null);
+        }
+
+        // Deterministic PRNG noise floor in mono & stereo:
+        // flat broadband (-75 dBFS) must stay false; high-pass noise-shaped (+14 dB tilt > 18 kHz) must trigger true.
+        let sr = 44100u32;
+        let n_frames = 4096 + 512 * 403; // 404 STFT frames -> exercises 50 batch8 iterations + 4 tail frames
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_f32 = || -> f32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+            u * 2.0 - 1.0
+        };
+
+        let mut flat_mono = Vec::with_capacity(n_frames);
+        let mut p1 = 0.0_f32;
+        let mut p2 = 0.0_f32;
+        let mut shaped_stereo = Vec::with_capacity(n_frames * 2);
+        for _ in 0..n_frames {
+            let w = next_f32() * 1e-4_f32;
+            flat_mono.push(w);
+            // 2nd-order noise shaping (1 - z^-1)^2 creates a steep >3.5 dB ultrasonic rise.
+            let hp = (w - 2.0_f32 * p1 + p2) * 2.5_f32;
+            p2 = p1;
+            p1 = w;
+            shaped_stereo.push(hp);
+            shaped_stereo.push(hp);
+        }
+
+        let res_flat = analyze_quiet_24bit_floor(&flat_mono, 1, sr, false);
+        assert_eq!(res_flat["noise_shaped_16_in_24"], false, "{res_flat:?}");
+        assert!(
+            res_flat["quiet_hf_flatness"].as_f64().unwrap() > 0.75,
+            "flatness too low: {res_flat:?}"
+        );
+
+        let res_shaped = analyze_quiet_24bit_floor(&shaped_stereo, 2, sr, false);
+        assert_eq!(res_shaped["noise_shaped_16_in_24"], true, "{res_shaped:?}");
+        assert!(res_shaped["quiet_hf_slope_db"].as_f64().unwrap() >= 3.5);
+
+        // Verify exact scalar-vs-batch8 equivalence against RealFftPlan reference.
+        let nperseg = 4096usize;
+        let hop = 512usize;
+        let window = periodic_hann_f32(nperseg);
+        let sum_w: f64 = window.iter().map(|&w| w as f64).sum();
+        let scale = (1.0 / sum_w) as f32;
+        let scaled_window: Vec<f32> = window.iter().map(|&w| w * scale).collect();
+        let gain = white_noise_gain(nperseg, &window);
+        let n_bins = nperseg / 2 + 1;
+        let freqs: Vec<f64> = (0..n_bins)
+            .map(|k| (k as f64) * (sr as f64) / (nperseg as f64))
+            .collect();
+        let (m0, m1) = freq_slice(&freqs, 8000.0, Some(12000.0), true);
+        let (h0, h1) = freq_slice(&freqs, 19000.0, Some(21500.0_f64.min((sr as f64) * 0.488)), true);
+        let n_stft_frames = (n_frames - nperseg) / hop + 1;
+        let r2c = crate::fft::RealFftPlan::new(nperseg);
+        let mut fft_in = vec![0.0_f32; nperseg];
+        let mut fft_out = vec![Complex32::default(); n_bins];
+        let mut fft_sc = r2c.make_scratch();
+        let mut mid_cols = vec![vec![0.0_f64; n_stft_frames]; m1 - m0];
+        let mut hi_cols = vec![vec![0.0_f64; n_stft_frames]; h1 - h0];
+        for f_idx in 0..n_stft_frames {
+            let base = f_idx * hop;
+            for k in 0..nperseg {
+                fft_in[k] = shaped_stereo[(base + k) * 2] * scaled_window[k];
+            }
+            r2c.process(&fft_in, &mut fft_out, &mut fft_sc);
+            for (j, bin) in (m0..m1).enumerate() {
+                let c = fft_out[bin];
+                mid_cols[j][f_idx] = (c.re * c.re + c.im * c.im).max(FLOOR_F32) as f64 / gain;
+            }
+            for (j, bin) in (h0..h1).enumerate() {
+                let c = fft_out[bin];
+                hi_cols[j][f_idx] = (c.re * c.re + c.im * c.im).max(FLOOR_F32) as f64 / gain;
+            }
+        }
+        let inv_exp1_p10 = 1.0 / (-(0.9_f64.ln()));
+        let mid_vals: Vec<f64> = mid_cols
+            .iter()
+            .map(|c| (percentile_linear(c, 10.0) * inv_exp1_p10).max(FLOOR_F64))
+            .collect();
+        let hi_vals: Vec<f64> = hi_cols
+            .iter()
+            .map(|c| (percentile_linear(c, 10.0) * inv_exp1_p10).max(FLOOR_F64))
+            .collect();
+        let ref_mid_db = 10.0 * median_f64(&mid_vals).max(FLOOR_F64).log10();
+        let ref_hi_db = 10.0 * median_f64(&hi_vals).max(FLOOR_F64).log10();
+        let ref_slope = round_half_even(ref_hi_db - ref_mid_db, 2);
+        let ref_hi_round = round_half_even(ref_hi_db, 2);
+        assert!(
+            (res_shaped["quiet_hf_slope_db"].as_f64().unwrap() - ref_slope).abs() <= 0.01,
+            "slope drift vs scalar: got={}, ref={ref_slope}",
+            res_shaped["quiet_hf_slope_db"]
+        );
+        assert!(
+            (res_shaped["quiet_hf_floor_dbfs"].as_f64().unwrap() - ref_hi_round).abs() <= 0.01,
+            "floor drift vs scalar: got={}, ref={ref_hi_round}",
+            res_shaped["quiet_hf_floor_dbfs"]
+        );
     }
 }

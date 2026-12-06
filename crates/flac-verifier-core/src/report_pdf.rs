@@ -409,49 +409,89 @@ impl Font {
 }
 
 /// Converts a UTF-8 string into WinAnsi bytes escaped for a PDF `(...)` literal.
-fn pdf_escape_winansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
+fn push_pdf_escaped_winansi_bytes(out: &mut Vec<u8>, s: &str) {
+    out.reserve(s.len() + 8);
+    if s.is_ascii() {
+        for &b in s.as_bytes() {
+            match b {
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                b'(' => out.extend_from_slice(b"\\("),
+                b')' => out.extend_from_slice(b"\\)"),
+                b'\r' | b'\n' | b'\t' => out.push(b' '),
+                b' '..=b'~' => out.push(b),
+                _ => out.push(b'?'),
+            }
+        }
+        return;
+    }
     for ch in s.chars() {
         match ch {
-            '\\' => out.push_str("\\\\"),
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            '\r' | '\n' | '\t' => out.push(' '),
-            ' '..='~' => out.push(ch),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '(' => out.extend_from_slice(b"\\("),
+            ')' => out.extend_from_slice(b"\\)"),
+            '\r' | '\n' | '\t' => out.push(b' '),
+            ' '..='~' => out.push(ch as u8),
             // Useful typography mapped directly into WinAnsiEncoding bytes:
-            '€' => out.push_str("\\200"),
-            '…' => out.push_str("\\205"),
-            'Š' => out.push_str("\\212"),
-            'Œ' => out.push_str("\\214"),
-            'Ž' => out.push_str("\\216"),
-            '‘' => out.push_str("\\221"),
-            '’' => out.push_str("\\222"),
-            '“' => out.push_str("\\223"),
-            '”' => out.push_str("\\224"),
-            '•' => out.push_str("\\225"),
-            '–' => out.push_str("\\226"),
-            '—' => out.push_str("\\227"),
-            '™' => out.push_str("\\231"),
-            'š' => out.push_str("\\232"),
-            'œ' => out.push_str("\\234"),
-            'ž' => out.push_str("\\236"),
-            'Ÿ' => out.push_str("\\237"),
-            '·' => out.push_str("\\267"),
-            '²' => out.push_str("\\262"),
-            '±' => out.push_str("\\261"),
-            '°' => out.push_str("\\260"),
-            '×' => out.push_str("\\327"),
-            '≤' => out.push_str("<="),
-            '≥' => out.push_str(">="),
-            'σ' => out.push_str("sigma"),
-            'Δ' => out.push('d'),
+            '€' => out.extend_from_slice(b"\\200"),
+            '…' => out.extend_from_slice(b"\\205"),
+            'Š' => out.extend_from_slice(b"\\212"),
+            'Œ' => out.extend_from_slice(b"\\214"),
+            'Ž' => out.extend_from_slice(b"\\216"),
+            '‘' => out.extend_from_slice(b"\\221"),
+            '’' => out.extend_from_slice(b"\\222"),
+            '“' => out.extend_from_slice(b"\\223"),
+            '”' => out.extend_from_slice(b"\\224"),
+            '•' => out.extend_from_slice(b"\\225"),
+            '–' => out.extend_from_slice(b"\\226"),
+            '—' => out.extend_from_slice(b"\\227"),
+            '™' => out.extend_from_slice(b"\\231"),
+            'š' => out.extend_from_slice(b"\\232"),
+            'œ' => out.extend_from_slice(b"\\234"),
+            'ž' => out.extend_from_slice(b"\\236"),
+            'Ÿ' => out.extend_from_slice(b"\\237"),
+            '·' => out.extend_from_slice(b"\\267"),
+            '²' => out.extend_from_slice(b"\\262"),
+            '±' => out.extend_from_slice(b"\\261"),
+            '°' => out.extend_from_slice(b"\\260"),
+            '×' => out.extend_from_slice(b"\\327"),
+            '≤' => out.extend_from_slice(b"<="),
+            '≥' => out.extend_from_slice(b">="),
+            'σ' => out.extend_from_slice(b"sigma"),
+            'Δ' => out.push(b'd'),
             c if (0xA0..=0xFF).contains(&(c as u32)) => {
-                out.push_str(&format!("\\{:03o}", c as u32));
+                let v = c as u32;
+                out.push(b'\\');
+                out.push(b'0' + ((v >> 6) & 7) as u8);
+                out.push(b'0' + ((v >> 3) & 7) as u8);
+                out.push(b'0' + (v & 7) as u8);
             }
-            _ => out.push('?'),
+            _ => out.push(b'?'),
         }
     }
-    out
+}
+
+#[cfg(test)]
+fn pdf_escape_winansi(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len() + 16);
+    push_pdf_escaped_winansi_bytes(&mut out, s);
+    // All emitted bytes are ASCII.
+    String::from_utf8(out).unwrap_or_default()
+}
+
+#[inline]
+fn char_width_units(ch: char) -> f64 {
+    match ch {
+        'σ' => 2.65, // rendered as "sigma"
+        '≤' | '≥' => 1.16, // rendered as "<=" / ">="
+        ' ' | 'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '·' => 0.28,
+        'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' | '/' => 0.34,
+        'W' => 0.95,
+        'M' | 'm' | 'w' | '%' | '@' | '—' => 0.85,
+        'G' | 'O' | 'Q' | 'D' | 'H' | 'N' | 'U' => 0.74,
+        'A'..='Z' => 0.68,
+        '0'..='9' => 0.56,
+        _ => 0.55,
+    }
 }
 
 /// Approximate width of text in points for Helvetica, accounting for WinAnsi expansions
@@ -460,19 +500,7 @@ fn approx_text_width(text: &str, font: Font, size: f64) -> f64 {
     let scale = if matches!(font, Font::Bold) { 1.03 } else { 1.0 };
     let mut units = 0.0;
     for ch in text.chars() {
-        let w = match ch {
-            'σ' => 2.65, // rendered as "sigma"
-            '≤' | '≥' => 1.16, // rendered as "<=" / ">="
-            ' ' | 'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '·' => 0.28,
-            'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' | '/' => 0.34,
-            'W' => 0.95,
-            'M' | 'm' | 'w' | '%' | '@' | '—' => 0.85,
-            'G' | 'O' | 'Q' | 'D' | 'H' | 'N' | 'U' => 0.74,
-            'A'..='Z' => 0.68,
-            '0'..='9' => 0.56,
-            _ => 0.55,
-        };
-        units += w;
+        units += char_width_units(ch);
     }
     units * size * scale
 }
@@ -501,49 +529,126 @@ fn approx_pill_text_width(label: &str, size: f64, char_space: f64) -> f64 {
     units * size + (count.saturating_sub(1) as f64) * char_space
 }
 
+#[inline]
+fn push_u64_ascii(out: &mut Vec<u8>, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut idx = 20usize;
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[idx..]);
+}
+
+#[inline]
+fn push_usize_ascii(out: &mut Vec<u8>, v: usize) {
+    push_u64_ascii(out, v as u64);
+}
+
+#[inline]
+fn push_f64_fixed(out: &mut Vec<u8>, x: f64, scale: f64, decimals: usize) {
+    if x.is_finite() && x.abs() <= 1.0e7 {
+        let scaled = (x * scale).round_ties_even();
+        let neg = scaled < 0.0 || (scaled == 0.0 && x.is_sign_negative());
+        if neg {
+            out.push(b'-');
+        }
+        let abs_scaled = scaled.abs() as u64;
+        let div = scale as u64;
+        let whole = abs_scaled / div;
+        let frac = abs_scaled % div;
+        push_u64_ascii(out, whole);
+        out.push(b'.');
+        let mut buf = [b'0'; 6];
+        let mut f = frac;
+        for slot in buf[..decimals].iter_mut().rev() {
+            *slot = b'0' + (f % 10) as u8;
+            f /= 10;
+        }
+        out.extend_from_slice(&buf[..decimals]);
+    } else {
+        use std::io::Write;
+        let _ = write!(out, "{x:.decimals$}");
+    }
+}
+
+#[inline]
+fn push_f2(out: &mut Vec<u8>, x: f64) {
+    push_f64_fixed(out, x, 100.0, 2);
+}
+
+#[inline]
+fn push_f3(out: &mut Vec<u8>, x: f64) {
+    push_f64_fixed(out, x, 1000.0, 3);
+}
+
+#[inline]
+fn push_f6(out: &mut Vec<u8>, x: f64) {
+    push_f64_fixed(out, x, 1_000_000.0, 6);
+}
+
 fn wrap_text(text: &str, font: Font, size: f64, max_w: f64) -> Vec<String> {
-    let clean = text.replace(['\r', '\n'], " ");
-    let words: Vec<&str> = clean.split_whitespace().collect();
-    if words.is_empty() {
+    let scale = if matches!(font, Font::Bold) { 1.03 } else { 1.0 };
+    let scale_size = size * scale;
+    let mut words = text.split_whitespace().peekable();
+    if words.peek().is_none() {
         return vec![String::new()];
     }
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
+    let mut cur_units = 0.0f64;
     for word in words {
-        if approx_text_width(word, font, size) > max_w {
+        let mut word_units = 0.0f64;
+        for ch in word.chars() {
+            word_units += char_width_units(ch);
+        }
+        if word_units * scale_size > max_w {
             if !cur.is_empty() {
                 lines.push(std::mem::take(&mut cur));
+                cur_units = 0.0;
             }
             // Split long space-less paths/tokens cleanly at separators or width boundary.
-            let mut piece = String::new();
+            let mut piece = String::with_capacity(word.len().min(64));
+            let mut piece_units = 0.0f64;
             for ch in word.chars() {
-                let mut next = piece.clone();
-                next.push(ch);
-                if approx_text_width(&next, font, size) > max_w && !piece.is_empty() {
-                    lines.push(piece);
-                    piece = ch.to_string();
+                let cw = char_width_units(ch);
+                let next_units = piece_units + cw;
+                if next_units * scale_size > max_w && !piece.is_empty() {
+                    lines.push(std::mem::take(&mut piece));
+                    piece.push(ch);
+                    piece_units = cw;
                 } else {
-                    piece = next;
+                    piece.push(ch);
+                    piece_units = next_units;
                 }
             }
             if !piece.is_empty() {
                 cur = piece;
+                cur_units = piece_units;
             }
             continue;
         }
-        let candidate = if cur.is_empty() {
-            word.to_string()
+        if cur.is_empty() {
+            cur.push_str(word);
+            cur_units = word_units;
         } else {
-            format!("{cur} {word}")
-        };
-        if approx_text_width(&candidate, font, size) <= max_w {
-            cur = candidate;
-        } else if !cur.is_empty() {
-            lines.push(cur);
-            cur = word.to_string();
-        } else {
-            lines.push(truncate_to_width(word, font, size, max_w));
-            cur.clear();
+            let mut cand_units = cur_units + char_width_units(' ');
+            for ch in word.chars() {
+                cand_units += char_width_units(ch);
+            }
+            if cand_units * scale_size <= max_w {
+                cur.push(' ');
+                cur.push_str(word);
+                cur_units = cand_units;
+            } else {
+                lines.push(std::mem::take(&mut cur));
+                cur.push_str(word);
+                cur_units = word_units;
+            }
         }
     }
     if !cur.is_empty() {
@@ -556,28 +661,33 @@ fn truncate_to_width(text: &str, font: Font, size: f64, max_w: f64) -> String {
     if approx_text_width(text, font, size) <= max_w {
         return text.to_string();
     }
-    let mut out = String::new();
+    let scale = if matches!(font, Font::Bold) { 1.03 } else { 1.0 };
+    let scale_size = size * scale;
+    let dot_u = char_width_units('.');
+    let mut out = String::with_capacity(text.len().min(64) + 3);
+    let mut units = 0.0f64;
     for ch in text.chars() {
-        let mut next = out.clone();
-        next.push(ch);
-        if approx_text_width(&format!("{next}..."), font, size) > max_w {
+        let next_units = units + char_width_units(ch);
+        let with_ellipsis = ((next_units + dot_u) + dot_u) + dot_u;
+        if with_ellipsis * scale_size > max_w {
             break;
         }
-        out = next;
+        out.push(ch);
+        units = next_units;
     }
     out.push_str("...");
     out
 }
 
 struct PageBuilder {
-    ops: String,
+    ops: Vec<u8>,
     images: Vec<(String, usize)>, // (resource_name, image_obj_id)
 }
 
 impl PageBuilder {
     fn new() -> Self {
         Self {
-            ops: String::with_capacity(4096),
+            ops: Vec::with_capacity(8192),
             images: Vec::new(),
         }
     }
@@ -588,101 +698,161 @@ impl PageBuilder {
     }
 
     fn set_fill(&mut self, c: [f64; 3]) {
-        use std::fmt::Write;
-        let _ = writeln!(self.ops, "{:.3} {:.3} {:.3} rg", c[0], c[1], c[2]);
+        push_f3(&mut self.ops, c[0]);
+        self.ops.push(b' ');
+        push_f3(&mut self.ops, c[1]);
+        self.ops.push(b' ');
+        push_f3(&mut self.ops, c[2]);
+        self.ops.extend_from_slice(b" rg\n");
     }
 
     fn set_stroke(&mut self, c: [f64; 3]) {
-        use std::fmt::Write;
-        let _ = writeln!(self.ops, "{:.3} {:.3} {:.3} RG", c[0], c[1], c[2]);
+        push_f3(&mut self.ops, c[0]);
+        self.ops.push(b' ');
+        push_f3(&mut self.ops, c[1]);
+        self.ops.push(b' ');
+        push_f3(&mut self.ops, c[2]);
+        self.ops.extend_from_slice(b" RG\n");
     }
 
     fn fill_rect(&mut self, x: f64, y_top: f64, w: f64, h: f64, c: [f64; 3]) {
-        use std::fmt::Write;
         self.set_fill(c);
         let y_bot = Self::py(y_top + h);
-        let _ = writeln!(self.ops, "{x:.2} {y_bot:.2} {w:.2} {h:.2} re f");
+        push_f2(&mut self.ops, x);
+        self.ops.push(b' ');
+        push_f2(&mut self.ops, y_bot);
+        self.ops.push(b' ');
+        push_f2(&mut self.ops, w);
+        self.ops.push(b' ');
+        push_f2(&mut self.ops, h);
+        self.ops.extend_from_slice(b" re f\n");
     }
 
     fn stroke_rect(&mut self, x: f64, y_top: f64, w: f64, h: f64, lw: f64, c: [f64; 3]) {
-        use std::fmt::Write;
         self.set_stroke(c);
         let y_bot = Self::py(y_top + h);
-        let _ = writeln!(self.ops, "{lw:.2} w {x:.2} {y_bot:.2} {w:.2} {h:.2} re S");
+        push_f2(&mut self.ops, lw);
+        self.ops.extend_from_slice(b" w ");
+        push_f2(&mut self.ops, x);
+        self.ops.push(b' ');
+        push_f2(&mut self.ops, y_bot);
+        self.ops.push(b' ');
+        push_f2(&mut self.ops, w);
+        self.ops.push(b' ');
+        push_f2(&mut self.ops, h);
+        self.ops.extend_from_slice(b" re S\n");
+    }
+
+    #[inline]
+    fn push_pair2(&mut self, a: f64, b: f64) {
+        push_f2(&mut self.ops, a);
+        self.ops.push(b' ');
+        push_f2(&mut self.ops, b);
     }
 
     fn round_rect_path(&mut self, x: f64, y_top: f64, w: f64, h: f64, r: f64) {
-        use std::fmt::Write;
         let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
         let k = r * 0.552_284_75;
         let x0 = x;
         let x1 = x + w;
         let yt = Self::py(y_top);
         let yb = Self::py(y_top + h);
-        let _ = writeln!(
-            self.ops,
-            "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
-             {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
-             {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
-             {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c h",
-            x0 + r, yt,
-            x1 - r, yt,
-            x1 - r + k, yt, x1, yt - r + k, x1, yt - r,
-            x1, yb + r,
-            x1, yb + r - k, x1 - r + k, yb, x1 - r, yb,
-            x0 + r, yb,
-            x0 + r - k, yb, x0, yb + r - k, x0, yb + r,
-            x0, yt - r,
-            x0, yt - r + k, x0 + r - k, yt, x0 + r, yt,
-        );
+        self.push_pair2(x0 + r, yt);
+        self.ops.extend_from_slice(b" m ");
+        self.push_pair2(x1 - r, yt);
+        self.ops.extend_from_slice(b" l ");
+        self.push_pair2(x1 - r + k, yt);
+        self.ops.push(b' ');
+        self.push_pair2(x1, yt - r + k);
+        self.ops.push(b' ');
+        self.push_pair2(x1, yt - r);
+        self.ops.extend_from_slice(b" c ");
+        self.push_pair2(x1, yb + r);
+        self.ops.extend_from_slice(b" l ");
+        self.push_pair2(x1, yb + r - k);
+        self.ops.push(b' ');
+        self.push_pair2(x1 - r + k, yb);
+        self.ops.push(b' ');
+        self.push_pair2(x1 - r, yb);
+        self.ops.extend_from_slice(b" c ");
+        self.push_pair2(x0 + r, yb);
+        self.ops.extend_from_slice(b" l ");
+        self.push_pair2(x0 + r - k, yb);
+        self.ops.push(b' ');
+        self.push_pair2(x0, yb + r - k);
+        self.ops.push(b' ');
+        self.push_pair2(x0, yb + r);
+        self.ops.extend_from_slice(b" c ");
+        self.push_pair2(x0, yt - r);
+        self.ops.extend_from_slice(b" l ");
+        self.push_pair2(x0, yt - r + k);
+        self.ops.push(b' ');
+        self.push_pair2(x0 + r - k, yt);
+        self.ops.push(b' ');
+        self.push_pair2(x0 + r, yt);
+        self.ops.extend_from_slice(b" c h\n");
     }
 
     fn fill_round_rect(&mut self, x: f64, y_top: f64, w: f64, h: f64, r: f64, c: [f64; 3]) {
         self.set_fill(c);
         self.round_rect_path(x, y_top, w, h, r);
-        self.ops.push_str("f\n");
+        self.ops.extend_from_slice(b"f\n");
     }
 
     fn fill_circle(&mut self, cx: f64, cy_top: f64, r: f64, c: [f64; 3]) {
-        use std::fmt::Write;
         self.set_fill(c);
         let cy = Self::py(cy_top);
         let k = r * 0.552_284_75;
-        let _ = writeln!(
-            self.ops,
-            "{:.2} {:.2} m {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
-             {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
-             {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
-             {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c h f",
-            cx + r, cy,
-            cx + r, cy + k, cx + k, cy + r, cx, cy + r,
-            cx - k, cy + r, cx - r, cy + k, cx - r, cy,
-            cx - r, cy - k, cx - k, cy - r, cx, cy - r,
-            cx + k, cy - r, cx + r, cy - k, cx + r, cy,
-        );
+        self.push_pair2(cx + r, cy);
+        self.ops.extend_from_slice(b" m ");
+        self.push_pair2(cx + r, cy + k);
+        self.ops.push(b' ');
+        self.push_pair2(cx + k, cy + r);
+        self.ops.push(b' ');
+        self.push_pair2(cx, cy + r);
+        self.ops.extend_from_slice(b" c ");
+        self.push_pair2(cx - k, cy + r);
+        self.ops.push(b' ');
+        self.push_pair2(cx - r, cy + k);
+        self.ops.push(b' ');
+        self.push_pair2(cx - r, cy);
+        self.ops.extend_from_slice(b" c ");
+        self.push_pair2(cx - r, cy - k);
+        self.ops.push(b' ');
+        self.push_pair2(cx - k, cy - r);
+        self.ops.push(b' ');
+        self.push_pair2(cx, cy - r);
+        self.ops.extend_from_slice(b" c ");
+        self.push_pair2(cx + k, cy - r);
+        self.ops.push(b' ');
+        self.push_pair2(cx + r, cy - k);
+        self.ops.push(b' ');
+        self.push_pair2(cx + r, cy);
+        self.ops.extend_from_slice(b" c h f\n");
     }
 
     fn line(&mut self, x1: f64, y1_top: f64, x2: f64, y2_top: f64, lw: f64, c: [f64; 3]) {
-        use std::fmt::Write;
         self.set_stroke(c);
-        let _ = writeln!(
-            self.ops,
-            "{lw:.2} w {x1:.2} {:.2} m {x2:.2} {:.2} l S",
-            Self::py(y1_top),
-            Self::py(y2_top)
-        );
+        push_f2(&mut self.ops, lw);
+        self.ops.extend_from_slice(b" w ");
+        self.push_pair2(x1, Self::py(y1_top));
+        self.ops.extend_from_slice(b" m ");
+        self.push_pair2(x2, Self::py(y2_top));
+        self.ops.extend_from_slice(b" l S\n");
     }
 
     fn text(&mut self, x: f64, y_top: f64, font: Font, size: f64, c: [f64; 3], s: &str) {
-        use std::fmt::Write;
         self.set_fill(c);
         let baseline = Self::py(y_top + size * 0.80);
-        let escaped = pdf_escape_winansi(s);
-        let _ = writeln!(
-            self.ops,
-            "BT {} {size:.2} Tf 1 0 0 1 {x:.2} {baseline:.2} Tm ({escaped}) Tj ET",
-            font.tag()
-        );
+        self.ops.extend_from_slice(b"BT ");
+        self.ops.extend_from_slice(font.tag().as_bytes());
+        self.ops.push(b' ');
+        push_f2(&mut self.ops, size);
+        self.ops.extend_from_slice(b" Tf 1 0 0 1 ");
+        self.push_pair2(x, baseline);
+        self.ops.extend_from_slice(b" Tm (");
+        push_pdf_escaped_winansi_bytes(&mut self.ops, s);
+        self.ops.extend_from_slice(b") Tj ET\n");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -696,15 +866,19 @@ impl PageBuilder {
         c: [f64; 3],
         s: &str,
     ) {
-        use std::fmt::Write;
         self.set_fill(c);
         let baseline = Self::py(y_top + size * 0.80);
-        let escaped = pdf_escape_winansi(s);
-        let _ = writeln!(
-            self.ops,
-            "BT {char_space:.2} Tc {} {size:.2} Tf 1 0 0 1 {x:.2} {baseline:.2} Tm ({escaped}) Tj 0 Tc ET",
-            font.tag()
-        );
+        self.ops.extend_from_slice(b"BT ");
+        push_f2(&mut self.ops, char_space);
+        self.ops.extend_from_slice(b" Tc ");
+        self.ops.extend_from_slice(font.tag().as_bytes());
+        self.ops.push(b' ');
+        push_f2(&mut self.ops, size);
+        self.ops.extend_from_slice(b" Tf 1 0 0 1 ");
+        self.push_pair2(x, baseline);
+        self.ops.extend_from_slice(b" Tm (");
+        push_pdf_escaped_winansi_bytes(&mut self.ops, s);
+        self.ops.extend_from_slice(b") Tj 0 Tc ET\n");
     }
 
     fn text_right(&mut self, right_x: f64, y_top: f64, font: Font, size: f64, c: [f64; 3], s: &str) {
@@ -734,42 +908,60 @@ impl PageBuilder {
     }
 
     fn draw_image(&mut self, img_name: &str, img_obj_id: usize, x: f64, y_top: f64, w: f64, h: f64) {
-        use std::fmt::Write;
         self.images.push((img_name.to_string(), img_obj_id));
         let y_bot = Self::py(y_top + h);
-        let _ = writeln!(
-            self.ops,
-            "q {w:.2} 0 0 {h:.2} {x:.2} {y_bot:.2} cm /{img_name} Do Q"
-        );
+        self.ops.extend_from_slice(b"q ");
+        push_f2(&mut self.ops, w);
+        self.ops.extend_from_slice(b" 0 0 ");
+        push_f2(&mut self.ops, h);
+        self.ops.push(b' ');
+        self.push_pair2(x, y_bot);
+        self.ops.extend_from_slice(b" cm /");
+        self.ops.extend_from_slice(img_name.as_bytes());
+        self.ops.extend_from_slice(b" Do Q\n");
     }
 
     fn draw_falcon_mark(&mut self, x: f64, y_top: f64, size: f64) {
-        use std::fmt::Write;
         let s = size / 512.0;
         let y_pdf_top = Self::py(y_top);
-        let _ = writeln!(self.ops, "q {s:.6} 0 0 -{s:.6} {x:.2} {y_pdf_top:.2} cm");
+        self.ops.extend_from_slice(b"q ");
+        push_f6(&mut self.ops, s);
+        self.ops.extend_from_slice(b" 0 0 -");
+        push_f6(&mut self.ops, s);
+        self.ops.push(b' ');
+        self.push_pair2(x, y_pdf_top);
+        self.ops.extend_from_slice(b" cm\n");
         // Paint 360-degree Signal Orange precision ring first, then Obsidian Ink body and orange accents.
         self.set_stroke(ACCENT);
-        let _ = writeln!(self.ops, "20.00 w {FALCON_RING_PDF_PATH} S");
+        self.ops.extend_from_slice(b"20.00 w ");
+        self.ops.extend_from_slice(FALCON_RING_PDF_PATH.as_bytes());
+        self.ops.extend_from_slice(b" S\n");
         self.set_fill(INK);
         for path in FALCON_BODY_PDF_PATHS {
-            let _ = writeln!(self.ops, "{path} f");
+            self.ops.extend_from_slice(path.as_bytes());
+            self.ops.extend_from_slice(b" f\n");
         }
         self.set_fill(ACCENT);
         for path in FALCON_ACCENT_PDF_PATHS {
-            let _ = writeln!(self.ops, "{path} f");
+            self.ops.extend_from_slice(path.as_bytes());
+            self.ops.extend_from_slice(b" f\n");
         }
-        let _ = writeln!(self.ops, "Q");
+        self.ops.extend_from_slice(b"Q\n");
     }
 
     fn draw_flac_wordmark(&mut self, x: f64, y_top: f64, height: f64, c: [f64; 3]) {
-        use std::fmt::Write;
         let s = height / 48.0;
         let y_pdf_top = Self::py(y_top);
-        let _ = writeln!(self.ops, "q {s:.6} 0 0 -{s:.6} {x:.2} {y_pdf_top:.2} cm");
+        self.ops.extend_from_slice(b"q ");
+        push_f6(&mut self.ops, s);
+        self.ops.extend_from_slice(b" 0 0 -");
+        push_f6(&mut self.ops, s);
+        self.ops.push(b' ');
+        self.push_pair2(x, y_pdf_top);
+        self.ops.extend_from_slice(b" cm\n");
         self.set_fill(c);
-        let _ = writeln!(self.ops, "{FLAC_WORDMARK_PDF_PATH} f");
-        let _ = writeln!(self.ops, "Q");
+        self.ops.extend_from_slice(FLAC_WORDMARK_PDF_PATH.as_bytes());
+        self.ops.extend_from_slice(b" f\nQ\n");
     }
 
     fn draw_pill(&mut self, x: f64, y_top: f64, label: &str, tone: VerdictTone) -> f64 {
@@ -940,34 +1132,33 @@ impl PdfDoc {
     }
 
     fn add_precompressed_rgb_image(&mut self, img: CompressedPdfImage) -> usize {
-        let header = format!(
-            "<< /Type /XObject /Subtype /Image /Width {} /Height {} \
-             /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
-            img.width,
-            img.height,
-            img.compressed.len()
+        let mut body = Vec::with_capacity(140 + img.compressed.len() + 12);
+        body.extend_from_slice(b"<< /Type /XObject /Subtype /Image /Width ");
+        push_usize_ascii(&mut body, img.width);
+        body.extend_from_slice(b" /Height ");
+        push_usize_ascii(&mut body, img.height);
+        body.extend_from_slice(
+            b" /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ",
         );
-        let mut body = Vec::with_capacity(header.len() + img.compressed.len() + 12);
-        body.extend_from_slice(header.as_bytes());
+        push_usize_ascii(&mut body, img.compressed.len());
+        body.extend_from_slice(b" >>\nstream\n");
         body.extend_from_slice(&img.compressed);
         body.extend_from_slice(b"\nendstream");
         self.add_object(body)
     }
 
-    fn add_content_stream(&mut self, ops: &str) -> Result<usize, String> {
+    fn add_content_stream(&mut self, ops: &[u8]) -> Result<usize, String> {
         let mut enc = ZlibEncoder::new(Vec::with_capacity(ops.len() / 2), Compression::default());
-        enc.write_all(ops.as_bytes())
+        enc.write_all(ops)
             .map_err(|e| format!("PDF stream deflate error: {e}"))?;
         let compressed = enc
             .finish()
             .map_err(|e| format!("PDF stream deflate finish error: {e}"))?;
 
-        let header = format!(
-            "<< /Filter /FlateDecode /Length {} >>\nstream\n",
-            compressed.len()
-        );
-        let mut body = Vec::with_capacity(header.len() + compressed.len() + 12);
-        body.extend_from_slice(header.as_bytes());
+        let mut body = Vec::with_capacity(64 + compressed.len() + 12);
+        body.extend_from_slice(b"<< /Filter /FlateDecode /Length ");
+        push_usize_ascii(&mut body, compressed.len());
+        body.extend_from_slice(b" >>\nstream\n");
         body.extend_from_slice(&compressed);
         body.extend_from_slice(b"\nendstream");
         Ok(self.add_object(body))
@@ -989,26 +1180,43 @@ impl PdfDoc {
         for (i, body) in self.objects.iter().enumerate() {
             offsets.push(out.len());
             let obj_num = i + 1;
-            out.extend_from_slice(format!("{obj_num} 0 obj\n").as_bytes());
+            push_usize_ascii(&mut out, obj_num);
+            out.extend_from_slice(b" 0 obj\n");
             out.extend_from_slice(body);
             out.extend_from_slice(b"\nendobj\n");
         }
 
         let xref_offset = out.len();
-        out.extend_from_slice(format!("xref\n0 {}\n", self.objects.len() + 1).as_bytes());
+        out.extend_from_slice(b"xref\n0 ");
+        push_usize_ascii(&mut out, self.objects.len() + 1);
+        out.push(b'\n');
         // PDF 1.4 §3.4.3 requires each xref entry to be EXACTLY 20 bytes (`nnnnnnnnnn ggggg n\r\n`).
         out.extend_from_slice(b"0000000000 65535 f\r\n");
         for &off in &offsets[1..] {
-            out.extend_from_slice(format!("{off:010} 00000 n\r\n").as_bytes());
+            if off <= 9_999_999_999 {
+                let mut entry = *b"0000000000 00000 n\r\n";
+                let mut v = off;
+                for slot in entry[..10].iter_mut().rev() {
+                    *slot = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                out.extend_from_slice(&entry);
+            } else {
+                let _ = write!(out, "{off:010} 00000 n\r\n");
+            }
         }
-        out.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root {catalog_id} 0 R /Info {info_id} 0 R >>\n\
-                 startxref\n{xref_offset}\n%%EOF\n",
-                self.objects.len() + 1
-            )
-            .as_bytes(),
-        );
+        out.extend_from_slice(b"trailer\n<< /Size ");
+        push_usize_ascii(&mut out, self.objects.len() + 1);
+        out.extend_from_slice(b" /Root ");
+        push_usize_ascii(&mut out, catalog_id);
+        out.extend_from_slice(b" 0 R /Info ");
+        push_usize_ascii(&mut out, info_id);
+        out.extend_from_slice(b" 0 R >>\nstartxref\n");
+        push_usize_ascii(&mut out, xref_offset);
+        out.extend_from_slice(b"\n%%EOF\n");
         out
     }
 }
@@ -2449,38 +2657,57 @@ where
                 };
             }
         };
-        let xobj_dict = if pb.images.is_empty() {
-            String::new()
-        } else {
-            let entries: Vec<String> = pb
-                .images
-                .iter()
-                .map(|(name, id)| format!("/{name} {id} 0 R"))
-                .collect();
-            format!(" /XObject << {} >>", entries.join(" "))
-        };
-        let page_body = format!(
-            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {PAGE_W:.2} {PAGE_H:.2}] \
-             /Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R >>{xobj_dict} >> \
-             /Contents {stream_id} 0 R >>"
-        );
-        page_obj_ids.push(doc.add_object(page_body.into_bytes()));
+        let mut page_body = Vec::with_capacity(192 + pb.images.len() * 20);
+        page_body.extend_from_slice(b"<< /Type /Page /Parent ");
+        push_usize_ascii(&mut page_body, pages_id);
+        page_body.extend_from_slice(b" 0 R /MediaBox [0 0 ");
+        push_f2(&mut page_body, PAGE_W);
+        page_body.push(b' ');
+        push_f2(&mut page_body, PAGE_H);
+        page_body.extend_from_slice(b"] /Resources << /Font << /F1 ");
+        push_usize_ascii(&mut page_body, f1_id);
+        page_body.extend_from_slice(b" 0 R /F2 ");
+        push_usize_ascii(&mut page_body, f2_id);
+        page_body.extend_from_slice(b" 0 R >>");
+        if !pb.images.is_empty() {
+            page_body.extend_from_slice(b" /XObject << ");
+            for (idx, (name, id)) in pb.images.iter().enumerate() {
+                if idx > 0 {
+                    page_body.push(b' ');
+                }
+                page_body.push(b'/');
+                page_body.extend_from_slice(name.as_bytes());
+                page_body.push(b' ');
+                push_usize_ascii(&mut page_body, *id);
+                page_body.extend_from_slice(b" 0 R");
+            }
+            page_body.extend_from_slice(b" >>");
+        }
+        page_body.extend_from_slice(b" >> /Contents ");
+        push_usize_ascii(&mut page_body, stream_id);
+        page_body.extend_from_slice(b" 0 R >>");
+        page_obj_ids.push(doc.add_object(page_body));
     }
 
-    let kids: Vec<String> = page_obj_ids.iter().map(|id| format!("{id} 0 R")).collect();
-    doc.set_object(
-        pages_id,
-        format!(
-            "<< /Type /Pages /Kids [{}] /Count {} >>",
-            kids.join(" "),
-            page_obj_ids.len()
-        )
-        .into_bytes(),
-    );
-    doc.set_object(
-        catalog_id,
-        format!("<< /Type /Catalog /Pages {pages_id} 0 R >>").into_bytes(),
-    );
+    let mut pages_body = Vec::with_capacity(64 + page_obj_ids.len() * 10);
+    pages_body.extend_from_slice(b"<< /Type /Pages /Kids [");
+    for (idx, id) in page_obj_ids.iter().enumerate() {
+        if idx > 0 {
+            pages_body.push(b' ');
+        }
+        push_usize_ascii(&mut pages_body, *id);
+        pages_body.extend_from_slice(b" 0 R");
+    }
+    pages_body.extend_from_slice(b"] /Count ");
+    push_usize_ascii(&mut pages_body, page_obj_ids.len());
+    pages_body.extend_from_slice(b" >>");
+    doc.set_object(pages_id, pages_body);
+
+    let mut catalog_body = Vec::with_capacity(48);
+    catalog_body.extend_from_slice(b"<< /Type /Catalog /Pages ");
+    push_usize_ascii(&mut catalog_body, pages_id);
+    catalog_body.extend_from_slice(b" 0 R >>");
+    doc.set_object(catalog_id, catalog_body);
 
     let pdf_bytes = doc.serialize(catalog_id, info_id);
     static PDF_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2889,5 +3116,31 @@ mod tests {
                 "The Battle".to_string()
             )
         );
+    }
+
+    #[test]
+    fn fast_pdf_formatters_match_std_fmt_and_escape_winansi() {
+        for &v in &[0.0, -0.0, 0.1234, 1.0, 12.3456, 595.28, 841.89, 1024.5, 0.0049] {
+            let mut b2 = Vec::new();
+            push_f2(&mut b2, v);
+            assert_eq!(String::from_utf8(b2).unwrap(), format!("{v:.2}"), "f2 {v}");
+
+            let mut b3 = Vec::new();
+            push_f3(&mut b3, v);
+            assert_eq!(String::from_utf8(b3).unwrap(), format!("{v:.3}"), "f3 {v}");
+
+            let mut b6 = Vec::new();
+            push_f6(&mut b6, v);
+            assert_eq!(String::from_utf8(b6).unwrap(), format!("{v:.6}"), "f6 {v}");
+        }
+        assert_eq!(
+            pdf_escape_winansi("Track (01) \\ Live — 24-bit σ≤2 ± 1°"),
+            "Track \\(01\\) \\\\ Live \\227 24-bit sigma<=2 \\261 1\\260"
+        );
+        let long_path = "C:\\Music\\VeryLongAlbumNameWithoutSpaces\\01_Track_Title_24bit_96kHz.flac";
+        let wrapped = wrap_text(long_path, Font::Regular, 8.0, 120.0);
+        assert!(wrapped.len() >= 2);
+        let trunc = truncate_to_width(long_path, Font::Regular, 8.0, 80.0);
+        assert!(trunc.ends_with("..."));
     }
 }
