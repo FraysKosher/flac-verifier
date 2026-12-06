@@ -120,21 +120,299 @@ where
     unreachable!()
 }
 
-/// Checks whether a stream starts with the 4-byte `fLaC` magic header.
-pub fn verify_signature_reader<R: Read>(reader: &mut R) -> bool {
-    let mut magic = [0u8; 4];
-    reader.read_exact(&mut magic).is_ok() && &magic == b"fLaC"
+/// Maximum ID3v2 wrapper tag size accepted before rejecting as malformed (64 MiB).
+pub const MAX_ID3V2_TAG_BYTES: u64 = 64 * 1024 * 1024;
+/// Fixed byte length of a trailing ID3v1 tag (`TAG` + 125 bytes).
+pub const ID3V1_TAG_BYTES: u64 = 128;
+/// Minimum valid FLAC stream header (`fLaC` + 4-byte block header + 34-byte `STREAMINFO`).
+const MIN_FLAC_HEADER_BYTES: u64 = 4 + 38;
+
+/// Non-standard outer metadata wrappers detected around a FLAC stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlacWrapperInfo {
+    pub id3v2_bytes: u64,
+    pub id3v1_bytes: u64,
+    pub flac_start_offset: u64,
+    pub stream_end_offset: u64,
 }
 
-/// Checks whether the file starts with the 4-byte `fLaC` magic header.
+impl FlacWrapperInfo {
+    #[inline]
+    pub fn has_wrapper(&self) -> bool {
+        self.id3v2_bytes > 0 || self.id3v1_bytes > 0
+    }
+
+    pub fn wrapper_note(&self) -> Option<String> {
+        match (self.id3v2_bytes > 0, self.id3v1_bytes > 0) {
+            (true, true) => Some(format!(
+                "Non-standard FLAC wrapper detected (ID3v2 header {} bytes + trailing 128-byte ID3v1 tag): metadata wrapper skipped, audio stream analyzed without penalty.",
+                self.id3v2_bytes
+            )),
+            (true, false) => Some(format!(
+                "Non-standard FLAC wrapper detected (ID3v2 header {} bytes): metadata wrapper skipped, audio stream analyzed without penalty.",
+                self.id3v2_bytes
+            )),
+            (false, true) => Some(
+                "Non-standard FLAC wrapper detected (trailing 128-byte ID3v1 tag): metadata wrapper skipped, audio stream analyzed without penalty."
+                    .to_string(),
+            ),
+            (false, false) => None,
+        }
+    }
+}
+
+/// Parses and validates a 10-byte ID3v2 header, returning the total byte length
+/// (header + syncsafe payload + optional 10-byte footer when `flags & 0x10 != 0`).
+pub fn parse_id3v2_total_bytes(hdr10: &[u8; 10]) -> Option<u64> {
+    if &hdr10[0..3] != b"ID3" {
+        return None;
+    }
+    if hdr10[3] == 0xFF || hdr10[4] == 0xFF {
+        return None;
+    }
+    if hdr10[6..10].iter().any(|&b| (b & 0x80) != 0) {
+        return None;
+    }
+    let payload_size = ((hdr10[6] as u64) << 21)
+        | ((hdr10[7] as u64) << 14)
+        | ((hdr10[8] as u64) << 7)
+        | (hdr10[9] as u64);
+    let footer = if (hdr10[5] & 0x10) != 0 { 10u64 } else { 0u64 };
+    let total = 10u64.checked_add(payload_size)?.checked_add(footer)?;
+    if total > MAX_ID3V2_TAG_BYTES {
+        return None;
+    }
+    Some(total)
+}
+
+/// Skips an optional leading ID3v2 wrapper from a sequential `Read` stream and
+/// verifies the 4-byte `fLaC` magic header, returning the number of skipped ID3v2 bytes.
+pub fn skip_optional_id3v2_stream<R: Read>(reader: &mut R) -> Result<u64, String> {
+    let mut first4 = [0u8; 4];
+    reader
+        .read_exact(&mut first4)
+        .map_err(|e| e.to_string())?;
+    if &first4 == b"fLaC" {
+        return Ok(0);
+    }
+    if &first4[0..3] == b"ID3" {
+        let mut rest6 = [0u8; 6];
+        reader
+            .read_exact(&mut rest6)
+            .map_err(|e| e.to_string())?;
+        let mut hdr10 = [0u8; 10];
+        hdr10[0..4].copy_from_slice(&first4);
+        hdr10[4..10].copy_from_slice(&rest6);
+        let total = parse_id3v2_total_bytes(&hdr10)
+            .ok_or_else(|| "missing fLaC signature".to_string())?;
+        let payload_plus_footer = total - 10;
+        if payload_plus_footer > 0 {
+            let copied = std::io::copy(
+                &mut reader.by_ref().take(payload_plus_footer),
+                &mut std::io::sink(),
+            )
+            .map_err(|e| e.to_string())?;
+            if copied != payload_plus_footer {
+                return Err("missing fLaC signature".to_string());
+            }
+        }
+        let mut magic = [0u8; 4];
+        reader
+            .read_exact(&mut magic)
+            .map_err(|e| e.to_string())?;
+        if &magic == b"fLaC" {
+            return Ok(total);
+        }
+    }
+    Err("missing fLaC signature".to_string())
+}
+
+/// Detects optional leading ID3v2 and trailing 128-byte ID3v1 wrappers around a FLAC stream.
+/// Restores the reader position to offset `0` before returning.
+pub fn detect_flac_wrapper<R: Read + Seek>(reader: &mut R) -> std::io::Result<FlacWrapperInfo> {
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(0))?;
+
+    let mut id3v2_bytes = 0u64;
+    let mut flac_start_offset = 0u64;
+    if file_len >= 10 {
+        let mut hdr10 = [0u8; 10];
+        reader.read_exact(&mut hdr10)?;
+        if let Some(total) = parse_id3v2_total_bytes(&hdr10) {
+            if total.saturating_add(4) <= file_len {
+                reader.seek(SeekFrom::Start(total))?;
+                let mut magic = [0u8; 4];
+                reader.read_exact(&mut magic)?;
+                if &magic == b"fLaC" {
+                    id3v2_bytes = total;
+                    flac_start_offset = total;
+                }
+            }
+        }
+    }
+
+    let mut id3v1_bytes = 0u64;
+    let mut stream_end_offset = file_len;
+    if file_len >= flac_start_offset.saturating_add(MIN_FLAC_HEADER_BYTES).saturating_add(ID3V1_TAG_BYTES) {
+        reader.seek(SeekFrom::Start(file_len - ID3V1_TAG_BYTES))?;
+        let mut tag = [0u8; 3];
+        reader.read_exact(&mut tag)?;
+        if &tag == b"TAG" {
+            id3v1_bytes = ID3V1_TAG_BYTES;
+            stream_end_offset = file_len - ID3V1_TAG_BYTES;
+        }
+    }
+
+    reader.seek(SeekFrom::Start(0))?;
+    Ok(FlacWrapperInfo {
+        id3v2_bytes,
+        id3v1_bytes,
+        flac_start_offset,
+        stream_end_offset,
+    })
+}
+
+/// Detects wrapper bounds and validates that any trailing ID3v1 strip does not
+/// intrude on `header.audio_data_offset` in small FLAC streams.
+pub fn detect_flac_wrapper_for_header<R: Read + Seek>(
+    reader: &mut R,
+    header: &ParsedFlacHeader,
+) -> std::io::Result<FlacWrapperInfo> {
+    let mut wrapper = detect_flac_wrapper(reader)?;
+    if wrapper.id3v1_bytes > 0 {
+        let min_audio_start = wrapper.flac_start_offset.saturating_add(MIN_FLAC_HEADER_BYTES);
+        let safe_audio_end = header.audio_data_offset >= min_audio_start
+            && wrapper.stream_end_offset >= header.audio_data_offset;
+        if !safe_audio_end {
+            wrapper.stream_end_offset = wrapper.stream_end_offset.saturating_add(wrapper.id3v1_bytes);
+            wrapper.id3v1_bytes = 0;
+        }
+    }
+    Ok(wrapper)
+}
+
+/// Bounded `Read + Seek` view over `[start .. end)` of an inner seekable stream,
+/// isolating decoders from leading ID3v2 headers and trailing ID3v1 tags.
+pub struct FlacSliceReader<R> {
+    inner: R,
+    start: u64,
+    end: u64,
+    pos: u64,
+}
+
+impl<R: Read + Seek> FlacSliceReader<R> {
+    pub fn new(mut inner: R, start: u64, end: u64) -> std::io::Result<Self> {
+        let end = end.max(start);
+        inner.seek(SeekFrom::Start(start))?;
+        Ok(Self {
+            inner,
+            start,
+            end,
+            pos: start,
+        })
+    }
+}
+
+impl<R: Read> Read for FlacSliceReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rem = self.end.saturating_sub(self.pos);
+        if rem == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let cap = (buf.len() as u64).min(rem) as usize;
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for FlacSliceReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let slice_len = self.end.saturating_sub(self.start);
+        let cur_rel = self.pos.saturating_sub(self.start);
+        let target_rel: i128 = match pos {
+            SeekFrom::Start(off) => off as i128,
+            SeekFrom::Current(delta) => (cur_rel as i128) + (delta as i128),
+            SeekFrom::End(delta) => (slice_len as i128) + (delta as i128),
+        };
+        if target_rel < 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid seek to a negative position before FLAC slice start",
+            ));
+        }
+        let clamped_rel = (target_rel.min(slice_len as i128)) as u64;
+        let abs_pos = self.start.saturating_add(clamped_rel);
+        self.inner.seek(SeekFrom::Start(abs_pos))?;
+        self.pos = abs_pos;
+        Ok(clamped_rel)
+    }
+}
+
+/// Converts a `claxon::Error` into `FlacIoError` without erasing `UnexpectedEof` I/O context.
+pub fn map_claxon_error(err: claxon::Error) -> FlacIoError {
+    match err {
+        claxon::Error::IoError(e) => FlacIoError::Io(e),
+        claxon::Error::FormatError(msg) => FlacIoError::Decode(msg.to_string()),
+        claxon::Error::Unsupported(msg) => FlacIoError::Decode(msg.to_string()),
+    }
+}
+
+/// Formats a `FlacIoError` into a clear, actionable classification distinguishing
+/// truncated/premature-EOF streams from corrupt bitstreams and OS I/O errors.
+pub fn classify_flac_io_error(err: &FlacIoError) -> String {
+    match err {
+        FlacIoError::Cancelled => "Analysis cancelled".to_string(),
+        FlacIoError::TruncatedStream { .. } => {
+            format!("truncated FLAC stream ({err}); file ended before completing declared audio frames")
+        }
+        FlacIoError::Io(e) => {
+            let msg = e.to_string();
+            let low = msg.to_ascii_lowercase();
+            if e.kind() == ErrorKind::UnexpectedEof
+                || low.contains("expected one more byte")
+                || low.contains("unexpected eof")
+            {
+                format!(
+                    "truncated FLAC stream ({msg}); file ended before completing declared audio frames"
+                )
+            } else {
+                format!("I/O error: {msg}")
+            }
+        }
+        FlacIoError::Decode(msg) => {
+            let low = msg.to_ascii_lowercase();
+            if low.contains("truncated frame sync header")
+                || low.contains("unexpected eof in flac bitstream")
+                || low.contains("unexpected eof in unary code")
+                || low.contains("expected one more byte")
+                || low.contains("unexpected eof")
+            {
+                format!(
+                    "truncated FLAC stream ({msg}); file ended before completing declared audio frames"
+                )
+            } else {
+                format!(
+                    "corrupt FLAC bitstream ({msg}); audio stream contains damaged frames or CRC mismatches (tolerant media players may skip damaged audio)"
+                )
+            }
+        }
+    }
+}
+
+/// Checks whether a stream starts with `fLaC` (or an optional ID3v2 wrapper followed by `fLaC`).
+pub fn verify_signature_reader<R: Read>(reader: &mut R) -> bool {
+    skip_optional_id3v2_stream(reader).is_ok()
+}
+
+/// Checks whether the file starts with `fLaC` (or an optional ID3v2 wrapper followed by `fLaC`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn verify_signature(path: &Path) -> bool {
     let norm = normalize_path_fs(path);
     retry_io(|| {
-        let mut file = File::open(&norm)?;
-        let mut magic = [0u8; 4];
-        file.read_exact(&mut magic)?;
-        Ok(&magic == b"fLaC")
+        let file = File::open(&norm)?;
+        let mut reader = BufReader::new(file);
+        Ok(verify_signature_reader(&mut reader))
     })
     .unwrap_or(false)
 }
@@ -202,18 +480,12 @@ pub fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Parses FLAC STREAMINFO and Vorbis vendor metadata from any `Read` stream.
+/// Parses FLAC STREAMINFO and Vorbis vendor metadata from any `Read` stream,
+/// transparently skipping an optional leading ID3v2 wrapper.
 pub fn parse_flac_header_reader<R: Read>(reader: &mut R) -> Result<ParsedFlacHeader, String> {
-    let mut bytes_read: u64 = 0;
-
-    let mut magic = [0u8; 4];
-    reader
-        .read_exact(&mut magic)
-        .map_err(|e| format!("FLACNoHeaderError: {e}"))?;
-    bytes_read += 4;
-    if &magic != b"fLaC" {
-        return Err("FLACNoHeaderError: missing fLaC signature".to_string());
-    }
+    let id3v2_bytes = skip_optional_id3v2_stream(reader)
+        .map_err(|msg| format!("FLACNoHeaderError: {msg}"))?;
+    let mut bytes_read: u64 = id3v2_bytes + 4;
 
     let mut hdr = [0u8; 4];
     reader
@@ -476,16 +748,9 @@ pub fn read_flac_header_bundle_reader<R: Read + Seek>(
         .seek(SeekFrom::Start(start_pos))
         .map_err(|e| format!("FLACHeaderError: {e}"))?;
 
-    let mut bytes_read: u64 = 0;
-
-    let mut magic = [0u8; 4];
-    reader
-        .read_exact(&mut magic)
-        .map_err(|e| format!("FLACNoHeaderError: {e}"))?;
-    bytes_read += 4;
-    if &magic != b"fLaC" {
-        return Err("FLACNoHeaderError: missing fLaC signature".to_string());
-    }
+    let id3v2_bytes = skip_optional_id3v2_stream(&mut reader)
+        .map_err(|msg| format!("FLACNoHeaderError: {msg}"))?;
+    let mut bytes_read: u64 = id3v2_bytes + 4;
 
     let mut hdr = [0u8; 4];
     reader
@@ -1608,6 +1873,7 @@ fn decode_rfc9639_frames<R, F>(
     mut reader: R,
     header: &ParsedFlacHeader,
     cancel: Option<&AtomicBool>,
+    skip_initial_samples: u64,
     mut on_frame: F,
 ) -> Result<u64, FlacIoError>
 where
@@ -1748,19 +2014,35 @@ where
             _ => {}
         }
 
-        on_frame(&ch_bufs, block_size, total_decoded);
-        total_decoded += block_size as u64;
+        let frame_start = total_decoded;
+        let frame_end = total_decoded + (block_size as u64);
+        if frame_end <= skip_initial_samples {
+            // Already emitted prior to mid-stream fallback; skip without calling `on_frame`.
+        } else if frame_start < skip_initial_samples {
+            let trim = (skip_initial_samples - frame_start) as usize;
+            let emit_len = block_size - trim;
+            if emit_len > 0 {
+                for ch_buf in &mut ch_bufs {
+                    ch_buf.copy_within(trim..block_size, 0);
+                }
+                on_frame(&ch_bufs, emit_len, skip_initial_samples);
+            }
+        } else {
+            on_frame(&ch_bufs, block_size, frame_start);
+        }
+        total_decoded = frame_end;
     }
 
     Ok(total_decoded)
 }
 
 /// Pure-Rust RFC 9639 streaming decoder supporting 32-bit integer FLAC (`PCM_32`)
-/// over any `Read + Seek` stream (interleaved `FRAMES_BY_BLOCK` slab output).
+/// and fallback frames over any `Read + Seek` stream (interleaved `FRAMES_BY_BLOCK` slab output).
 fn stream_flac_blocks_rfc9639_reader<R, F>(
     reader: R,
     header: &ParsedFlacHeader,
     cancel: Option<&AtomicBool>,
+    skip_initial_samples: u64,
     mut on_block: F,
 ) -> Result<u64, FlacIoError>
 where
@@ -1769,48 +2051,54 @@ where
 {
     let expected_channels = header.channels as usize;
     let mut slab: Vec<i32> = Vec::with_capacity(FRAMES_BY_BLOCK * expected_channels);
-    let mut slab_offset: u64 = 0;
+    let mut slab_offset: u64 = skip_initial_samples;
 
-    let total_decoded = decode_rfc9639_frames(reader, header, cancel, |ch_bufs, block_size, _| {
-        let mut frame_idx = 0usize;
-        while frame_idx < block_size {
-            let slab_frames = slab.len() / expected_channels;
-            let room = FRAMES_BY_BLOCK - slab_frames;
-            let take = (block_size - frame_idx).min(room);
+    let total_decoded = decode_rfc9639_frames(
+        reader,
+        header,
+        cancel,
+        skip_initial_samples,
+        |ch_bufs, block_size, _| {
+            let mut frame_idx = 0usize;
+            while frame_idx < block_size {
+                let slab_frames = slab.len() / expected_channels;
+                let room = FRAMES_BY_BLOCK - slab_frames;
+                let take = (block_size - frame_idx).min(room);
 
-            if expected_channels == 2 {
-                let c0 = &ch_bufs[0][frame_idx..frame_idx + take];
-                let c1 = &ch_bufs[1][frame_idx..frame_idx + take];
-                let old_len = slab.len();
-                slab.resize(old_len + take * 2, 0);
-                let dst = &mut slab[old_len..];
-                for ((&l, &r), out_pair) in c0.iter().zip(c1.iter()).zip(dst.as_chunks_mut::<2>().0.iter_mut()) {
-                    out_pair[0] = l as i32;
-                    out_pair[1] = r as i32;
-                }
-            } else if expected_channels == 1 {
-                let c0 = &ch_bufs[0][frame_idx..frame_idx + take];
-                let old_len = slab.len();
-                slab.resize(old_len + take, 0);
-                for (dst, &s) in slab[old_len..].iter_mut().zip(c0.iter()) {
-                    *dst = s as i32;
-                }
-            } else {
-                for i in frame_idx..frame_idx + take {
-                    for c in ch_bufs {
-                        slab.push(c[i] as i32);
+                if expected_channels == 2 {
+                    let c0 = &ch_bufs[0][frame_idx..frame_idx + take];
+                    let c1 = &ch_bufs[1][frame_idx..frame_idx + take];
+                    let old_len = slab.len();
+                    slab.resize(old_len + take * 2, 0);
+                    let dst = &mut slab[old_len..];
+                    for ((&l, &r), out_pair) in c0.iter().zip(c1.iter()).zip(dst.as_chunks_mut::<2>().0.iter_mut()) {
+                        out_pair[0] = l as i32;
+                        out_pair[1] = r as i32;
+                    }
+                } else if expected_channels == 1 {
+                    let c0 = &ch_bufs[0][frame_idx..frame_idx + take];
+                    let old_len = slab.len();
+                    slab.resize(old_len + take, 0);
+                    for (dst, &s) in slab[old_len..].iter_mut().zip(c0.iter()) {
+                        *dst = s as i32;
+                    }
+                } else {
+                    for i in frame_idx..frame_idx + take {
+                        for c in ch_bufs {
+                            slab.push(c[i] as i32);
+                        }
                     }
                 }
-            }
 
-            frame_idx += take;
-            if slab.len() / expected_channels == FRAMES_BY_BLOCK {
-                on_block(&slab, FRAMES_BY_BLOCK, slab_offset);
-                slab_offset += FRAMES_BY_BLOCK as u64;
-                slab.clear();
+                frame_idx += take;
+                if slab.len() / expected_channels == FRAMES_BY_BLOCK {
+                    on_block(&slab, FRAMES_BY_BLOCK, slab_offset);
+                    slab_offset += FRAMES_BY_BLOCK as u64;
+                    slab.clear();
+                }
             }
-        }
-    })?;
+        },
+    )?;
 
     if !slab.is_empty() {
         let rem_frames = slab.len() / expected_channels;
@@ -1828,11 +2116,12 @@ where
 }
 
 /// Pure-Rust RFC 9639 planar streaming decoder supporting 32-bit integer FLAC (`PCM_32`)
-/// without an intermediate 2 MiB interleave slab.
+/// and fallback frames without an intermediate 2 MiB interleave slab.
 fn stream_flac_planar_rfc9639_reader<R, F>(
     reader: R,
     header: &ParsedFlacHeader,
     cancel: Option<&AtomicBool>,
+    skip_initial_samples: u64,
     mut on_block: F,
 ) -> Result<u64, FlacIoError>
 where
@@ -1842,31 +2131,37 @@ where
     let expected_channels = header.channels as usize;
     let mut ch_i32: Vec<Vec<i32>> = (0..expected_channels).map(|_| Vec::new()).collect();
 
-    let total_decoded = decode_rfc9639_frames(reader, header, cancel, |ch_bufs, block_size, offset| {
-        for ch in 0..expected_channels {
-            if ch_i32[ch].len() < block_size {
-                ch_i32[ch].resize(block_size, 0);
-            }
-            for (dst, &src) in ch_i32[ch][..block_size]
-                .iter_mut()
-                .zip(ch_bufs[ch][..block_size].iter())
-            {
-                *dst = src as i32;
-            }
-        }
-        if expected_channels <= 8 {
-            let mut slices: [&[i32]; 8] = [&[]; 8];
+    let total_decoded = decode_rfc9639_frames(
+        reader,
+        header,
+        cancel,
+        skip_initial_samples,
+        |ch_bufs, block_size, offset| {
             for ch in 0..expected_channels {
-                slices[ch] = &ch_i32[ch][..block_size];
+                if ch_i32[ch].len() < block_size {
+                    ch_i32[ch].resize(block_size, 0);
+                }
+                for (dst, &src) in ch_i32[ch][..block_size]
+                    .iter_mut()
+                    .zip(ch_bufs[ch][..block_size].iter())
+                {
+                    *dst = src as i32;
+                }
             }
-            on_block(&slices[..expected_channels], block_size, offset);
-        } else {
-            let slices: Vec<&[i32]> = (0..expected_channels)
-                .map(|ch| &ch_i32[ch][..block_size])
-                .collect();
-            on_block(&slices, block_size, offset);
-        }
-    })?;
+            if expected_channels <= 8 {
+                let mut slices: [&[i32]; 8] = [&[]; 8];
+                for ch in 0..expected_channels {
+                    slices[ch] = &ch_i32[ch][..block_size];
+                }
+                on_block(&slices[..expected_channels], block_size, offset);
+            } else {
+                let slices: Vec<&[i32]> = (0..expected_channels)
+                    .map(|ch| &ch_i32[ch][..block_size])
+                    .collect();
+                on_block(&slices, block_size, offset);
+            }
+        },
+    )?;
 
     if header.total_samples > 0 && total_decoded != header.total_samples {
         return Err(FlacIoError::TruncatedStream {
@@ -1892,13 +2187,133 @@ where
     stream_flac_blocks_reader_cancellable(reader, header, None, on_block)
 }
 
+fn stream_flac_blocks_inner<S, F>(
+    stream: &mut S,
+    header: &ParsedFlacHeader,
+    cancel: Option<&AtomicBool>,
+    mut on_block: F,
+) -> Result<u64, FlacIoError>
+where
+    S: Read + Seek,
+    F: FnMut(&[i32], usize, u64),
+{
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(FlacIoError::Cancelled);
+    }
+    if header.bits_per_sample > 24 {
+        return stream_flac_blocks_rfc9639_reader(stream, header, cancel, 0, on_block);
+    }
+
+    stream.seek(SeekFrom::Start(0))?;
+    let channels = header.channels as usize;
+    let mut slab: Vec<i32> = Vec::with_capacity(FRAMES_BY_BLOCK * channels);
+    let mut slab_offset: u64 = 0;
+    let mut total_decoded: u64 = 0;
+    let mut fallback_skip: Option<u64> = None;
+
+    {
+        match claxon::FlacReader::new(&mut *stream) {
+            Ok(mut flac_reader) => {
+                let mut blocks = flac_reader.blocks();
+                let mut decode_buf: Vec<i32> = Vec::new();
+                loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(FlacIoError::Cancelled);
+                    }
+                    match blocks.read_next_or_eof(decode_buf) {
+                        Ok(Some(block)) => {
+                            let n_frames = block.duration() as usize;
+                            let block_ch = block.channels() as usize;
+                            if block_ch != channels {
+                                return Err(FlacIoError::Decode(format!(
+                                    "channel count changed mid-stream: expected {channels}, got {block_ch}"
+                                )));
+                            }
+
+                            let mut frame_idx = 0usize;
+                            while frame_idx < n_frames {
+                                let slab_frames = slab.len() / channels;
+                                let room = FRAMES_BY_BLOCK - slab_frames;
+                                let take = (n_frames - frame_idx).min(room);
+
+                                if channels == 2 {
+                                    let ch0 = &block.channel(0)[frame_idx..frame_idx + take];
+                                    let ch1 = &block.channel(1)[frame_idx..frame_idx + take];
+                                    let old_len = slab.len();
+                                    slab.resize(old_len + take * 2, 0);
+                                    let dst = &mut slab[old_len..];
+                                    for ((&l, &r), out_pair) in
+                                        ch0.iter().zip(ch1.iter()).zip(dst.as_chunks_mut::<2>().0.iter_mut())
+                                    {
+                                        out_pair[0] = l;
+                                        out_pair[1] = r;
+                                    }
+                                } else if channels == 1 {
+                                    let ch0 = block.channel(0);
+                                    slab.extend_from_slice(&ch0[frame_idx..frame_idx + take]);
+                                } else {
+                                    for i in frame_idx..frame_idx + take {
+                                        for ch in 0..channels {
+                                            slab.push(block.channel(ch as u32)[i]);
+                                        }
+                                    }
+                                }
+
+                                frame_idx += take;
+                                if slab.len() / channels == FRAMES_BY_BLOCK {
+                                    on_block(&slab, FRAMES_BY_BLOCK, slab_offset);
+                                    slab_offset += FRAMES_BY_BLOCK as u64;
+                                    slab.clear();
+                                }
+                            }
+
+                            total_decoded += n_frames as u64;
+                            decode_buf = block.into_buffer();
+                        }
+                        Ok(None) => break,
+                        Err(claxon::Error::Unsupported(_)) => {
+                            // Any samples remaining in `slab` have not yet been emitted to `on_block`,
+                            // so RFC 9639 resumes cleanly at `slab_offset` without breaking block boundaries.
+                            fallback_skip = Some(slab_offset);
+                            break;
+                        }
+                        Err(err) => return Err(map_claxon_error(err)),
+                    }
+                }
+            }
+            Err(claxon::Error::Unsupported(_)) => {
+                fallback_skip = Some(0);
+            }
+            Err(err) => return Err(map_claxon_error(err)),
+        }
+    }
+
+    if let Some(skip_samples) = fallback_skip {
+        return stream_flac_blocks_rfc9639_reader(stream, header, cancel, skip_samples, on_block);
+    }
+
+    if !slab.is_empty() {
+        let rem_frames = slab.len() / channels;
+        on_block(&slab, rem_frames, slab_offset);
+    }
+
+    if header.total_samples > 0 && total_decoded != header.total_samples {
+        return Err(FlacIoError::TruncatedStream {
+            decoded: total_decoded,
+            declared: header.total_samples,
+        });
+    }
+
+    Ok(total_decoded)
+}
+
 /// Cancellable variant of `stream_flac_blocks_reader` that checks `cancel` on
 /// every decoded FLAC frame so long tracks abort promptly without draining EOF.
 pub fn stream_flac_blocks_reader_cancellable<R, F>(
     mut reader: R,
     header: &ParsedFlacHeader,
     cancel: Option<&AtomicBool>,
-    mut on_block: F,
+    on_block: F,
 ) -> Result<u64, FlacIoError>
 where
     R: Read + Seek,
@@ -1907,83 +2322,94 @@ where
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(FlacIoError::Cancelled);
     }
+    let wrapper = detect_flac_wrapper_for_header(&mut reader, header)?;
+    if wrapper.has_wrapper() {
+        let mut adjusted = header.clone();
+        adjusted.audio_data_offset = header.audio_data_offset.saturating_sub(wrapper.flac_start_offset);
+        let mut slice = FlacSliceReader::new(&mut reader, wrapper.flac_start_offset, wrapper.stream_end_offset)?;
+        stream_flac_blocks_inner(&mut slice, &adjusted, cancel, on_block)
+    } else {
+        stream_flac_blocks_inner(&mut reader, header, cancel, on_block)
+    }
+}
+
+fn stream_flac_planar_inner<S, F>(
+    stream: &mut S,
+    header: &ParsedFlacHeader,
+    cancel: Option<&AtomicBool>,
+    mut on_block: F,
+) -> Result<u64, FlacIoError>
+where
+    S: Read + Seek,
+    F: FnMut(&[&[i32]], usize, u64),
+{
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(FlacIoError::Cancelled);
+    }
     if header.bits_per_sample > 24 {
-        return stream_flac_blocks_rfc9639_reader(reader, header, cancel, on_block);
+        return stream_flac_planar_rfc9639_reader(stream, header, cancel, 0, on_block);
     }
 
-    reader.seek(SeekFrom::Start(0))?;
-    let mut flac_reader =
-        claxon::FlacReader::new(reader).map_err(|e| FlacIoError::Decode(e.to_string()))?;
-
-    let channels = header.channels as usize;
-    let mut blocks = flac_reader.blocks();
-    let mut decode_buf: Vec<i32> = Vec::new();
-    let mut slab: Vec<i32> = Vec::with_capacity(FRAMES_BY_BLOCK * channels);
-    let mut slab_offset: u64 = 0;
+    stream.seek(SeekFrom::Start(0))?;
     let mut total_decoded: u64 = 0;
+    let mut fallback_skip: Option<u64> = None;
 
-    loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(FlacIoError::Cancelled);
-        }
-        match blocks.read_next_or_eof(decode_buf) {
-            Ok(Some(block)) => {
-                let n_frames = block.duration() as usize;
-                let block_ch = block.channels() as usize;
-                if block_ch != channels {
-                    return Err(FlacIoError::Decode(format!(
-                        "channel count changed mid-stream: expected {channels}, got {block_ch}"
-                    )));
-                }
-
-                let mut frame_idx = 0usize;
-                while frame_idx < n_frames {
-                    let slab_frames = slab.len() / channels;
-                    let room = FRAMES_BY_BLOCK - slab_frames;
-                    let take = (n_frames - frame_idx).min(room);
-
-                    if channels == 2 {
-                        let ch0 = &block.channel(0)[frame_idx..frame_idx + take];
-                        let ch1 = &block.channel(1)[frame_idx..frame_idx + take];
-                        let old_len = slab.len();
-                        slab.resize(old_len + take * 2, 0);
-                        let dst = &mut slab[old_len..];
-                        for ((&l, &r), out_pair) in
-                            ch0.iter().zip(ch1.iter()).zip(dst.as_chunks_mut::<2>().0.iter_mut())
-                        {
-                            out_pair[0] = l;
-                            out_pair[1] = r;
-                        }
-                    } else if channels == 1 {
-                        let ch0 = block.channel(0);
-                        slab.extend_from_slice(&ch0[frame_idx..frame_idx + take]);
-                    } else {
-                        for i in frame_idx..frame_idx + take {
-                            for ch in 0..channels {
-                                slab.push(block.channel(ch as u32)[i]);
+    {
+        match claxon::FlacReader::new(&mut *stream) {
+            Ok(mut flac_reader) => {
+                let channels = header.channels as usize;
+                let mut blocks = flac_reader.blocks();
+                let mut decode_buf: Vec<i32> = Vec::new();
+                loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(FlacIoError::Cancelled);
+                    }
+                    match blocks.read_next_or_eof(decode_buf) {
+                        Ok(Some(block)) => {
+                            let n_frames = block.duration() as usize;
+                            let block_ch = block.channels() as usize;
+                            if block_ch != channels {
+                                return Err(FlacIoError::Decode(format!(
+                                    "channel count changed mid-stream: expected {channels}, got {block_ch}"
+                                )));
                             }
-                        }
-                    }
 
-                    frame_idx += take;
-                    if slab.len() / channels == FRAMES_BY_BLOCK {
-                        on_block(&slab, FRAMES_BY_BLOCK, slab_offset);
-                        slab_offset += FRAMES_BY_BLOCK as u64;
-                        slab.clear();
+                            if n_frames > 0 {
+                                if channels <= 8 {
+                                    let mut slices: [&[i32]; 8] = [&[]; 8];
+                                    for ch in 0..channels {
+                                        slices[ch] = &block.channel(ch as u32)[..n_frames];
+                                    }
+                                    on_block(&slices[..channels], n_frames, total_decoded);
+                                } else {
+                                    let slices: Vec<&[i32]> = (0..channels)
+                                        .map(|ch| &block.channel(ch as u32)[..n_frames])
+                                        .collect();
+                                    on_block(&slices, n_frames, total_decoded);
+                                }
+                            }
+
+                            total_decoded += n_frames as u64;
+                            decode_buf = block.into_buffer();
+                        }
+                        Ok(None) => break,
+                        Err(claxon::Error::Unsupported(_)) => {
+                            fallback_skip = Some(total_decoded);
+                            break;
+                        }
+                        Err(err) => return Err(map_claxon_error(err)),
                     }
                 }
-
-                total_decoded += n_frames as u64;
-                decode_buf = block.into_buffer();
             }
-            Ok(None) => break,
-            Err(err) => return Err(FlacIoError::Decode(err.to_string())),
+            Err(claxon::Error::Unsupported(_)) => {
+                fallback_skip = Some(0);
+            }
+            Err(err) => return Err(map_claxon_error(err)),
         }
     }
 
-    if !slab.is_empty() {
-        let rem_frames = slab.len() / channels;
-        on_block(&slab, rem_frames, slab_offset);
+    if let Some(skip_samples) = fallback_skip {
+        return stream_flac_planar_rfc9639_reader(stream, header, cancel, skip_samples, on_block);
     }
 
     if header.total_samples > 0 && total_decoded != header.total_samples {
@@ -2002,7 +2428,7 @@ pub fn stream_flac_planar_cancellable<R, F>(
     mut reader: R,
     header: &ParsedFlacHeader,
     cancel: Option<&AtomicBool>,
-    mut on_block: F,
+    on_block: F,
 ) -> Result<u64, FlacIoError>
 where
     R: Read + Seek,
@@ -2011,64 +2437,15 @@ where
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(FlacIoError::Cancelled);
     }
-    if header.bits_per_sample > 24 {
-        return stream_flac_planar_rfc9639_reader(reader, header, cancel, on_block);
+    let wrapper = detect_flac_wrapper_for_header(&mut reader, header)?;
+    if wrapper.has_wrapper() {
+        let mut adjusted = header.clone();
+        adjusted.audio_data_offset = header.audio_data_offset.saturating_sub(wrapper.flac_start_offset);
+        let mut slice = FlacSliceReader::new(&mut reader, wrapper.flac_start_offset, wrapper.stream_end_offset)?;
+        stream_flac_planar_inner(&mut slice, &adjusted, cancel, on_block)
+    } else {
+        stream_flac_planar_inner(&mut reader, header, cancel, on_block)
     }
-
-    reader.seek(SeekFrom::Start(0))?;
-    let mut flac_reader =
-        claxon::FlacReader::new(reader).map_err(|e| FlacIoError::Decode(e.to_string()))?;
-
-    let channels = header.channels as usize;
-    let mut blocks = flac_reader.blocks();
-    let mut decode_buf: Vec<i32> = Vec::new();
-    let mut total_decoded: u64 = 0;
-
-    loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(FlacIoError::Cancelled);
-        }
-        match blocks.read_next_or_eof(decode_buf) {
-            Ok(Some(block)) => {
-                let n_frames = block.duration() as usize;
-                let block_ch = block.channels() as usize;
-                if block_ch != channels {
-                    return Err(FlacIoError::Decode(format!(
-                        "channel count changed mid-stream: expected {channels}, got {block_ch}"
-                    )));
-                }
-
-                if n_frames > 0 {
-                    if channels <= 8 {
-                        let mut slices: [&[i32]; 8] = [&[]; 8];
-                        for ch in 0..channels {
-                            slices[ch] = &block.channel(ch as u32)[..n_frames];
-                        }
-                        on_block(&slices[..channels], n_frames, total_decoded);
-                    } else {
-                        let slices: Vec<&[i32]> = (0..channels)
-                            .map(|ch| &block.channel(ch as u32)[..n_frames])
-                            .collect();
-                        on_block(&slices, n_frames, total_decoded);
-                    }
-                }
-
-                total_decoded += n_frames as u64;
-                decode_buf = block.into_buffer();
-            }
-            Ok(None) => break,
-            Err(err) => return Err(FlacIoError::Decode(err.to_string())),
-        }
-    }
-
-    if header.total_samples > 0 && total_decoded != header.total_samples {
-        return Err(FlacIoError::TruncatedStream {
-            decoded: total_decoded,
-            declared: header.total_samples,
-        });
-    }
-
-    Ok(total_decoded)
 }
 
 /// Streams a FLAC file on disk in bounded `FRAMES_BY_BLOCK` interleaved `i32` chunks.
@@ -2110,29 +2487,7 @@ pub struct FlacPicture {
 /// Advances past an optional leading ID3v2 header if present, then confirms `fLaC`.
 #[cfg(not(target_arch = "wasm32"))]
 fn skip_optional_id3_and_check_flac<R: Read + Seek>(reader: &mut R) -> Result<(), String> {
-    let mut magic = [0u8; 4];
-    reader.read_exact(&mut magic).map_err(|e| e.to_string())?;
-    if &magic == b"fLaC" {
-        return Ok(());
-    }
-    if &magic[0..3] == b"ID3" {
-        let mut rest = [0u8; 6];
-        reader.read_exact(&mut rest).map_err(|e| e.to_string())?;
-        let flags = rest[1];
-        let size = (((rest[2] as u64) & 0x7F) << 21)
-            | (((rest[3] as u64) & 0x7F) << 14)
-            | (((rest[4] as u64) & 0x7F) << 7)
-            | ((rest[5] as u64) & 0x7F);
-        let footer = if (flags & 0x10) != 0 { 10u64 } else { 0u64 };
-        reader
-            .seek(SeekFrom::Start(10 + size + footer))
-            .map_err(|e| e.to_string())?;
-        reader.read_exact(&mut magic).map_err(|e| e.to_string())?;
-        if &magic == b"fLaC" {
-            return Ok(());
-        }
-    }
-    Err("missing fLaC signature".to_string())
+    skip_optional_id3v2_stream(reader).map(|_| ())
 }
 
 /// Reads display Vorbis comments from a FLAC file without decoding audio frames.
@@ -2949,8 +3304,16 @@ mod tests {
                 )
                 .unwrap_err();
                 assert!(
-                    matches!(trunc_err, FlacIoError::Decode(_) | FlacIoError::TruncatedStream { .. }),
+                    matches!(
+                        trunc_err,
+                        FlacIoError::Decode(_) | FlacIoError::TruncatedStream { .. }
+                    ) || matches!(trunc_err, FlacIoError::Io(ref e) if e.kind() == ErrorKind::UnexpectedEof),
                     "expected error on truncated stream, got: {trunc_err:?}"
+                );
+                assert!(
+                    classify_flac_io_error(&trunc_err).contains("truncated FLAC stream"),
+                    "expected truncated stream classification, got: {}",
+                    classify_flac_io_error(&trunc_err)
                 );
 
                 // Verify cancellation on planar path

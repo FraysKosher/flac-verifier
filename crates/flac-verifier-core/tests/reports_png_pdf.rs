@@ -355,6 +355,16 @@ fn pdf_14_strict_spec_xref_flate_streams_escaping_unicode_and_pagination() {
 
     assert!(flate_streams_verified >= 60);
     assert!(page_streams_verified >= 59);
+    assert!(pdf_contains_text(&bytes, "ORIGIN ANALYSIS - VERDICT"));
+    assert!(pdf_contains_text(&bytes, "STREAM INTEGRITY (MD5)"));
+    assert!(pdf_contains_text(&bytes, "ORIGIN EVIDENCE"));
+    assert!(pdf_contains_text(&bytes, "lossless provenance"));
+    assert!(pdf_contains_text(&bytes, "Verified (MD5 match)"));
+    assert!(pdf_contains_text(&bytes, "Lossy or upscale evidence detected"));
+    assert!(pdf_contains_text(
+        &bytes,
+        "Stream Integrity (MD5) verified uncorrupted container storage"
+    ));
 
     // 3. report_path sanitization strips forbidden Windows filename characters
     let weird = dir.path().join("A<B>:C|D");
@@ -636,6 +646,13 @@ fn pdf_and_png_forensic_coherence_for_indeterminate_error_and_exempted_flags() {
     assert!(pdf_contains_text(&bytes, "not evaluated"));
     assert!(pdf_contains_text(&bytes, "indeterminate (insufficient signal)"));
     assert!(!pdf_contains_text(&bytes, "?/24"));
+    // R3: Two-axis clarity labels and provenance caveat
+    assert!(pdf_contains_text(&bytes, "ORIGIN ANALYSIS - VERDICT"));
+    assert!(pdf_contains_text(&bytes, "STREAM INTEGRITY (MD5)"));
+    assert!(pdf_contains_text(&bytes, "ORIGIN EVIDENCE"));
+    assert!(pdf_contains_text(&bytes, "lossless provenance"));
+    assert!(pdf_contains_text(&bytes, "Verified (MD5 match)"));
+    assert!(pdf_contains_text(&bytes, "Inconclusive"));
 
     // A-02: Clean track with exempted sub-ceiling acoustic folding and a separate clean track
     // with an uncorroborated 20 kHz shelf must NOT draw false red/orange markers onto PNGs.

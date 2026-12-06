@@ -1730,22 +1730,31 @@ pub fn finalize_track_verdict(result: &mut Map<String, Value>) {
         (eval, is_dop)
     };
 
-    let mut notes = eval.notes;
-    if is_dop {
-        notes.push(
-            "DSD over PCM (DoP 1.0) stream: 0x05/0xFA framing markers detected in top byte"
-                .to_string(),
-        );
+    const DOP_NOTE: &str =
+        "DSD over PCM (DoP 1.0) stream: 0x05/0xFA framing markers detected in top byte";
+    const STATIONARY_NOTE: &str =
+        "Stationary harmonic/tonal programme: sustained drone/synth guard active";
+
+    let mut notes: Vec<String> = get_str_list(result, "notes")
+        .into_iter()
+        .filter(|n| n != DOP_NOTE && n != STATIONARY_NOTE)
+        .collect();
+    for note in eval.notes {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    if is_dop && !notes.iter().any(|n| n == DOP_NOTE) {
+        notes.push(DOP_NOTE.to_string());
     }
     if get_bool(&esp, "es_estacionario")
         && matches!(
             eval.verdict,
             Verdict::GenuineLossless | Verdict::ProbablyLossless
         )
+        && !notes.iter().any(|n| n == STATIONARY_NOTE)
     {
-        notes.push(
-            "Stationary harmonic/tonal programme: sustained drone/synth guard active".to_string(),
-        );
+        notes.push(STATIONARY_NOTE.to_string());
     }
 
     if let Some(Value::Object(slot)) = result.get_mut("esp") {
@@ -3147,5 +3156,65 @@ mod tests {
         // Album B (1 track) and untagged (1 track) must remain untouched
         assert_eq!(results[1]["veredicto"], "SUSPICIOUS");
         assert_eq!(results[3]["veredicto"], "SUSPICIOUS");
+    }
+
+    #[test]
+    fn finalize_track_verdict_and_album_coherence_preserve_preexisting_wrapper_notes() {
+        let wrapper_note = "Non-standard FLAC wrapper detected (ID3v2 header 128 bytes): metadata wrapper skipped, audio stream analyzed without penalty.";
+        let make_track = |ruta: &str, ceiling: i64, rel: f64, with_wrapper_note: bool| -> Value {
+            let mut esp = perfect_spectrum();
+            esp.insert("techo_hz".into(), json!(ceiling));
+            esp.insert("techo_rel_nyquist".into(), json!(rel));
+            let mut meta = perfect_cd_meta();
+            meta.insert("album_tag".into(), json!("Wrapper Album"));
+            let mut obj = Map::new();
+            obj.insert("archivo".into(), json!(ruta));
+            obj.insert("ruta".into(), json!(ruta));
+            obj.insert("meta".into(), Value::Object(meta));
+            obj.insert("esp".into(), Value::Object(esp));
+            obj.insert("bdi".into(), json!({"aplica": false}));
+            obj.insert("md5".into(), json!({"estado": "match"}));
+            if with_wrapper_note {
+                obj.insert("notes".into(), json!([wrapper_note]));
+            }
+            finalize_track_verdict(&mut obj);
+            Value::Object(obj)
+        };
+
+        let mut results = vec![
+            make_track("/alb/01.flac", 22050, 1.0, true),
+            make_track("/alb/02.flac", 22050, 1.0, false),
+            make_track("/alb/03.flac", 22050, 1.0, false),
+            make_track("/alb/04.flac", 14000, 0.635, true),
+        ];
+
+        assert!(results[0]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(wrapper_note)));
+        assert!(results[3]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(wrapper_note)));
+
+        let updated = apply_album_coherence(&mut results);
+        assert_eq!(updated, 1);
+        assert_eq!(results[3]["veredicto"], "PROBABLY LOSSLESS");
+        let rescued_notes: Vec<&str> = results[3]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            rescued_notes.contains(&wrapper_note),
+            "wrapper note must survive both finalize_track_verdict and apply_album_coherence: {rescued_notes:?}"
+        );
+        assert!(
+            rescued_notes.contains(&ALBUM_COHERENCE_NOTE),
+            "album coherence note must also be present: {rescued_notes:?}"
+        );
     }
 }

@@ -7,10 +7,20 @@ mod common;
 
 use std::f64::consts::PI;
 
+use flac_verifier_core::batch::run_batch_two_phase;
 use flac_verifier_core::bits::classify_from_clip_stats;
+use flac_verifier_core::flac_io::{
+    classify_flac_io_error, detect_flac_wrapper_for_header, parse_flac_header_reader,
+    parse_id3v2_total_bytes, stream_flac_blocks_reader_cancellable,
+    stream_flac_planar_cancellable, verify_signature, FlacIoError, MAX_ID3V2_TAG_BYTES,
+};
 use flac_verifier_core::model::{ClipStats, LsbStatus, Md5Status};
 use flac_verifier_core::spectral::SpectralMode;
-use flac_verifier_core::{analyze_file_full, analyze_file_phase1, analyze_flac_bytes};
+use flac_verifier_core::spectrogram::{compute_spectrogram_grid_bytes, compute_spectrogram_grid_file};
+use flac_verifier_core::{
+    analyze_file_full, analyze_file_phase1, analyze_file_phase3a, analyze_flac_bytes,
+};
+use md5::{Digest, Md5};
 
 use common::{
     corrupt_flac_mid_frame, encode_flac_f64, encode_flac_i32, gen_24bit_gain_comb_i32,
@@ -403,9 +413,9 @@ fn hostile_inputs_id3v2_silence_corrupt_frames_and_unicode_paths_never_panic() {
     let r_crafted = analyze_flac_bytes(&crafted, "crafted_16mb.flac", SpectralMode::Full, None);
     assert!(r_crafted.get("error").is_some());
 
-    // 6. ID3v2 prefix before `fLaC`: analysis rejects non-standard header cleanly
-    //    (matching Python `verify_signature` == b"fLaC"), while metadata/picture readers
-    //    skip the optional ID3v2 wrapper without panicking.
+    // 6. ID3v2 prefix before `fLaC`: analysis skips non-standard wrapper cleanly
+    //    without penalty, verifies MD5, surfaces wrapper note in `notes`, and
+    //    metadata/picture readers skip the optional ID3v2 wrapper without panicking.
     let mut opts_id3 = FlacEncodeOptions::new(44100, 2, 16);
     opts_id3.id3v2_prefix = true;
     opts_id3.vorbis_comments = vec![("TITLE".into(), "ID3 Prefixed Song".into())];
@@ -413,10 +423,22 @@ fn hostile_inputs_id3v2_silence_corrupt_frames_and_unicode_paths_never_panic() {
     let b_id3 = encode_flac_f64(&clean, &opts_id3);
     assert!(b_id3.starts_with(b"ID3"));
     let p_id3 = dir.write_file("with_id3v2.flac", &b_id3);
+    assert!(verify_signature(&p_id3));
     let r_id3 = analyze_file_full(&p_id3, SpectralMode::Full, None);
     assert!(
-        r_id3.get("error").and_then(|v| v.as_str()).is_some(),
-        "ID3v2-prefixed FLAC must fail signature check cleanly like Python: {r_id3}"
+        r_id3.get("error").is_none(),
+        "ID3v2-prefixed valid FLAC must decode cleanly: {r_id3}"
+    );
+    assert_eq!(r_id3["md5"]["estado"], "match");
+    assert_eq!(r_id3["veredicto"], "GENUINE LOSSLESS");
+    assert!(
+        r_id3["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("Non-standard FLAC wrapper detected") && s.contains("ID3v2 header"))),
+        "wrapper note must surface in notes: {}",
+        r_id3["notes"]
     );
     let tags_id3 = flac_verifier_core::flac_io::read_flac_vorbis_tags(&p_id3)
         .expect("Vorbis tag reader must skip optional ID3v2 prefix");
@@ -445,4 +467,466 @@ fn hostile_inputs_id3v2_silence_corrupt_frames_and_unicode_paths_never_panic() {
     let r_sine = analyze_flac_bytes(&b_sine, "pure_1khz.flac", SpectralMode::Full, None);
     assert!(r_sine.get("error").is_none());
     assert!(r_sine.get("veredicto").is_some());
+}
+
+fn crc8_test(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &b in data {
+        crc ^= b;
+        for _ in 0..8 {
+            crc = if (crc & 0x80) != 0 {
+                (crc << 1) ^ 0x07
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn crc16_test(data: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &b in data {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            crc = if (crc & 0x8000) != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+struct TestBitWriter {
+    out: Vec<u8>,
+    acc: u64,
+    bits: u32,
+}
+
+impl TestBitWriter {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            acc: 0,
+            bits: 0,
+        }
+    }
+
+    fn write_bits(&mut self, val: u64, n: u32) {
+        if n == 0 {
+            return;
+        }
+        if n > 32 {
+            self.write_bits(val >> 32, n - 32);
+            self.write_bits(val & 0xFFFF_FFFF, 32);
+            return;
+        }
+        let mask = if n == 32 { 0xFFFF_FFFF } else { (1u64 << n) - 1 };
+        self.acc = (self.acc << n) | (val & mask);
+        self.bits += n;
+        while self.bits >= 8 {
+            self.bits -= 8;
+            self.out.push(((self.acc >> self.bits) & 0xFF) as u8);
+        }
+    }
+
+    fn write_signed(&mut self, val: i64, n: u32) {
+        let mask = if n == 64 { !0u64 } else { (1u64 << n) - 1 };
+        self.write_bits((val as u64) & mask, n);
+    }
+
+    fn write_unary_zeros(&mut self, mut zeros: u64) {
+        while zeros >= 32 {
+            self.write_bits(0, 32);
+            zeros -= 32;
+        }
+        if zeros > 0 {
+            self.write_bits(0, zeros as u32);
+        }
+        self.write_bits(1, 1);
+    }
+
+    fn write_rice(&mut self, signed: i64, k: u32) {
+        let u: u64 = if signed >= 0 {
+            (signed as u64) << 1
+        } else {
+            (((-signed - 1) as u64) << 1) | 1
+        };
+        self.write_unary_zeros(u >> k);
+        if k > 0 {
+            self.write_bits(u & ((1u64 << k) - 1), k);
+        }
+    }
+
+    fn align_zero(&mut self) {
+        if self.bits > 0 {
+            let pad = 8 - self.bits;
+            self.write_bits(0, pad);
+        }
+    }
+}
+
+fn encode_mono_16_fixed1_frame(
+    frame_no: u8,
+    samples: &[i16],
+    use_rice_escape: bool,
+) -> Vec<u8> {
+    let bs = samples.len();
+    let mut bw = TestBitWriter::new();
+    bw.write_bits(0x3FFE, 14);
+    bw.write_bits(0, 1); // reserved
+    bw.write_bits(0, 1); // fixed blocksize
+    bw.write_bits(7, 4); // 16-bit explicit block_size - 1
+    bw.write_bits(9, 4); // 44100 Hz
+    bw.write_bits(0, 4); // mono
+    bw.write_bits(4, 3); // 16-bit
+    bw.write_bits(0, 1); // reserved
+    bw.write_bits(frame_no as u64, 8);
+    bw.write_bits((bs - 1) as u64, 16);
+    let crc8 = crc8_test(&bw.out);
+    bw.write_bits(crc8 as u64, 8);
+
+    // Subframe: 0 pad, stype = 9 (FIXED order 1), 0 wasted
+    bw.write_bits(0, 1);
+    bw.write_bits(9, 6);
+    bw.write_bits(0, 1);
+    bw.write_signed(samples[0] as i64, 16);
+
+    bw.write_bits(0, 2); // Rice method 0
+    bw.write_bits(0, 4); // partition_order = 0
+    if use_rice_escape {
+        bw.write_bits(15, 4); // escape code
+        bw.write_bits(16, 5); // 16-bit raw signed residuals
+        for i in 1..bs {
+            let res = (samples[i] as i64) - (samples[i - 1] as i64);
+            bw.write_signed(res, 16);
+        }
+    } else {
+        bw.write_bits(6, 4); // Rice k = 6
+        for i in 1..bs {
+            let res = (samples[i] as i64) - (samples[i - 1] as i64);
+            bw.write_rice(res, 6);
+        }
+    }
+
+    bw.align_zero();
+    let crc16 = crc16_test(&bw.out);
+    bw.out.push((crc16 >> 8) as u8);
+    bw.out.push((crc16 & 0xFF) as u8);
+    bw.out
+}
+
+#[test]
+fn id3v2_with_footer_and_id3v1_trailer_decode_identically_and_ignore_tag_inside_small_metadata() {
+    // 1. Validate ID3v2 header parser edge cases (footer flag, syncsafe bits, 64 MiB cap)
+    assert_eq!(
+        parse_id3v2_total_bytes(b"ID3\x04\x00\x10\x00\x00\x00\x20"),
+        Some(10 + 32 + 10)
+    );
+    assert_eq!(
+        parse_id3v2_total_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x20"),
+        Some(10 + 32)
+    );
+    assert_eq!(parse_id3v2_total_bytes(b"ID3\x04\x00\x00\x80\x00\x00\x00"), None);
+    assert_eq!(parse_id3v2_total_bytes(b"ID3\xFF\x00\x00\x00\x00\x00\x00"), None);
+    assert_eq!(
+        parse_id3v2_total_bytes(b"ID3\x04\x00\x10\x7F\x7F\x7F\x7F"),
+        None,
+        "ID3v2 exceeding MAX_ID3V2_TAG_BYTES ({MAX_ID3V2_TAG_BYTES}) must reject"
+    );
+
+    // 2. Clean reference FLAC vs ID3v2.4 (with 10-byte footer) + trailing 128-byte ID3v1
+    let dir = TempTestDir::new("id3v2_footer_id3v1");
+    let clean_sig = gen_clean_stereo_program(44100, 1.5, 1101);
+    let clean_flac = encode_flac_f64(&clean_sig, &FlacEncodeOptions::new(44100, 2, 16));
+    let ref_res = analyze_flac_bytes(&clean_flac, "ref.flac", SpectralMode::Full, None);
+    assert!(ref_res.get("error").is_none());
+    let ref_grid = compute_spectrogram_grid_bytes(&clean_flac, 64, 32).unwrap();
+
+    let mut wrapped = Vec::new();
+    // ID3v2.4 header with flags = 0x10 (footer present), payload = 32 bytes -> total 52 bytes
+    wrapped.extend_from_slice(b"ID3\x04\x00\x10\x00\x00\x00\x20");
+    wrapped.extend_from_slice(&[0x55u8; 32]);
+    wrapped.extend_from_slice(b"3DI\x04\x00\x10\x00\x00\x00\x20");
+    wrapped.extend_from_slice(&clean_flac);
+    let mut id3v1 = [0u8; 128];
+    id3v1[0..3].copy_from_slice(b"TAG");
+    id3v1[3..8].copy_from_slice(b"Title");
+    wrapped.extend_from_slice(&id3v1);
+
+    let p_wrapped = dir.write_file("wrapped.flac", &wrapped);
+    assert!(verify_signature(&p_wrapped));
+
+    let r_phase3a = analyze_file_phase3a(&p_wrapped, SpectralMode::Full, None);
+    assert!(r_phase3a.get("error").is_none(), "phase3a failed: {r_phase3a}");
+    assert_eq!(r_phase3a["md5"]["estado"], "match");
+
+    let r_full = analyze_file_full(&p_wrapped, SpectralMode::Full, None);
+    assert!(r_full.get("error").is_none(), "full failed: {r_full}");
+    assert_eq!(r_full["veredicto"], ref_res["veredicto"]);
+    assert_eq!(r_full["score"], ref_res["score"]);
+    assert_eq!(r_full["md5"], ref_res["md5"]);
+    assert_eq!(r_full["esp"], ref_res["esp"]);
+    let expected_note = "Non-standard FLAC wrapper detected (ID3v2 header 52 bytes + trailing 128-byte ID3v1 tag): metadata wrapper skipped, audio stream analyzed without penalty.";
+    assert!(
+        r_full["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(expected_note)),
+        "expected combined wrapper note in file analysis: {}",
+        r_full["notes"]
+    );
+
+    let r_bytes = analyze_flac_bytes(&wrapped, "wrapped.flac", SpectralMode::Full, None);
+    assert!(r_bytes.get("error").is_none(), "bytes failed: {r_bytes}");
+    assert_eq!(r_bytes["veredicto"], ref_res["veredicto"]);
+    assert_eq!(r_bytes["score"], ref_res["score"]);
+    assert_eq!(r_bytes["md5"], ref_res["md5"]);
+    assert_eq!(r_bytes["esp"], ref_res["esp"]);
+    assert!(
+        r_bytes["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(expected_note)),
+        "expected combined wrapper note in bytes analysis: {}",
+        r_bytes["notes"]
+    );
+
+    let wrapped_grid = compute_spectrogram_grid_file(&p_wrapped, 64, 32, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(wrapped_grid.grid_bytes, ref_grid.grid_bytes);
+
+    // 3. Small (<128 B audio) FLAC containing "TAG" inside metadata/padding MUST NOT be truncated.
+    let small_samples: Vec<i16> = (0..16).map(|i| (i * 120) as i16).collect();
+    let frame_bytes = encode_mono_16_fixed1_frame(0, &small_samples, false);
+    assert!(frame_bytes.len() < 128, "frame must be < 128 B for test");
+    let mut small_md5 = Md5::new();
+    for &s in &small_samples {
+        small_md5.update(s.to_le_bytes());
+    }
+    let small_md5_bytes: [u8; 16] = small_md5.finalize().into();
+
+    let mut small_flac = Vec::new();
+    small_flac.extend_from_slice(b"fLaC");
+    small_flac.push(0x00); // STREAMINFO, not last
+    small_flac.extend_from_slice(&34u32.to_be_bytes()[1..4]);
+    let mut si = [0u8; 34];
+    si[0..2].copy_from_slice(&16u16.to_be_bytes());
+    si[2..4].copy_from_slice(&16u16.to_be_bytes());
+    let packed = (44100u64 << 44) | (15u64 << 36) | 16u64;
+    si[10..18].copy_from_slice(&packed.to_be_bytes());
+    si[18..34].copy_from_slice(&small_md5_bytes);
+    small_flac.extend_from_slice(&si);
+
+    // PADDING block (type 1, is_last = true) of 160 bytes containing "TAG" placed right at file_len - 128
+    let mut pad = vec![0u8; 160];
+    let audio_len = frame_bytes.len();
+    let tag_pos_in_pad = pad.len() - (128 - audio_len);
+    pad[tag_pos_in_pad..tag_pos_in_pad + 3].copy_from_slice(b"TAG");
+    small_flac.push(0x81); // last block, PADDING
+    small_flac.extend_from_slice(&(pad.len() as u32).to_be_bytes()[1..4]);
+    small_flac.extend_from_slice(&pad);
+    small_flac.extend_from_slice(&frame_bytes);
+
+    let mut hdr_cur = std::io::Cursor::new(&small_flac);
+    let parsed_small = parse_flac_header_reader(&mut hdr_cur).unwrap();
+    let wrapper_small =
+        detect_flac_wrapper_for_header(&mut std::io::Cursor::new(&small_flac), &parsed_small)
+            .unwrap();
+    assert_eq!(wrapper_small.id3v1_bytes, 0);
+    assert_eq!(wrapper_small.stream_end_offset, small_flac.len() as u64);
+
+    let mut decoded_small = Vec::new();
+    let n_small = stream_flac_planar_cancellable(
+        std::io::Cursor::new(&small_flac),
+        &parsed_small,
+        None,
+        |ch, nf, _| decoded_small.extend_from_slice(&ch[0][..nf]),
+    )
+    .unwrap();
+    assert_eq!(n_small, 16);
+    assert_eq!(
+        decoded_small,
+        small_samples.iter().map(|&s| s as i32).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn mid_stream_claxon_unsupported_rice_escape_hands_off_cleanly_and_exposes_real_corruption() {
+    // Frame 0: 4096 samples (standard Rice -> claxon decodes cleanly)
+    // Frame 1: 512 samples (Rice escape -> claxon returns Error::Unsupported, triggers RFC 9639 handoff)
+    // Frame 2: 512 samples (standard Rice -> decoded by RFC 9639 after handoff)
+    let mut all_samples: Vec<i16> = Vec::with_capacity(5120);
+    for i in 0..5120usize {
+        let v = (12000.0 * (2.0 * PI * 440.0 * (i as f64) / 44100.0).sin()).round() as i16;
+        all_samples.push(v);
+    }
+    let f0 = encode_mono_16_fixed1_frame(0, &all_samples[0..4096], false);
+    let f1 = encode_mono_16_fixed1_frame(1, &all_samples[4096..4608], true);
+    let f2 = encode_mono_16_fixed1_frame(2, &all_samples[4608..5120], false);
+
+    let mut hasher = Md5::new();
+    for &s in &all_samples {
+        hasher.update(s.to_le_bytes());
+    }
+    let md5_bytes: [u8; 16] = hasher.finalize().into();
+
+    let mut flac = Vec::new();
+    flac.extend_from_slice(b"fLaC");
+    flac.push(0x80); // STREAMINFO, last
+    flac.extend_from_slice(&34u32.to_be_bytes()[1..4]);
+    let mut si = [0u8; 34];
+    si[0..2].copy_from_slice(&512u16.to_be_bytes());
+    si[2..4].copy_from_slice(&4096u16.to_be_bytes());
+    let packed = (44100u64 << 44) | (15u64 << 36) | 5120u64;
+    si[10..18].copy_from_slice(&packed.to_be_bytes());
+    si[18..34].copy_from_slice(&md5_bytes);
+    flac.extend_from_slice(&si);
+    let f0_len = f0.len();
+    let f1_len = f1.len();
+    let f2_start = flac.len() + f0_len + f1_len;
+    flac.extend_from_slice(&f0);
+    flac.extend_from_slice(&f1);
+    flac.extend_from_slice(&f2);
+
+    // Verify `claxon` itself hits `Unsupported` mid-stream after decoding Frame 0
+    {
+        let mut r = claxon::FlacReader::new(std::io::Cursor::new(&flac)).unwrap();
+        let mut blocks = r.blocks();
+        let b0 = blocks.read_next_or_eof(Vec::new()).unwrap().unwrap();
+        assert_eq!(b0.duration(), 4096);
+        match blocks.read_next_or_eof(b0.into_buffer()) {
+            Err(err) => assert!(matches!(err, claxon::Error::Unsupported(_))),
+            Ok(_) => panic!("expected claxon::Error::Unsupported on Rice escape frame"),
+        }
+    }
+
+    // 1. Planar and interleaved streams decode all 5120 samples with ZERO double-counting
+    let header = parse_flac_header_reader(&mut std::io::Cursor::new(&flac)).unwrap();
+    let expected_i32: Vec<i32> = all_samples.iter().map(|&s| s as i32).collect();
+
+    let mut planar_out = Vec::new();
+    let mut expected_off = 0u64;
+    let n_planar = stream_flac_planar_cancellable(
+        std::io::Cursor::new(&flac),
+        &header,
+        None,
+        |ch, nf, off| {
+            assert_eq!(off, expected_off);
+            expected_off += nf as u64;
+            planar_out.extend_from_slice(&ch[0][..nf]);
+        },
+    )
+    .unwrap();
+    assert_eq!(n_planar, 5120);
+    assert_eq!(planar_out, expected_i32);
+
+    let mut blocks_out = Vec::new();
+    let n_blocks = stream_flac_blocks_reader_cancellable(
+        std::io::Cursor::new(&flac),
+        &header,
+        None,
+        |slab, nf, off| {
+            assert_eq!(off, 0);
+            assert_eq!(nf, 5120);
+            blocks_out.extend_from_slice(slab);
+        },
+    )
+    .unwrap();
+    assert_eq!(n_blocks, 5120);
+    assert_eq!(blocks_out, expected_i32);
+
+    let res_ok = analyze_flac_bytes(&flac, "rice_escape_valid.flac", SpectralMode::Full, None);
+    assert!(res_ok.get("error").is_none(), "valid Rice-escape FLAC failed: {res_ok}");
+    assert_eq!(res_ok["md5"]["estado"], "match");
+
+    // 2. Corrupt frame 2 after the Rice escape frame -> real corruption must surface (not Unsupported)
+    let mut corrupt_after_escape = flac.clone();
+    let last_idx = corrupt_after_escape.len() - 1;
+    assert!(last_idx > f2_start);
+    corrupt_after_escape[last_idx] ^= 0xFF;
+    let res_corrupt = analyze_flac_bytes(
+        &corrupt_after_escape,
+        "rice_escape_then_corrupt.flac",
+        SpectralMode::Full,
+        None,
+    );
+    let err_str = res_corrupt["error"].as_str().unwrap();
+    assert!(
+        err_str.contains("corrupt FLAC bitstream"),
+        "expected corrupt bitstream classification, got: {err_str}"
+    );
+    assert!(
+        !err_str.contains("unencoded binary is not yet implemented"),
+        "must not mask real corruption with Unsupported: {err_str}"
+    );
+}
+
+#[test]
+fn corrupt_and_truncated_flac_streams_classify_clearly_across_file_bytes_and_batch() {
+    let dir = TempTestDir::new("error_classification");
+    let clean = gen_clean_stereo_program(44100, 1.5, 1201);
+    let flac_ok = encode_flac_f64(&clean, &FlacEncodeOptions::new(44100, 2, 16));
+
+    // 1. Corrupt frame CRC -> `corrupt FLAC bitstream`
+    let corrupt_bytes = corrupt_flac_mid_frame(flac_ok.clone());
+    let p_corrupt = dir.write_file("01_corrupt.flac", &corrupt_bytes);
+    let r_corrupt_bytes = analyze_flac_bytes(&corrupt_bytes, "01_corrupt.flac", SpectralMode::Full, None);
+    let r_corrupt_p3a = analyze_file_phase3a(&p_corrupt, SpectralMode::Full, None);
+    assert!(r_corrupt_bytes["error"].as_str().unwrap().contains("corrupt FLAC bitstream"));
+    assert!(r_corrupt_p3a["error"].as_str().unwrap().contains("corrupt FLAC bitstream"));
+
+    // 2. Truncated mid-frame (claxon UnexpectedEof) -> `truncated FLAC stream`
+    let trunc_bytes = flac_ok[..flac_ok.len() - 500].to_vec();
+    let p_trunc = dir.write_file("02_trunc.flac", &trunc_bytes);
+    let r_trunc_bytes = analyze_flac_bytes(&trunc_bytes, "02_trunc.flac", SpectralMode::Full, None);
+    let r_trunc_p3a = analyze_file_phase3a(&p_trunc, SpectralMode::Full, None);
+    assert!(
+        r_trunc_bytes["error"].as_str().unwrap().contains("truncated FLAC stream"),
+        "got: {}",
+        r_trunc_bytes["error"]
+    );
+    assert!(
+        r_trunc_p3a["error"].as_str().unwrap().contains("truncated FLAC stream"),
+        "got: {}",
+        r_trunc_p3a["error"]
+    );
+
+    // 3. FlacBitReader EOF strings + TruncatedStream classification
+    assert!(classify_flac_io_error(&FlacIoError::Decode("truncated frame sync header".into()))
+        .contains("truncated FLAC stream"));
+    assert!(classify_flac_io_error(&FlacIoError::Decode("unexpected EOF in FLAC bitstream".into()))
+        .contains("truncated FLAC stream"));
+    assert!(classify_flac_io_error(&FlacIoError::Decode("unexpected EOF in unary code".into()))
+        .contains("truncated FLAC stream"));
+    assert!(classify_flac_io_error(&FlacIoError::TruncatedStream {
+        decoded: 4096,
+        declared: 8192,
+    })
+    .contains("truncated FLAC stream"));
+
+    // 4. Batch propagation preserves clear classifications
+    let summary = run_batch_two_phase(
+        &[p_corrupt, p_trunc],
+        SpectralMode::Full,
+        None,
+        1,
+        false,
+        |_, _, _| {},
+        |_| {},
+    );
+    assert_eq!(summary.results.len(), 2);
+    assert!(summary.results[0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("corrupt FLAC bitstream"));
+    assert!(summary.results[1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("truncated FLAC stream"));
 }

@@ -15,7 +15,8 @@ use std::sync::Arc;
 use crate::bits::{round_half_even, FRAMES_BY_BLOCK};
 use crate::fft::{cached_rfft_plan, Complex32, RealFftPlan, RealFftScratch};
 use crate::flac_io::{
-    parse_flac_header_reader, stream_flac_planar_cancellable, verify_signature_reader,
+    classify_flac_io_error, parse_flac_header_reader, stream_flac_planar_cancellable,
+    verify_signature_reader,
 };
 use crate::spectral::periodic_hann_f32;
 
@@ -1474,7 +1475,7 @@ pub fn compute_spectrogram_grid_bytes(
         header.total_samples,
     );
     stream_planar_into_spectrogram_acc(Cursor::new(bytes), &header, None, &mut acc)
-        .map_err(|e| format!("Could not decode the audio ({e})"))?;
+        .map_err(|e| format!("Could not decode the audio ({})", classify_flac_io_error(&e)))?;
     Ok(acc.finalize())
 }
 
@@ -1558,7 +1559,7 @@ pub fn compute_spectrogram_grid_file(
             if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 return Ok(None);
             }
-            Err(format!("Could not decode the audio ({err})"))
+            Err(format!("Could not decode the audio ({})", classify_flac_io_error(&err)))
         }
     }
 }
