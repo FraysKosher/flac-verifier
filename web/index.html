@@ -33,7 +33,7 @@
       "name": "FLAC Verifier",
       "applicationCategory": "MultimediaApplication",
       "operatingSystem": "Web, Windows, macOS, Linux",
-      "softwareVersion": "4.2.1",
+      "softwareVersion": "4.2.2",
       "license": "https://www.gnu.org/licenses/agpl-3.0.en.html",
       "url": "https://frayskosher.github.io/flac-verifier/",
       "downloadUrl": "https://github.com/FraysKosher/flac-verifier/releases/latest",
@@ -74,7 +74,7 @@
           "name": "Is there a desktop app for large FLAC libraries and PDF reports?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes. FLAC Verifier v4.2.1 is available free and open-source (AGPLv3+) on GitHub with native Desktop apps for Windows, macOS Universal, and Linux (Tauri v2 + pure Rust Engine 17.6), featuring a persistent SQLite library, offline album cover cache, interactive Magma Canvas spectrograms, per-album pure-Rust PDF reports, and SHA-256 verified Windows updates."
+            "text": "Yes. FLAC Verifier v4.2.2 is available free and open-source (AGPLv3+) on GitHub with native Desktop apps for Windows, macOS Universal, and Linux (Tauri v2 + pure Rust Engine 17.6), featuring a persistent SQLite library, offline album cover cache, interactive Magma Canvas spectrograms, per-album pure-Rust PDF reports, and SHA-256 verified Windows updates."
           }
         }
       ]
@@ -102,7 +102,7 @@
       </g>
     </svg>
     <h1>FLAC <span class="brand-name-sub">VERIFIER</span></h1>
-    <span class="brand-ver">v4.2.1 · Engine 17.6 · Rust/WASM</span>
+    <span class="brand-ver">v4.2.2 · Engine 17.6 · Rust/WASM</span>
   </div>
   <span class="topbar-sep" aria-hidden="true"></span>
   <span id="state" role="status">Idle</span>
@@ -114,7 +114,7 @@
   <input id="files-input" type="file" accept=".flac" multiple hidden>
   <button id="analyze" class="primary" disabled>Analyze</button>
   <button id="stop" disabled>Stop</button>
-  <a class="topbar-link" href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener" title="Download FLAC Verifier v4.2.1 Desktop App (Windows, macOS, Linux)">Desktop v4.2.1</a>
+  <a class="topbar-link" href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener" title="Download FLAC Verifier v4.2.2 Desktop App (Windows, macOS, Linux)">Desktop v4.2.2</a>
   <button id="theme" aria-label="Toggle theme"><span id="theme-icon" class="icon"></span></button>
 </header>
 <div id="layout">
@@ -142,7 +142,7 @@
     </div>
     <div class="rail-footer">
       <a class="desktop-card" href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">
-        <span class="desktop-card-title">Desktop Studio v4.2.1</span>
+        <span class="desktop-card-title">Desktop Studio v4.2.2</span>
         <span class="desktop-card-sub">Windows, macOS &amp; Linux · SQLite library, PDF reports &amp; interactive Canvas spectrograms.</span>
       </a>
       <div class="rail-links">
@@ -176,11 +176,15 @@
           </svg>
         </div>
         <div class="drop-title">Drop a FLAC folder or audio files here</div>
-        <div class="drop-sub">Runs v4.2.1 · Engine 17.6 locally via Rust/WASM SIMD128 · Nothing is uploaded</div>
+        <div class="drop-sub">Runs v4.2.2 · Engine 17.6 locally via Rust/WASM SIMD128 · Nothing is uploaded</div>
         <div class="drop-actions">
           <button type="button" class="primary" data-pick="folder">Choose folder</button>
           <button type="button" data-pick="files">Choose FLAC files</button>
         </div>
+      </div>
+      <div class="demo-cta-bar">
+        <button type="button" id="try-demo" class="demo-btn">Try an example</button>
+        <span class="demo-cta-sub">1-click Lossless vs MP3 320k transcode comparison (12s CC0 audio, runs locally in WASM)</span>
       </div>
       <p id="start-error" class="error" hidden></p>
       <div class="seo-card">
@@ -196,8 +200,12 @@
             <p>Acoustic, classical, vintage tape, and genuine analogue/DSD Hi-Res masters have dedicated exemptions and continuous roll-off modeling so warm mixes are not confused with lossy codecs, while lossless 44.1/48&nbsp;kHz masters upscaled into 96&nbsp;kHz are attributed honestly without false MP3 labels.</p>
           </details>
           <details>
+            <summary>What is the difference between Stream Integrity (MD5) and Origin Analysis?</summary>
+            <p><code>STREAMINFO MD5</code> checks whether the decoded audio matches the checksum stored when the FLAC file was encoded: a match proves the FLAC container is uncorrupted, even if the source audio came from an MP3 or lossy transcode. Origin Analysis inspects spectral and transform-lattice evidence to detect lossy or upscaled masters; a valid MD5 proves stream integrity rather than lossless provenance, and no detected artifacts is not absolute proof against every transparent lossy master.</p>
+          </details>
+          <details>
             <summary>Scanning a large library or need PDF reports?</summary>
-            <p>Download the free, open-source <a href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">FLAC Verifier v4.2.1 Desktop App</a> for Windows, macOS Universal, and Linux (plus multi-OS CLI) with a persistent SQLite library, offline covers, interactive Lightbox spectrograms, and per-album pure-Rust PDF reports.</p>
+            <p>Download the free, open-source <a href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">FLAC Verifier v4.2.2 Desktop App</a> for Windows, macOS Universal, and Linux (plus multi-OS CLI) with a persistent SQLite library, offline covers, interactive Lightbox spectrograms, and per-album pure-Rust PDF reports.</p>
           </details>
         </div>
       </div>
@@ -211,6 +219,13 @@
         </div>
       </div>
       <div id="warnings"></div>
+      <section id="demo-callout" class="demo-callout" hidden>
+        <p class="demo-callout-text">Demo comparison: both tracks pass STREAMINFO MD5 integrity (identical lossless container check), while only <code>demo_mp3_320_transcode.flac</code> triggers <strong>PROBABLE UPSCALE</strong> due to PQMF-576 (MP3) lattice quantization and a 20 kHz shelf.</p>
+        <div class="demo-callout-actions">
+          <button type="button" id="demo-cta-own" class="primary">Analyze your own file</button>
+          <a id="demo-cta-desktop" class="demo-cta-link" href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">Download Desktop for full library</a>
+        </div>
+      </section>
       <div id="table-wrap">
         <table id="table"><thead><tr id="head"></tr></thead><tbody id="rows"></tbody></table>
         <p id="empty" class="empty">No results</p>

@@ -31,6 +31,18 @@ export const MD5_LABELS = {
   unverifiable: 'unverifiable',
 };
 
+export const INTEGRITY_AXIS_LABELS = {
+  match: 'Verified (MD5 match)',
+  mismatch: 'Corrupt (MD5 mismatch)',
+  absent: 'Not embedded (no MD5)',
+  unverifiable: 'Not verifiable at bit depth',
+};
+
+const BASE_AXIS_CAVEAT =
+  'A valid MD5 proves stream integrity rather than lossless provenance; no detected artifacts does not constitute absolute proof against every transparent lossy master.';
+const MATCH_FLAGGED_CAVEAT =
+  'Stream integrity is intact (MD5 verified), meaning the FLAC container is uncorrupted, while origin analysis detected lossy or upscaled evidence inside.';
+
 export const LSBS = ['active', 'partial', 'empty', 'indeterminate'];
 
 export const isSilenceError = (e) =>
@@ -167,4 +179,31 @@ export function inspectorEmptyState(e) {
     return ['Track could not be verified.', 'danger'];
   }
   return ['No anomalies detected', 'ok'];
+}
+
+export function integrityAxisLabel(e) {
+  return INTEGRITY_AXIS_LABELS[e?.md5?.estado] || '-';
+}
+
+export function originAxisLabel(e) {
+  const { label } = verdictDisplay(e);
+  if (label === 'GENUINE LOSSLESS' || label === 'PROBABLY LOSSLESS') {
+    return 'No lossy evidence detected';
+  }
+  if (label === 'PROBABLE UPSCALE') {
+    return 'Lossy or upscale evidence detected';
+  }
+  if (label === 'SUSPICIOUS') {
+    return 'Review recommended';
+  }
+  return 'Inconclusive';
+}
+
+export function integrityOriginCaveat(e) {
+  const md5State = e?.md5?.estado;
+  const { label } = verdictDisplay(e);
+  if (md5State === 'match' && (label === 'PROBABLE UPSCALE' || label === 'SUSPICIOUS')) {
+    return `${MATCH_FLAGGED_CAVEAT} ${BASE_AXIS_CAVEAT}`;
+  }
+  return BASE_AXIS_CAVEAT;
 }

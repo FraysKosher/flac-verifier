@@ -14,6 +14,7 @@ for f in "$web"/*.html "$web"/*.js "$web"/*.css "$web"/*.wasm "$web"/*.txt "$web
 done
 [ -d "$web/icons" ] && cp -r "$web/icons" "$site/icons"
 [ -d "$web/fonts" ] && cp -r "$web/fonts" "$site/fonts"
+[ -d "$web/samples" ] && cp -r "$web/samples" "$site/samples"
 cp "$root/LICENSE" "$site/LICENSE"
 if [ ! -f "$site/flac_verifier_wasm.wasm" ]; then
   echo "error: missing $site/flac_verifier_wasm.wasm" >&2

@@ -7,10 +7,11 @@ import {
   supportsWasmSimd128, SIMD_UNSUPPORTED_MESSAGE, loadFlacVerifierWasm,
 } from './flac_verifier_wasm.js';
 import {
-  FILTERS, MD5_LABELS, isSilenceError, verdictDisplay, rowTone,
+  FILTERS, isSilenceError, verdictDisplay, rowTone,
   scoreText, issueCountText, matchesFilter, fmtDepth, fmtRate,
   channelsText, ceilingText, cutoffText, lsbText, clippingText,
   md5Detail, coherenceText, inspectorEmptyState,
+  integrityAxisLabel, originAxisLabel, integrityOriginCaveat,
 } from './display.js';
 
 const $ = (id) => document.getElementById(id);
@@ -95,9 +96,15 @@ function renderSpectrogramCanvas(spec) {
 
 const SIMD_SUPPORTED = supportsWasmSimd128();
 
+const DEMO_SAMPLES = [
+  { url: 'samples/demo_lossless_reference.flac', name: 'demo_lossless_reference.flac' },
+  { url: 'samples/demo_mp3_320_transcode.flac', name: 'demo_mp3_320_transcode.flac' },
+];
+
 const state = {
   albums: [], dropName: 'Files', rows: new Map(), warnings: new Map(),
   filter: 'all', selected: null, status: 'Idle', done: 0, total: 0, running: false,
+  isDemoRun: false,
 };
 let scheduler = null;
 let cache = null;
@@ -123,10 +130,12 @@ function showError(text) {
   renderWarnings();
 }
 
-function loadEntries(entries, dropName) {
+function loadEntries(entries, dropName, opts = {}) {
   const albums = buildAlbums(entries, dropName);
   if (!albums.length) { showError('No FLAC files found. Choose a folder or .flac files.'); return; }
   showError('');
+  state.isDemoRun = Boolean(opts.isDemo);
+  if (!state.isDemoRun && $('demo-callout')) $('demo-callout').hidden = true;
   state.albums = albums;
   state.dropName = dropName;
   analyze();
@@ -176,6 +185,7 @@ async function analyze() {
   rowsDirty = true;
   orderedRows = [];
   $('start').hidden = true; $('results').hidden = false; $('inspector').hidden = true;
+  if ($('demo-callout')) $('demo-callout').hidden = true;
   setStatus('Loading engine…');
   const mode = $('mode').value;
   const seconds = Number($('seconds').value) || 15;
@@ -216,6 +226,15 @@ function handleEvent(ev) {
   } else if (ev.type === 'done') {
     flushRenderTable();
     setStatus('Idle');
+    if (state.isDemoRun) {
+      if ($('demo-callout')) $('demo-callout').hidden = false;
+      if (!state.selected) {
+        const target = [...state.rows.values()].find(
+          (r) => r.result?.veredicto === 'PROBABLE UPSCALE' || r._sortName === 'demo_mp3_320_transcode.flac',
+        ) || [...state.rows.values()].find((r) => r.relPath.endsWith('demo_mp3_320_transcode.flac'));
+        if (target) selectRow(target.relPath);
+      }
+    }
   } else if (ev.type === 'fatal') {
     scheduler.stop();
     flushRenderTable();
@@ -468,7 +487,7 @@ async function buildWebDiagnostic(scope, row = null) {
   const albumTitle = (targetAlbum ? targetAlbum.split('/').pop() : '') || state.rootName || '';
   return engine.buildDiagnosticJson({
     scope,
-    app_version: '4.2.1',
+    app_version: '4.2.2',
     platform: 'Web (WASM SIMD128)',
     album_title: albumTitle,
     include_folder_names: true,
@@ -556,11 +575,18 @@ function renderInspector() {
   panel.hidden = false; panel.replaceChildren();
   const vd = verdictDisplay(e);
   const tone = vd.tone;
+  const axisKicker = document.createElement('div');
+  axisKicker.className = 'axis-kicker';
+  axisKicker.textContent = 'Origin Analysis';
   const head = document.createElement('div'); head.className = 'head';
   head.append(chip(tone, vd.label));
   const score = document.createElement('span'); score.className = 'score';
   score.textContent = scoreText(e);
   head.append(score);
+  const originSub = document.createElement('div');
+  originSub.className = 'origin-sub';
+  originSub.dataset.tone = tone;
+  originSub.textContent = originAxisLabel(e);
   const title = document.createElement('h2'); title.textContent = rowFile(r);
   const meta = e.meta || {};
   const dl = document.createElement('dl');
@@ -571,11 +597,18 @@ function renderInspector() {
   add('Depth', fmtDepth(meta.bits_per_sample)); add('Rate', fmtRate(meta.sample_rate));
   add('Channels', channelsText(meta));
   add('DR', typeof e.dr === 'number' ? String(e.dr) : '—');
-  add('MD5', MD5_LABELS[(e.md5 || {}).estado] || '—');
+  add('Stream Integrity (MD5)', integrityAxisLabel(e));
+  add('Origin Analysis', originAxisLabel(e));
   add('Ceiling', ceilingText(e));
   add('Cut-off', cutoffText(e)); add('LSB', lsbText(e));
   add('Clipping', clippingText(e)); add('Coherence', coherenceText(e));
   add('MD5 detail', md5Detail(e));
+  const caveat = document.createElement('div');
+  caveat.className = 'axis-callout';
+  if (e?.md5?.estado === 'match' && (tone === 'bad' || tone === 'warn')) {
+    caveat.classList.add('is-contrast');
+  }
+  caveat.textContent = integrityOriginCaveat(e);
   const list = document.createElement('ul'); list.className = 'problems';
   const items = e.error ? [[String(e.error), isSilenceError(e) ? 'unknown' : 'danger']] : [
     ...(e.problemas || []).map((p) => [String(p), tone === 'bad' || tone === 'danger' ? 'bad' : 'warn']),
@@ -590,7 +623,7 @@ function renderInspector() {
     const li = document.createElement('li'); li.textContent = text;
     li.style.setProperty('--dot', `var(--${t})`); list.append(li);
   }
-  panel.append(head, title, dl, list);
+  panel.append(axisKicker, head, originSub, title, dl, caveat, list);
   if (r.spec && r.spec.gridBytes) {
     panel.append(renderSpectrogramCanvas(r.spec));
     const cap = document.createElement('div');
@@ -624,6 +657,68 @@ function renderInspector() {
   btnReport.onclick = () => openWebReportModal('track', r);
   actions.append(btnCopy, btnReport);
   panel.append(actions);
+}
+
+let demoLoading = false;
+async function runDemoComparison() {
+  if (!SIMD_SUPPORTED) {
+    showError(SIMD_UNSUPPORTED_MESSAGE);
+    return;
+  }
+  const busy = state.status === 'Loading engine…' || state.status === 'Analyzing';
+  if (busy || demoLoading) return;
+  demoLoading = true;
+  const demoBtn = $('try-demo');
+  const prevBtnText = demoBtn ? demoBtn.textContent : 'Try an example';
+  if (demoBtn) {
+    demoBtn.disabled = true;
+    demoBtn.textContent = 'Loading demo tracks...';
+  }
+  try {
+    showError('');
+    const fetched = await Promise.all(DEMO_SAMPLES.map(async (sample) => {
+      const res = await fetch(sample.url);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} fetching ${sample.name}`);
+      }
+      const buf = await res.arrayBuffer();
+      const file = new File([buf], sample.name, { type: 'audio/flac', lastModified: 0 });
+      return { file, relPath: `CC0 Demo Comparison/${sample.name}` };
+    }));
+    state.filter = 'all';
+    loadEntries(fetched, 'CC0 Demo Comparison', { isDemo: true });
+  } catch (err) {
+    state.isDemoRun = false;
+    showError(`Could not load the demo tracks (${err.message}). If you are offline, choose your own local FLAC files.`);
+  } finally {
+    demoLoading = false;
+    if (demoBtn) {
+      demoBtn.disabled = false;
+      demoBtn.textContent = prevBtnText;
+    }
+  }
+}
+
+function resetToStart() {
+  scheduler?.stop();
+  for (const r of state.rows.values()) {
+    if (r.url) URL.revokeObjectURL(r.url);
+  }
+  state.albums = [];
+  state.rows = new Map();
+  state.warnings = new Map();
+  state.selected = null;
+  state.isDemoRun = false;
+  state.done = 0;
+  state.total = 0;
+  rowsDirty = true;
+  orderedRows = [];
+  if ($('demo-callout')) $('demo-callout').hidden = true;
+  $('results').hidden = true;
+  $('inspector').hidden = true;
+  $('start').hidden = false;
+  showError('');
+  setStatus('Idle');
 }
 
 function setTheme(theme) {
@@ -679,12 +774,25 @@ function wire() {
       closeWebReportModal();
     }
   });
+  if ($('try-demo')) {
+    $('try-demo').onclick = runDemoComparison;
+  }
+  if ($('demo-cta-own')) {
+    $('demo-cta-own').onclick = () => {
+      resetToStart();
+      $('dropzone')?.focus();
+      $('files-input')?.click();
+    };
+  }
   $('dropzone').addEventListener('click', (ev) => {
     const pick = ev.target.closest('[data-pick]')?.dataset.pick;
     if (pick === 'files') { $('files-input').click(); return; }
+    if (pick === 'folder') { $('folder-input').click(); return; }
+    if (ev.target.closest('button, a, #try-demo')) return;
     $('folder-input').click();
   });
   $('dropzone').addEventListener('keydown', (ev) => {
+    if (ev.target.closest('button, a, #try-demo')) return;
     if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); $('folder-input').click(); }
   });
   const fromInput = (ev) => {

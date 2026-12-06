@@ -6,6 +6,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,7 +38,7 @@ function crc16(bytes) {
   return c;
 }
 
-function makeSyntheticFlac({ sampleRate = 44100, bitsPerSample = 16, channels = 2, numFrames = 4096 } = {}) {
+function makeSyntheticFlac({ sampleRate = 44100, bitsPerSample = 16, channels = 2, numFrames = 4096, includeMd5 = false } = {}) {
   const chunks = [];
   const push = (arr) => chunks.push(arr instanceof Uint8Array ? arr : Uint8Array.from(arr));
 
@@ -65,7 +66,7 @@ function makeSyntheticFlac({ sampleRate = 44100, bitsPerSample = 16, channels = 
   si[15] = Number((tot >> 16n) & 0xffn);
   si[16] = Number((tot >> 8n) & 0xffn);
   si[17] = Number(tot & 0xffn);
-  // MD5 = zeros (absent)
+  // Reserve STREAMINFO; MD5 will be filled after frame generation when includeMd5 = true
   push([0x80, 0x00, 0x00, 0x22]);
   push(si);
 
@@ -82,6 +83,7 @@ function makeSyntheticFlac({ sampleRate = 44100, bitsPerSample = 16, channels = 
     return Math.trunc(u * amp);
   };
 
+  const md5 = includeMd5 ? crypto.createHash('md5') : null;
   let frameNo = 0;
   for (let off = 0; off < numFrames; off += blockSize) {
     const n = Math.min(blockSize, numFrames - off);
@@ -99,14 +101,29 @@ function makeSyntheticFlac({ sampleRate = 44100, bitsPerSample = 16, channels = 
     frameBytes.push(crc8(frameBytes));
 
     // Subframes (all verbatim: 0 | 000001 | 0 = 0x02)
+    const chSamples = Array.from({ length: channels }, () => new Int32Array(n));
     for (let c = 0; c < channels; c++) {
       frameBytes.push(0x02);
       for (let i = 0; i < n; i++) {
         const s = nextSample();
+        chSamples[c][i] = s;
         for (let b = bytesPerSample - 1; b >= 0; b--) {
           frameBytes.push((s >>> (b * 8)) & 0xff);
         }
       }
+    }
+    if (md5) {
+      const pcm = Buffer.allocUnsafe(n * channels * bytesPerSample);
+      let w = 0;
+      for (let i = 0; i < n; i++) {
+        for (let c = 0; c < channels; c++) {
+          const s = chSamples[c][i];
+          for (let b = 0; b < bytesPerSample; b++) {
+            pcm[w++] = (s >>> (b * 8)) & 0xff;
+          }
+        }
+      }
+      md5.update(pcm);
     }
 
     // CRC-16 footer
@@ -114,6 +131,10 @@ function makeSyntheticFlac({ sampleRate = 44100, bitsPerSample = 16, channels = 
     frameBytes.push((c16 >> 8) & 0xff, c16 & 0xff);
     push(frameBytes);
     frameNo++;
+  }
+
+  if (md5) {
+    si.set(md5.digest(), 18);
   }
 
   const totalLen = chunks.reduce((acc, c) => acc + c.length, 0);
@@ -197,6 +218,64 @@ test('WASM analyzes 16-bit, 24-bit/96kHz, and 32-bit RFC 9639 FLACs plus coheren
   const bad = engine.analyzeFlacAndSpectrogram(new Uint8Array([0, 1, 2, 3]), 'bad.flac');
   assert.ok(typeof bad.result.error === 'string' && bad.result.error.length > 0);
   assert.equal(bad.spec, null);
+});
+
+test('WASM evaluates CC0 demo comparison samples cleanly (GENUINE LOSSLESS vs PROBABLE UPSCALE)', async () => {
+  const engine = await loadFlacVerifierWasm(fs.readFileSync(wasmPath));
+  const samplesDir = path.join(here, '..', 'samples');
+
+  const losslessBytes = fs.readFileSync(path.join(samplesDir, 'demo_lossless_reference.flac'));
+  const losslessRes = engine.analyzeFlacBytes(losslessBytes, 'demo_lossless_reference.flac', { mode: 'full' });
+  assert.equal(losslessRes.error, undefined);
+  assert.equal(losslessRes.veredicto, 'GENUINE LOSSLESS');
+  assert.equal(losslessRes.score, 1.0);
+  assert.equal(losslessRes.md5.estado, 'match');
+
+  const mp3TranscodeBytes = fs.readFileSync(path.join(samplesDir, 'demo_mp3_320_transcode.flac'));
+  const mp3Res = engine.analyzeFlacBytes(mp3TranscodeBytes, 'demo_mp3_320_transcode.flac', { mode: 'full' });
+  assert.equal(mp3Res.error, undefined);
+  assert.equal(mp3Res.veredicto, 'PROBABLE UPSCALE');
+  assert.equal(mp3Res.score, 0.0);
+  assert.equal(mp3Res.md5.estado, 'match');
+  assert.equal(mp3Res.esp.mdct_lattice_detected, true);
+});
+
+test('WASM decodes ID3v2.3 + ID3v1 wrapped FLAC cleanly with MD5 match and wrapper note', async () => {
+  const engine = await loadFlacVerifierWasm(fs.readFileSync(wasmPath));
+  const flacBytes = makeSyntheticFlac({
+    sampleRate: 44100,
+    bitsPerSample: 16,
+    channels: 2,
+    numFrames: 44100,
+    includeMd5: true,
+  });
+
+  // Leading ID3v2.3.0 header (10 bytes) + 128-byte payload (syncsafe 128 = 0x00 0x00 0x01 0x00)
+  const id3v2PayloadLen = 128;
+  const id3v2 = new Uint8Array(10 + id3v2PayloadLen);
+  id3v2.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00], 0);
+  // Trailing 128-byte ID3v1 TAG trailer
+  const id3v1 = new Uint8Array(128);
+  id3v1.set([0x54, 0x41, 0x47], 0);
+
+  const wrapped = new Uint8Array(id3v2.length + flacBytes.length + id3v1.length);
+  wrapped.set(id3v2, 0);
+  wrapped.set(flacBytes, id3v2.length);
+  wrapped.set(id3v1, id3v2.length + flacBytes.length);
+
+  const res = engine.analyzeFlacBytes(wrapped, 'wrapped_id3.flac', { mode: 'full' });
+  assert.equal(res.error, undefined);
+  assert.equal(res.veredicto, 'GENUINE LOSSLESS');
+  assert.equal(res.md5.estado, 'match');
+  assert.ok(
+    Array.isArray(res.notes)
+      && res.notes.some(
+        (n) => n.includes('Non-standard FLAC wrapper detected')
+          && n.includes('ID3v2 header 138 bytes')
+          && n.includes('trailing 128-byte ID3v1 tag'),
+      ),
+    `expected skipped wrapper note in notes, got: ${JSON.stringify(res.notes)}`,
+  );
 });
 
 test('WASM buildDiagnosticJson sanitizes local paths and enforces 6500-char GitHub Issue URL cap', async () => {

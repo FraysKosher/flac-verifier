@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FLAC VERIFIER Contributors
 // Cache worker: WASM engine assets are cached cache-first by content hash;
-// HTML/JS/CSS are network-first so GitHub Pages deploys appear immediately.
+// HTML/JS/CSS and /samples/*.flac demo assets are network-first so GitHub Pages
+// deploys appear immediately while persisted samples remain usable offline.
 
 // assemble.sh replaces the placeholder with a hash of flac_verifier_wasm.wasm.
 // Bump BRAND_REV whenever static brand/CSS/icon assets (including favicon.svg)
 // change so returning visitors immediately evict older cached styles & icons.
 const WASM_REV = '__WASM_HASH__';
-const BRAND_REV = 'v5';
+const BRAND_REV = 'v6';
 const CACHE = `fv-wasm-${BRAND_REV}-${WASM_REV}`;
 const PREFIX = 'fv-wasm-';
 const LEGACY_PREFIX = 'fv-engine-';
