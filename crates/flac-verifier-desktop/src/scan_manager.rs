@@ -88,6 +88,7 @@ struct LibraryState {
     active_workers: usize,
     touched_roots: HashSet<i64>,
     worker_handle: Option<JoinHandle<()>>,
+    active_pool: Option<Arc<(Mutex<WorkPool>, Condvar)>>,
 }
 
 impl Default for LibraryState {
@@ -110,6 +111,7 @@ impl Default for LibraryState {
             active_workers: 0,
             touched_roots: HashSet::new(),
             worker_handle: None,
+            active_pool: None,
         }
     }
 }
@@ -776,7 +778,23 @@ impl ScanManager {
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         if st.state == "scanning" {
             st.paused = true;
-            st.state = if st.running { "pausing" } else { "paused" }.to_string();
+            let pool_opt = st.active_pool.clone();
+            let already_idle_pool = if let Some(ref pool_pair) = pool_opt {
+                let (plock, pcvar) = &**pool_pair;
+                let mut p = plock.lock().unwrap_or_else(|e| e.into_inner());
+                p.paused = true;
+                let zero_active = p.active_workers == 0;
+                pcvar.notify_all();
+                zero_active
+            } else {
+                !st.running
+            };
+            st.state = if st.running && !already_idle_pool {
+                "pausing"
+            } else {
+                "paused"
+            }
+            .to_string();
             let ev_name = st.state.clone();
             let mut snap = snapshot_library_status(&st);
             if let Some(obj) = snap.as_object_mut() {
@@ -794,10 +812,17 @@ impl ScanManager {
         if matches!(st.state.as_str(), "pausing" | "paused") {
             st.paused = false;
             st.state = "scanning".to_string();
+            let pool_opt = st.active_pool.clone();
             let mut snap = snapshot_library_status(&st);
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert("lane".into(), json!("library"));
                 obj.insert("event".into(), json!("resumed"));
+            }
+            if let Some(pool_pair) = pool_opt {
+                let (plock, pcvar) = &*pool_pair;
+                let mut p = plock.lock().unwrap_or_else(|e| e.into_inner());
+                p.paused = false;
+                pcvar.notify_all();
             }
             cvar.notify_all();
             drop(st);
@@ -811,6 +836,14 @@ impl ScanManager {
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.paused = false;
         st.queue.clear();
+        let pool_opt = st.active_pool.clone();
+        if let Some(pool_pair) = pool_opt {
+            let (plock, pcvar) = &*pool_pair;
+            let mut p = plock.lock().unwrap_or_else(|e| e.into_inner());
+            p.paused = false;
+            p.closed = true;
+            pcvar.notify_all();
+        }
         cvar.notify_all();
     }
 
@@ -1540,8 +1573,31 @@ struct TrackJob {
 struct WorkPool {
     jobs: Vec<TrackJob>,
     active_workers: usize,
+    paused: bool,
     closed: bool,
 }
+
+/// Lowers background library scan worker priority on Windows so interactive UI
+/// rendering and on-demand spectrogram decoding preempt background scans while
+/// keeping 100% CPU utilization when the user is idle.
+#[cfg(windows)]
+fn lower_background_worker_priority() {
+    // Win32 `THREAD_PRIORITY_BELOW_NORMAL = -1` (kernel32.dll is linked by Rust std).
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut core::ffi::c_void;
+        fn SetThreadPriority(h_thread: *mut core::ffi::c_void, n_priority: i32) -> i32;
+    }
+    // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for the calling thread
+    // and `SetThreadPriority` only adjusts scheduling priority for this thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn lower_background_worker_priority() {}
 
 struct TrackDoneMsg {
     album_seq: u64,
@@ -1897,29 +1953,41 @@ fn library_worker_loop(
                 let st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 st.queue.front().map(|t| t.workers).unwrap_or(0)
             };
-            let default_w = thread::available_parallelism()
+            let hw_cpus = thread::available_parallelism()
                 .map(|n| n.get())
-                .unwrap_or(4)
-                .min(MAX_WORKERS);
+                .unwrap_or(4);
+            // Leave one logical CPU of headroom in Desktop Auto mode on 4+ thread
+            // systems so WebView2 and on-demand spectrograms stay responsive while
+            // background scanning keeps physical cores saturated.
+            let default_w = if hw_cpus >= 4 {
+                (hw_cpus - 1).min(MAX_WORKERS)
+            } else {
+                hw_cpus.max(1)
+            };
             let pool_workers = if requested_workers > 0 {
                 requested_workers.clamp(1, 32)
             } else {
                 default_w.max(1)
             };
-            let max_active_albums = if pool_workers <= 1 {
-                1
-            } else {
-                pool_workers.clamp(2, 8)
-            };
+            // Keep at most 2 active albums (primary + 1 lookahead): eliminates tail-drain
+            // idle gaps at album boundaries while finishing albums sequentially, reducing
+            // SSD/RAM contention, and keeping `UP NEXT` & Stop/Cancel losses minimal.
+            let max_active_albums = if pool_workers <= 1 { 1 } else { 2 };
 
+            let initial_paused = lock.lock().unwrap_or_else(|e| e.into_inner()).paused;
             let pool_pair = Arc::new((
                 Mutex::new(WorkPool {
                     jobs: Vec::new(),
                     active_workers: 0,
+                    paused: initial_paused,
                     closed: false,
                 }),
                 Condvar::new(),
             ));
+            {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_pool = Some(Arc::clone(&pool_pair));
+            }
             let (tx, rx) = mpsc::channel::<TrackDoneMsg>();
             let mut active_albums: HashMap<u64, ActiveAlbum> = HashMap::new();
 
@@ -1936,11 +2004,13 @@ fn library_worker_loop(
                         let Some(task) = st.queue.pop_front() else {
                             break;
                         };
-                        st.current_album = basename_of(&task.folder_path);
-                        st.current_album_path = task.folder_path.clone();
-                        st.current_track_file.clear();
-                        st.current_track_idx = 0;
-                        st.current_track_total = task.flac_files.len();
+                        if active_albums.is_empty() {
+                            st.current_album = basename_of(&task.folder_path);
+                            st.current_album_path = task.folder_path.clone();
+                            st.current_track_file.clear();
+                            st.current_track_idx = 0;
+                            st.current_track_total = task.flac_files.len();
+                        }
                         st.active_workers = pool_workers;
                         let mut ev =
                             with_lane_event(snapshot_library_status(&st), "library", "album_start");
@@ -2012,10 +2082,13 @@ fn library_worker_loop(
                     let (plock, pcvar) = &*pool_pair;
                     let mut p = plock.lock().unwrap_or_else(|e| e.into_inner());
                     p.jobs.extend(new_jobs);
-                    // Sort ascending by file_size so `pop()` always dispatches the largest file (LPT).
+                    // Sort by `album_seq DESC` then `file_size ASC` so `pop()` always finishes
+                    // the oldest active album first (largest track first within it) and only
+                    // steals from the lookahead album once the primary album's queue drains.
                     p.jobs.sort_by(|a, b| {
-                        a.file_size
-                            .cmp(&b.file_size)
+                        b.album_seq
+                            .cmp(&a.album_seq)
+                            .then_with(|| a.file_size.cmp(&b.file_size))
                             .then_with(|| b.orig_idx.cmp(&a.orig_idx))
                     });
                     pcvar.notify_all();
@@ -2032,11 +2105,12 @@ fn library_worker_loop(
                         let cancel_ref = Arc::clone(&lib_cancel);
                         let specs_ref = specs_dir.as_str();
                         scope.spawn(move || {
+                            lower_background_worker_priority();
                             let (plock, pcvar) = &*pool_ref;
                             loop {
                                 let (job, can_par_fin) = {
                                     let mut p = plock.lock().unwrap_or_else(|e| e.into_inner());
-                                    while p.jobs.is_empty()
+                                    while (p.jobs.is_empty() || p.paused)
                                         && !p.closed
                                         && !cancel_ref.load(Ordering::Acquire)
                                     {
@@ -2047,7 +2121,9 @@ fn library_worker_loop(
                                     {
                                         break;
                                     }
-                                    let job = p.jobs.pop().expect("non-empty jobs");
+                                    let Some(job) = p.jobs.pop() else {
+                                        continue;
+                                    };
                                     let remaining = p.jobs.len();
                                     let prev_active = p.active_workers;
                                     p.active_workers += 1;
@@ -2081,6 +2157,33 @@ fn library_worker_loop(
                     }
                     drop(tx);
 
+                    let maybe_emit_paused = || {
+                        let pool_quiesced = {
+                            let (plock, _) = &*pool_pair;
+                            let p = plock.lock().unwrap_or_else(|e| e.into_inner());
+                            p.paused && p.active_workers == 0
+                        };
+                        if !pool_quiesced {
+                            return;
+                        }
+                        let ev_opt = {
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.paused && st.state == "pausing" {
+                                st.state = "paused".to_string();
+                                Some(with_lane_event(
+                                    snapshot_library_status(&st),
+                                    "library",
+                                    "paused",
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(ev) = ev_opt {
+                            emit_throttled(&on_event, &throttle, ev);
+                        }
+                    };
+
                     loop {
                         if lib_cancel.load(Ordering::Acquire) {
                             cancelled = true;
@@ -2090,6 +2193,7 @@ fn library_worker_loop(
                         if active_albums.is_empty() {
                             break;
                         }
+                        maybe_emit_paused();
 
                         match rx.recv_timeout(std::time::Duration::from_millis(40)) {
                             Ok(msg) => {
@@ -2168,17 +2272,27 @@ fn library_worker_loop(
                                         &pdf_privacy,
                                     );
                                 }
+                                maybe_emit_paused();
                             }
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                maybe_emit_paused();
+                                continue;
+                            }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
 
                     let (plock, pcvar) = &*pool_pair;
                     let mut p = plock.lock().unwrap_or_else(|e| e.into_inner());
+                    p.paused = false;
                     p.closed = true;
                     pcvar.notify_all();
                 });
+            }
+
+            {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_pool = None;
             }
 
             if lib_cancel.load(Ordering::Acquire) {

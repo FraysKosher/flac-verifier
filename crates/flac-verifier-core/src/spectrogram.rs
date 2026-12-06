@@ -12,9 +12,11 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use crate::bits::round_half_even;
+use crate::bits::{round_half_even, FRAMES_BY_BLOCK};
 use crate::fft::{cached_rfft_plan, Complex32, RealFftPlan, RealFftScratch};
-use crate::flac_io::{parse_flac_header_reader, stream_flac_blocks_reader, verify_signature_reader};
+use crate::flac_io::{
+    parse_flac_header_reader, stream_flac_planar_cancellable, verify_signature_reader,
+};
 use crate::spectral::periodic_hann_f32;
 
 pub const DEFAULT_GRID_WIDTH: usize = 720;
@@ -1380,6 +1382,77 @@ unsafe fn push_mono_i32_scaled_wasm_simd128(src: &[i32], sf: f32, dst: &mut [f32
     }
 }
 
+fn stream_planar_into_spectrogram_acc<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    header: &crate::flac_io::ParsedFlacHeader,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    acc: &mut FullTrackSpectrogramAccumulator,
+) -> Result<(), crate::flac_io::FlacIoError> {
+    let channels = header.channels as usize;
+    let init_cap = if header.total_samples > 0 {
+        (header.total_samples as usize).min(FRAMES_BY_BLOCK)
+    } else {
+        FRAMES_BY_BLOCK
+    };
+    let mut planar_blk: Vec<Vec<i32>> = (0..channels)
+        .map(|_| Vec::with_capacity(init_cap))
+        .collect();
+    let mut planar_offset: u64 = 0;
+
+    let flush = |acc: &mut FullTrackSpectrogramAccumulator,
+                 bufs: &mut [Vec<i32>],
+                 n_frames: usize,
+                 offset: u64| {
+        if n_frames == 0 {
+            return;
+        }
+        if bufs.len() <= 8 {
+            let mut refs: [&[i32]; 8] = [&[]; 8];
+            for ch in 0..bufs.len() {
+                refs[ch] = &bufs[ch][..n_frames];
+            }
+            acc.add_planar_i32(&refs[..bufs.len()], n_frames, offset);
+        } else {
+            let refs: Vec<&[i32]> = bufs.iter().map(|v| &v[..n_frames]).collect();
+            acc.add_planar_i32(&refs, n_frames, offset);
+        }
+        for ch_buf in bufs.iter_mut() {
+            ch_buf.clear();
+        }
+    };
+
+    stream_flac_planar_cancellable(reader, header, cancel, |ch_slices, n_frames, _offset| {
+        if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            return;
+        }
+        if n_frames == 0 {
+            return;
+        }
+        let mut src_pos = 0usize;
+        while src_pos < n_frames {
+            let cur_len = planar_blk[0].len();
+            let room = FRAMES_BY_BLOCK - cur_len;
+            let take = (n_frames - src_pos).min(room);
+            for ch in 0..channels {
+                planar_blk[ch].extend_from_slice(&ch_slices[ch][src_pos..src_pos + take]);
+            }
+            src_pos += take;
+            if planar_blk[0].len() == FRAMES_BY_BLOCK {
+                flush(acc, &mut planar_blk, FRAMES_BY_BLOCK, planar_offset);
+                planar_offset += FRAMES_BY_BLOCK as u64;
+            }
+        }
+    })?;
+
+    if !cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+        let rem = planar_blk.first().map_or(0, Vec::len);
+        if rem > 0 {
+            flush(acc, &mut planar_blk, rem, planar_offset);
+        }
+    }
+    Ok(())
+}
+
 /// Computes a `[height, width]` uint8 dBFS spectrogram grid directly from FLAC bytes.
 pub fn compute_spectrogram_grid_bytes(
     bytes: &[u8],
@@ -1400,10 +1473,8 @@ pub fn compute_spectrogram_grid_bytes(
         if height == 0 { DEFAULT_GRID_HEIGHT } else { height },
         header.total_samples,
     );
-    stream_flac_blocks_reader(Cursor::new(bytes), &header, |slab, n_frames, _offset| {
-        acc.add_interleaved_i32(slab, n_frames);
-    })
-    .map_err(|e| format!("Could not decode the audio ({e})"))?;
+    stream_planar_into_spectrogram_acc(Cursor::new(bytes), &header, None, &mut acc)
+        .map_err(|e| format!("Could not decode the audio ({e})"))?;
     Ok(acc.finalize())
 }
 
@@ -1447,7 +1518,7 @@ pub fn compute_spectrogram_grid_file(
     use std::io::{BufReader, Seek, SeekFrom};
     use std::sync::atomic::Ordering;
 
-    use crate::flac_io::{normalize_path_fs, retry_io, stream_flac_blocks_reader_cancellable};
+    use crate::flac_io::{normalize_path_fs, retry_io};
 
     if let Some(flag) = cancel {
         if flag.load(Ordering::Relaxed) {
@@ -1456,7 +1527,7 @@ pub fn compute_spectrogram_grid_file(
     }
     let norm = normalize_path_fs(path);
     let file = retry_io(|| File::open(&norm)).map_err(|_| "Not a valid FLAC signature".to_string())?;
-    let mut buffered = BufReader::with_capacity(64 * 1024, file);
+    let mut buffered = BufReader::with_capacity(256 * 1024, file);
     if !verify_signature_reader(&mut buffered) {
         return Err("Not a valid FLAC signature".to_string());
     }
@@ -1476,12 +1547,7 @@ pub fn compute_spectrogram_grid_file(
         inner: buffered,
         cancel,
     };
-    match stream_flac_blocks_reader_cancellable(reader, &header, cancel, |slab, n_frames, _offset| {
-        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return;
-        }
-        acc.add_interleaved_i32(slab, n_frames);
-    }) {
+    match stream_planar_into_spectrogram_acc(reader, &header, cancel, &mut acc) {
         Ok(_) => {
             if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 return Ok(None);

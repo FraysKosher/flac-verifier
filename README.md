@@ -12,7 +12,7 @@
 [![Version: 4.2.1](https://img.shields.io/badge/version-4.2.1-blue)](CHANGELOG.md)
 [![Engine: 17.6 Rust](https://img.shields.io/badge/engine-17.6_pure_Rust-orange)](docs/REFERENCE.md)
 [![License: AGPL v3+](https://img.shields.io/badge/license-AGPL_v3%2B-blue)](LICENSE)
-[![Tests: 167 Rust + 30 Web](https://img.shields.io/badge/tests-167_Rust_%2B_30_Web-brightgreen)](#tests--building)
+[![Tests: 168 Rust + 30 Web](https://img.shields.io/badge/tests-168_Rust_%2B_30_Web-brightgreen)](#tests--building)
 
 **FLAC VERIFIER v4.2.1** is a free, open-source **fake FLAC detector** and lossless
 audio verifier written in **pure Rust** (**Engine 17.6**, zero external DSP/C
@@ -63,7 +63,7 @@ bit-depth/sample-rate container (16-in-24/32 zero-padding, dithered/gain-scaled
   reusable bounded `8 MiB` WASM input buffer, zero-copy `gridBytes` transfer,
   and batched `DocumentFragment` DOM updates (~378 KB gzip-9 with expanded
   `simd128` DSP kernels).
-- **Expanded Verification Suite:** **167 native Rust tests** (Windows; 166 Unix)
+- **Expanded Verification Suite:** **168 native Rust tests** (Windows; 167 Unix)
   and **30 Web Node/WASM tests**, all passing strict Rust `1.100` Clippy
   `-D warnings` across Windows, Ubuntu, macOS Apple Silicon, and `wasm32`.
 
@@ -393,7 +393,7 @@ FLAC VERIFIER/
 ## Tests & building
 
 ```bash
-# Run all 167 native Rust unit & integration tests (zero external audio required)
+# Run all 168 native Rust unit & integration tests (zero external audio required)
 cargo test --workspace --release
 
 # Run strict Clippy across every workspace crate and target

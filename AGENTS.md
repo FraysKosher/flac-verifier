@@ -28,7 +28,7 @@ The legacy Python `v3.0.2` codebase is archived untouched on the `v3-python-lega
 ## Commands
 
 ```bash
-cargo test --workspace --release                          # 167 native Rust tests on Windows / 166 on Unix (run first)
+cargo test --workspace --release                          # 168 native Rust tests on Windows / 167 on Unix (run first)
 cargo clippy --workspace --all-targets -- -D warnings     # strict zero-warning lint gate
 RUSTFLAGS="-C target-feature=+simd128" cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
 RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
@@ -91,5 +91,5 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 ## Known state
 
 - App version is **`4.2.1`**, `ENGINE_VERSION = "17.6"`, native Rust test suite is
-  **167 tests** on Windows / **166 tests** on Unix (`cargo test --workspace --release`),
+  **168 tests** on Windows / **167 tests** on Unix (`cargo test --workspace --release`),
   and the Web test suite is **30 Node/WASM tests** (`npm --prefix web test`).

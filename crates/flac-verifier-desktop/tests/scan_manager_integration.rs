@@ -130,6 +130,105 @@ fn library_root_scan_incremental_skip_and_requeue_after_drain() {
 }
 
 #[test]
+fn library_pause_halts_mid_album_and_resumes_cleanly() {
+    let dir = TempTestDir::new("scan_mgr_pause");
+    let db_path = dir.path().join("library.db");
+    let covers_dir = dir.path().join("covers");
+    let specs_dir = dir.path().join("specs");
+    let music_root = dir.path().join("MusicRoot");
+
+    // Create 3 albums x 4 tracks (12 tracks total, 2.0 s each) so track-level pause
+    // always catches remaining tracks inside the active WorkPool before completion.
+    let sig = gen_clean_stereo_program(44100, 2.0, 7701);
+    for alb_idx in 1..=3usize {
+        let alb_dir = music_root.join(format!("Album_{alb_idx:02}"));
+        fs::create_dir_all(&alb_dir).unwrap();
+        let mut opts = FlacEncodeOptions::new(44100, 2, 16);
+        opts.vorbis_comments = vec![
+            ("ARTIST".into(), "Pause Artist".into()),
+            ("ALBUM".into(), format!("Pause Album {alb_idx}")),
+        ];
+        let flac = encode_flac_f64(&sig, &opts);
+        for trk_idx in 1..=4usize {
+            dir.write_file(
+                &format!("MusicRoot/Album_{alb_idx:02}/{trk_idx:02} - Track.flac"),
+                &flac,
+            );
+        }
+    }
+
+    let db = Arc::new(LibraryDb::open(Some(&db_path.to_string_lossy())).unwrap());
+    let mgr = ScanManager::new(
+        Arc::clone(&db),
+        ENGINE_VERSION,
+        covers_dir.to_string_lossy().into_owned(),
+        specs_dir.to_string_lossy().into_owned(),
+        Arc::new(|_| {}),
+    );
+
+    let root = db
+        .add_root(&music_root.to_string_lossy(), Some("PauseRoot"))
+        .unwrap();
+    let root_id = root["id"].as_i64().unwrap();
+
+    let q = mgr
+        .enqueue_root_scan(root_id, true, 2, true, false, "album", None)
+        .expect("enqueue pause scan");
+    assert_eq!(q["queued"], 3);
+
+    // Pause immediately; workers must stop dispatching remaining tracks and reach `paused`.
+    mgr.pause_library();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            mgr.library_status()["state"] == "paused"
+        }),
+        "scan did not reach paused state promptly; status={:?}",
+        mgr.library_status()
+    );
+
+    let st_paused = mgr.library_status();
+    let done_at_pause = st_paused["tracks_done"].as_u64().unwrap_or(0);
+    let total_tracks = st_paused["tracks_total"].as_u64().unwrap_or(0);
+    assert_eq!(total_tracks, 12);
+    assert!(
+        done_at_pause < total_tracks,
+        "pause must halt before draining all tracks (done={done_at_pause}/{total_tracks})"
+    );
+
+    // Verify no further tracks are processed while paused.
+    thread::sleep(Duration::from_millis(200));
+    let st_still_paused = mgr.library_status();
+    assert_eq!(st_still_paused["state"], "paused");
+    assert_eq!(
+        st_still_paused["tracks_done"].as_u64().unwrap_or(0),
+        done_at_pause,
+        "tracks_done must not advance while paused"
+    );
+
+    // Resume and verify all 3 albums / 12 tracks complete cleanly.
+    mgr.resume_library();
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            mgr.library_status()["state"] == "idle" && db.get_sidebar_counts()["tracks"] == 12
+        }),
+        "resumed scan did not finish cleanly; status={:?}, counts={:?}",
+        mgr.library_status(),
+        db.get_sidebar_counts()
+    );
+    assert_eq!(db.get_sidebar_counts()["albums"], 3);
+    assert_eq!(db.get_sidebar_counts()["tracks"], 12);
+
+    // Incremental rescan afterwards must skip all 3 indexed albums.
+    let q_inc = mgr
+        .enqueue_root_scan(root_id, false, 2, false, false, "album", None)
+        .expect("incremental rescan after resume");
+    assert_eq!(q_inc["queued"], 0);
+    assert_eq!(q_inc["skipped"], 3);
+
+    mgr.shutdown();
+}
+
+#[test]
 fn quick_drop_scan_promote_to_library_and_post_scan_pdf() {
     let dir = TempTestDir::new("scan_mgr_qd");
     let db_path = dir.path().join("library.db");

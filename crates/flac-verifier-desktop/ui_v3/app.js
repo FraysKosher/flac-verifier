@@ -85,6 +85,7 @@ const state = {
     current_track_index: 0, current_track_total: 0,
     active_workers: 0, up_next: [],
   },
+  libraryScanStopped: false,
   updateInfo: null,
 
   // Navigation & filter state
@@ -563,7 +564,9 @@ function renderIndexerFooter() {
   } else {
     if (track) track.hidden = true;
     bar.style.width = "0%";
-    albEl.textContent = state.counts.albums ? "Library up to date" : "Ready to index";
+    albEl.textContent = state.libraryScanStopped
+      ? "Scan stopped"
+      : (state.counts.albums ? "Library up to date" : "Ready to index");
     albEl.title = "";
     if (pctEl) {
       pctEl.hidden = true;
@@ -577,7 +580,7 @@ function renderIndexerFooter() {
       ? `${state.counts.albums} album${state.counts.albums === 1 ? "" : "s"} · ${state.counts.tracks} tracks`
       : "No active scan";
     detEl.title = "";
-    btn.textContent = "Rescan";
+    btn.textContent = state.libraryScanStopped ? "Resume" : "Rescan";
     cancelBtn.hidden = true;
   }
 
@@ -3004,6 +3007,11 @@ window.__flacOnEvent = async (ev) => {
       active_workers: ev.active_workers ?? state.libraryStatus.active_workers,
       up_next: Array.isArray(ev.up_next) ? ev.up_next : state.libraryStatus.up_next,
     };
+    if (ev.event === "started" || ev.event === "resumed" || ev.event === "finished" || ev.event === "up_to_date") {
+      state.libraryScanStopped = false;
+    } else if (ev.event === "cancelled") {
+      state.libraryScanStopped = true;
+    }
     scheduleIndexerFooterRender();
 
     if (ev.event === "album_done") {
@@ -3138,7 +3146,7 @@ function openAddRootModal(folderPath) {
     pdf: Boolean(state.settings.library_pdf),
     pdf_dest_mode: state.settings.pdf_dest_mode === "custom" ? "custom" : "album",
     custom_pdf_dir: String(state.settings.custom_pdf_dir || ""),
-    no_cache: Boolean(state.settings.library_no_cache),
+    no_cache: false,
   };
   renderAddRootModal();
   $("#add-root-modal").classList.add("open");
@@ -3227,7 +3235,7 @@ function renderScanActivityModal() {
 
   const stateLabel = st.state === "scanning"
     ? "Scanning"
-    : (st.state === "pausing" ? "Pausing" : (st.state === "paused" ? "Paused" : "Idle"));
+    : (st.state === "pausing" ? "Pausing" : (st.state === "paused" ? "Paused" : (state.libraryScanStopped ? "Stopped" : "Idle")));
   $("#act-state-badge").textContent = stateLabel;
 
   const actRescan = $("#act-btn-rescan");
@@ -3239,7 +3247,7 @@ function renderScanActivityModal() {
     actRescan.textContent = "Resume";
     actStop.hidden = false;
   } else {
-    actRescan.textContent = "Rescan library";
+    actRescan.textContent = state.libraryScanStopped ? "Scan remaining" : "Rescan library";
     actStop.hidden = true;
   }
 
@@ -3270,7 +3278,7 @@ function renderScanActivityModal() {
       </div>
     </div>` : `
     <div class="act-summary-card">
-      <div class="act-album-title">${state.counts.albums ? "Library is up to date" : "No library folders indexed yet"}</div>
+      <div class="act-album-title">${state.libraryScanStopped ? "Scan stopped · completed albums saved" : (state.counts.albums ? "Library is up to date" : "No library folders indexed yet")}</div>
       <div class="settings-sub">${state.counts.albums} album${state.counts.albums === 1 ? "" : "s"} · ${state.counts.tracks} tracks · Engine ${esc(state.engineVersion)}</div>
     </div>`;
 

@@ -2534,7 +2534,8 @@ fn row_to_track_json(r: &Row<'_>, include_raw: bool) -> Result<Value, rusqlite::
 }
 
 fn file_size_mtime(path: &str) -> Option<(i64, f64)> {
-    let meta = fs::metadata(path).ok()?;
+    let fs_path = flac_verifier_core::flac_io::normalize_path_fs(Path::new(path));
+    let meta = fs::metadata(&fs_path).ok()?;
     let size = meta.len() as i64;
     let mtime = meta
         .modified()

@@ -671,7 +671,7 @@ async fn fv_add_library_folder(
                 "pdf_dest_mode": pdf_dest_mode,
                 "custom_pdf_dir": custom_pdf_dir,
                 "library_pdf": pdf,
-                "library_no_cache": no_cache,
+                "library_no_cache": false,
             }),
             Some(&state.data_dir),
         );
@@ -843,7 +843,10 @@ fn fv_rescan_library(
 ) -> Value {
     let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let workers = settings.workers as usize;
-    let no_cache = settings.library_no_cache;
+    let eff_force = force.unwrap_or(false);
+    // Incremental library rescans (`force == false`) must respect SQLite's
+    // up-to-date tracking and never silently force-rescan indexed albums.
+    let no_cache = eff_force;
     let pdf = settings.library_pdf;
     let pdf_dest_mode = settings.pdf_dest_mode.clone();
     let custom_dir_opt = if settings.custom_pdf_dir.trim().is_empty() {
@@ -851,7 +854,6 @@ fn fv_rescan_library(
     } else {
         Some(settings.custom_pdf_dir.trim())
     };
-    let eff_force = force.unwrap_or(false);
     let scan = if let Some(rid) = root_id {
         state
             .scanner
