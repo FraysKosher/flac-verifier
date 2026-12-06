@@ -5,7 +5,7 @@ tool built for the international audiophile and archival community, so contribut
 welcome as long as they keep the two things the project cares about: **honest results**
 and **documented limits**.
 
-This guide covers what you need to build, test, lint, and package the v4.0.0 Rust
+This guide covers what you need to build, test, lint, and package the v4 Rust
 workspace, and what is expected of a change before it becomes a pull request.
 
 ---
@@ -52,7 +52,7 @@ No Python runtime, `ffmpeg`, or external C DSP libraries are required to build o
 ## Running tests & linters
 
 ```bash
-# 1. Full native Rust test suite (93 tests across core, desktop, CLI)
+# 1. Full native Rust test suite (168 tests on Windows / 167 on Unix)
 cargo test --workspace --release
 
 # 2. Strict Clippy across all workspace targets (must exit 0)
@@ -62,7 +62,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 RUSTFLAGS="-C target-feature=+simd128 -D warnings" \
   cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
 
-# 4. Run Web Node & WASM integration tests (22 tests)
+# 4. Run Web Node & WASM integration tests (30 tests)
 npm --prefix web test
 ```
 
@@ -81,7 +81,7 @@ One rule keeps the architecture clean across Desktop, CLI, and Web:
 
 | Crate / Folder | Responsibility |
 |---|---|
-| `crates/flac-verifier-core` | Pure-Rust Engine `17.3`: RFC 9639 8/16/24/32-bit FLAC streaming, MD5/AccurateRip, clipping, DR, 24/32-bit algebraic lattice, AVX2+FMA FFT/STFT, filterbank/SBR/neural/Hi-Res/DSD detectors, scoring, album coherence, LPT parallel batching, `cache_rs`, pure-Rust PDF 1.4 & PNG spectrograms |
+| `crates/flac-verifier-core` | Pure-Rust Engine `17.6`: planar RFC 9639 8/16/24/32-bit FLAC streaming, MD5/AccurateRip, clipping, DR, 24/32-bit algebraic lattice, runtime AVX2 / ARM64 NEON / WASM SIMD128 FFT/STFT/DCT4, filterbank/SBR/neural/Hi-Res/DSD detectors, scoring, album coherence, work-stealing LPT parallel batching, `cache_rs`, pure-Rust PDF 1.4 & PNG spectrograms |
 | `crates/flac-verifier-cli` | Thin Multi-OS CLI (`flac-verifier-rs`) implementing `--path` NDJSON streaming, `--analyze`, `--batch`, `--pdf`, `--png`, and `--version` |
 | `crates/flac-verifier-wasm` | `cdylib` `wasm32-unknown-unknown` SIMD128 binding for in-browser analysis, album coherence, and spectrogram grids |
 | `crates/flac-verifier-desktop` | Tri-OS Tauri v2 desktop app: SQLite WAL `library_db.rs`, `.jpg`/`.webp` `covers.rs`, `scan_manager.rs`, `spectrogram_bridge.rs`, WinHTTP + SHA-256 `updater.rs`, and `ui_v3/` frontend |
@@ -90,7 +90,7 @@ One rule keeps the architecture clean across Desktop, CLI, and Web:
 
 ### Key invariants
 
-- **`ENGINE_VERSION`** in `crates/flac-verifier-core/src/lib.rs` (currently `"17.3"`) must
+- **`ENGINE_VERSION`** in `crates/flac-verifier-core/src/lib.rs` (currently `"17.6"`) must
   be bumped whenever any forensic formula, detector, or threshold changes.
 - **`flac-verifier-core`** must remain `wasm32-unknown-unknown`-clean (OS/filesystem
   modules are gated with `#[cfg(not(target_arch = "wasm32"))]`) and free of C/DSP
@@ -119,7 +119,7 @@ RUSTFLAGS="-C target-feature=+crt-static" \
 RUSTFLAGS="-C target-feature=+crt-static" \
   cargo build --release --locked -p flac-verifier-cli --target aarch64-unknown-linux-musl
 
-# WebAssembly SIMD128 release binary (~301 KB gzip)
+# WebAssembly SIMD128 release binary (~378 KB gzip)
 RUSTFLAGS="-C target-feature=+simd128" \
   cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
 ```
@@ -129,7 +129,7 @@ On Windows with Inno Setup 6 installed:
 ```powershell
 New-Item -ItemType Directory -Force -Path dist\FLAC_Verifier | Out-Null
 Copy-Item target\release\flac-verifier-desktop.exe dist\FLAC_Verifier\FLAC_Verifier.exe -Force
-ISCC.exe /DMyAppVersion=4.0.0 installer\flac_verifier.iss
+ISCC.exe /DMyAppVersion=4.2.1 installer\flac_verifier.iss
 ```
 
 ---

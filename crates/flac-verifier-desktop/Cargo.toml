@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "FLAC VERIFIER v4 desktop shell built with Tauri v2, SQLite WAL, and pure-Rust Engine 17.3"
+description = "FLAC VERIFIER v4 desktop shell built with Tauri v2, SQLite WAL, and pure-Rust Engine 17.6"
 
 [[bin]]
 name = "flac-verifier-desktop"

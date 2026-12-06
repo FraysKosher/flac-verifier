@@ -116,7 +116,7 @@ bit-depth/sample-rate container (16-in-24/32 zero-padding, dithered/gain-scaled
 |---|---|---|
 | **Windows x64** | `FLAC_Verifier_Setup_4.2.1-win64.exe` (~6 MB installer / ~15 MB single binary, per-user Inno Setup 6), `FLAC_Verifier_4.2.1-win64-portable.zip`, `flac-verifier-cli-4.2.1-x86_64-pc-windows-msvc.zip` | **Primary tested platform.** Built-in 1-click **automatic WinHTTP + SHA-256 updates** against `latest.json` (with *Offline mode* toggle). |
 | **macOS Universal** (Apple Silicon + Intel) | `FLAC_Verifier_4.2.1-macos-universal.dmg`, `flac-verifier-cli-4.2.1-{aarch64,x86_64}-apple-darwin.tar.gz` | **CI-built, unsigned, community-tested.** Manual updates via GitHub Releases (no automatic Windows updater). |
-| **Linux (`x86_64` & `aarch64`)** | `FLAC_Verifier_4.2.1-x86_64-linux.AppImage`, `FLAC_Verifier_4.2.1-x86_64-linux.deb`, `flac-verifier-cli-4.2.1-x86_64-unknown-linux-gnu.tar.gz`, static `flac-verifier-cli-<ver>-{x86_64,aarch64}-unknown-linux-musl.tar.gz` | **CI-built, unsigned, community-tested.** Desktop is `x86_64`; static `musl` CLIs run on `x86_64` and `aarch64` (Docker Debian/Alpine, NAS, Raspberry Pi). Manual updates via GitHub Releases, or AUR updates with [`flac-verifier-bin`](https://aur.archlinux.org/packages/flac-verifier-bin) on Arch Linux. |
+| **Linux (`x86_64` & `aarch64`)** | `FLAC_Verifier_4.2.1-x86_64.AppImage`, `FLAC_Verifier_4.2.1-x86_64-linux.deb`, `flac-verifier-cli-4.2.1-x86_64-unknown-linux-gnu.tar.gz`, static `flac-verifier-cli-<ver>-{x86_64,aarch64}-unknown-linux-musl.tar.gz` | **CI-built, unsigned, community-tested.** Desktop is `x86_64`; static `musl` CLIs run on `x86_64` and `aarch64` (Docker Debian/Alpine, NAS, Raspberry Pi). Manual updates via GitHub Releases, or AUR updates with [`flac-verifier-bin`](https://aur.archlinux.org/packages/flac-verifier-bin) on Arch Linux. |
 | **Web (Browser)** | [frayskosher.github.io/flac-verifier/](https://frayskosher.github.io/flac-verifier/) (`FLAC_Verifier_4.2.1-web-wasm.tar.gz`) | **100% local Rust/WASM SIMD128** (~378 KB gzip, zero uploads). Modern Chrome, Edge, Firefox, or Safari with SIMD128. |
 
 ### Windows (Installer or Portable ZIP)
@@ -155,7 +155,7 @@ bit-depth/sample-rate container (16-in-24/32 zero-padding, dithered/gain-scaled
 
 ### Linux (CI-built, unsigned, community-tested)
 
-- **Desktop AppImage (`x86_64`):** `chmod +x FLAC_Verifier_<ver>-x86_64-linux.AppImage && ./FLAC_Verifier_<ver>-x86_64-linux.AppImage`
+- **Desktop AppImage (`x86_64`):** `chmod +x FLAC_Verifier_<ver>-x86_64.AppImage && ./FLAC_Verifier_<ver>-x86_64.AppImage`
 - **Desktop Debian / Ubuntu (`.deb`, `x86_64`):** `sudo apt install ./FLAC_Verifier_<ver>-x86_64-linux.deb`
 - **Arch Linux (AUR, `x86_64`):** [`flac-verifier-bin`](https://aur.archlinux.org/packages/flac-verifier-bin) installs the desktop app and the CLI from the release assets: `yay -S flac-verifier-bin`
 - **Standalone CLI (`x86_64` glibc):** `flac-verifier-cli-<ver>-x86_64-unknown-linux-gnu.tar.gz`
