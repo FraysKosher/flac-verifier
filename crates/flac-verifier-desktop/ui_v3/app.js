@@ -166,6 +166,13 @@ let cmdSearchSeq = 0;
 let specPrefetchTimer = null;
 let virtualBound = null;
 let dragDepth = 0;
+let footerRafId = null;
+let libRefreshRafId = null;
+let libRefreshInFlight = false;
+let libRefreshNeedsFollowup = false;
+let libTerminalEvent = null;
+let dropRafId = null;
+let dropResultsDirty = false;
 
 function api() {
   return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
@@ -2912,6 +2919,71 @@ function normalizeQuickDropResult(ev, albumFolder, albumIndex = 0) {
   };
 }
 
+function scheduleIndexerFooterRender() {
+  if (footerRafId != null) return;
+  footerRafId = requestAnimationFrame(() => {
+    footerRafId = null;
+    renderIndexerFooter();
+  });
+}
+
+function scheduleLibraryViewRefresh(terminalEvent = null) {
+  if (terminalEvent) {
+    libTerminalEvent = terminalEvent;
+  }
+  if (libRefreshRafId != null) return;
+  libRefreshRafId = requestAnimationFrame(() => {
+    libRefreshRafId = null;
+    flushLibraryViewRefresh();
+  });
+}
+
+async function flushLibraryViewRefresh() {
+  if (libRefreshInFlight) {
+    libRefreshNeedsFollowup = true;
+    return;
+  }
+  libRefreshInFlight = true;
+  const terminal = libTerminalEvent;
+  libTerminalEvent = null;
+  try {
+    await refreshOverview();
+    await refreshCurrentView();
+    if (terminal) {
+      showToast(
+        terminal === "cancelled"
+          ? "Library scan cancelled · completed albums saved"
+          : "Library scan complete"
+      );
+    }
+  } finally {
+    libRefreshInFlight = false;
+    if (libRefreshNeedsFollowup || libTerminalEvent) {
+      libRefreshNeedsFollowup = false;
+      scheduleLibraryViewRefresh();
+    }
+  }
+}
+
+function sortDropResultsInPlace() {
+  if (!dropResultsDirty) return;
+  dropResultsDirty = false;
+  state.dropResults.sort((a, b) =>
+    (a._albumIndex - b._albumIndex) ||
+    (a._origIndex - b._origIndex) ||
+    String(a.filename || "").localeCompare(String(b.filename || ""), undefined, { numeric: true, sensitivity: "base" })
+  );
+}
+
+function scheduleQuickDropRender() {
+  if (dropRafId != null) return;
+  dropRafId = requestAnimationFrame(() => {
+    dropRafId = null;
+    sortDropResultsInPlace();
+    if (state.view === "drop") renderQuickDrop();
+  });
+}
+
 window.__flacOnEvent = async (ev) => {
   if (!ev || typeof ev !== "object") return;
   if (ev.lane === "library") {
@@ -2932,34 +3004,28 @@ window.__flacOnEvent = async (ev) => {
       active_workers: ev.active_workers ?? state.libraryStatus.active_workers,
       up_next: Array.isArray(ev.up_next) ? ev.up_next : state.libraryStatus.up_next,
     };
-    renderIndexerFooter();
+    scheduleIndexerFooterRender();
 
     if (ev.event === "album_done") {
-      await refreshOverview();
-      await refreshCurrentView();
+      scheduleLibraryViewRefresh();
     } else if (ev.event === "finished" || ev.event === "cancelled") {
-      await refreshOverview();
-      await refreshCurrentView();
-      showToast(
-        ev.event === "cancelled"
-          ? "Library scan cancelled · completed albums saved"
-          : "Library scan complete"
-      );
+      scheduleLibraryViewRefresh(ev.event);
     } else if (ev.event === "up_to_date") {
       showToast("All albums in folder are already up to date");
     }
   } else if (ev.lane === "quick_drop") {
     if (ev.event === "track_result" && ev.result) {
       state.dropResults.push(normalizeQuickDropResult(ev.result, ev.album_folder, ev.album_index));
-      state.dropResults.sort((a, b) =>
-        (a._albumIndex - b._albumIndex) ||
-        (a._origIndex - b._origIndex) ||
-        String(a.filename || "").localeCompare(String(b.filename || ""), undefined, { numeric: true, sensitivity: "base" })
-      );
-      if (state.view === "drop") renderQuickDrop();
+      dropResultsDirty = true;
+      scheduleQuickDropRender();
     } else if (ev.event === "pdf_report" && ev.ruta) {
       state.dropPdfs.push(ev.ruta);
     } else if (ev.event === "finished" || ev.event === "cancelled" || ev.event === "error") {
+      if (dropRafId != null) {
+        cancelAnimationFrame(dropRafId);
+        dropRafId = null;
+      }
+      sortDropResultsInPlace();
       state.dropRunning = false;
       if (api()) {
         const boot = await api().bootstrap();

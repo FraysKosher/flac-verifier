@@ -15,7 +15,7 @@ use flac_verifier_core::bits::round_half_even;
 use flac_verifier_core::cache::sha256_bytes;
 use flac_verifier_core::flac_io::{hex_lower, normalize_path_fs};
 use flac_verifier_core::spectrogram::{
-    compute_spectrogram_grid_file, DEFAULT_GRID_HEIGHT, DEFAULT_GRID_WIDTH,
+    compute_spectrogram_grid_file, SpectrogramGrid, DEFAULT_GRID_HEIGHT, DEFAULT_GRID_WIDTH,
 };
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -585,6 +585,101 @@ pub fn extract_forensic_markers(result: Option<&Value>) -> Vec<Value> {
     markers
 }
 
+/// Computes the deterministic `.specz` v2 cache path for `file_path` at `(width, height)`
+/// using the file's current byte length and modification timestamp.
+pub fn specz_cache_path_for_file(
+    file_path: &str,
+    cache_dir: Option<&str>,
+    width: usize,
+    height: usize,
+) -> Option<PathBuf> {
+    let norm = normalize_path(file_path);
+    if norm.is_empty() {
+        return None;
+    }
+    let fs_path = normalize_path_fs(Path::new(&norm));
+    let meta = fs::metadata(&fs_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let root = match cache_dir {
+        Some(d) if !d.trim().is_empty() => normalize_path(d),
+        _ => default_specs_dir(None),
+    };
+    let sz = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = grid_cache_key(&norm, sz, mtime_ns, width, height);
+    Some(PathBuf::from(&root).join(format!("{key}.specz")))
+}
+
+/// Writes an already-computed `SpectrogramGrid` directly to the `.specz` disk cache
+/// (no FLAC re-open or re-decode). Returns the normalized `.specz` path on success.
+pub fn persist_spectrogram_grid_to_cache(
+    file_path: &str,
+    grid: &SpectrogramGrid,
+    cache_dir: Option<&str>,
+    overwrite: bool,
+) -> Option<String> {
+    let cand = specz_cache_path_for_file(file_path, cache_dir, grid.width, grid.height)?;
+    if !overwrite && read_cached_grid(&cand, Some(grid.width), Some(grid.height), false).is_some() {
+        return Some(normalize_path(&cand.to_string_lossy()));
+    }
+    if write_cached_grid(
+        &cand,
+        grid.width,
+        grid.height,
+        grid.sample_rate,
+        grid.duration_s,
+        grid.min_db,
+        grid.max_db,
+        &grid.grid_bytes,
+    ) {
+        Some(normalize_path(&cand.to_string_lossy()))
+    } else {
+        None
+    }
+}
+
+/// Checks `.specz` disk cache (online or offline hint) without decoding the FLAC file.
+#[allow(clippy::too_many_arguments)]
+pub fn try_get_cached_grid(
+    file_path: &str,
+    cache_dir: Option<&str>,
+    cached_spec_path: Option<&str>,
+    file_size: Option<i64>,
+    file_mtime: Option<f64>,
+) -> Option<CachedGrid> {
+    let width = DEFAULT_GRID_WIDTH;
+    let height = DEFAULT_GRID_HEIGHT;
+    let norm = normalize_path(file_path);
+    if norm.is_empty() {
+        return None;
+    }
+    let root = match cache_dir {
+        Some(d) if !d.trim().is_empty() => normalize_path(d),
+        _ => default_specs_dir(None),
+    };
+    let fs_path = normalize_path_fs(Path::new(&norm));
+    if !fs_path.is_file() {
+        return resolve_offline_cached_grid(
+            &norm,
+            &root,
+            width,
+            height,
+            cached_spec_path,
+            file_size,
+            file_mtime,
+        );
+    }
+    let cand = specz_cache_path_for_file(&norm, Some(&root), width, height)?;
+    read_cached_grid(&cand, Some(width), Some(height), false)
+}
+
 /// Computes or loads a cached `720x320` spectrogram grid without base64 overhead.
 #[allow(clippy::too_many_arguments)]
 pub fn get_interactive_spectrogram(
@@ -778,6 +873,46 @@ mod tests {
         let packed = pack_binary_response(&json!({"ok": true, "width": 720}), Some(&grid));
         let meta_len = u32::from_le_bytes(packed[0..4].try_into().unwrap()) as usize;
         assert_eq!(&packed[4 + meta_len..], grid.as_slice());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_and_try_get_cached_grid_roundtrip() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("test_specz_persist");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fake_flac = dir.join("track01.flac");
+        fs::write(&fake_flac, b"fLaCmockdata").unwrap();
+        let specs_dir = dir.join("specs");
+
+        let grid = SpectrogramGrid {
+            width: DEFAULT_GRID_WIDTH,
+            height: DEFAULT_GRID_HEIGHT,
+            sample_rate: 96000,
+            nyquist_hz: 48000.0,
+            duration_s: 123.456,
+            min_db: -130.0,
+            max_db: 0.0,
+            grid_bytes: vec![42u8; DEFAULT_GRID_WIDTH * DEFAULT_GRID_HEIGHT],
+        };
+        let flac_s = fake_flac.to_string_lossy().into_owned();
+        let specs_s = specs_dir.to_string_lossy().into_owned();
+        let saved = persist_spectrogram_grid_to_cache(&flac_s, &grid, Some(&specs_s), false)
+            .expect("persist grid");
+        assert!(Path::new(&saved).is_file());
+
+        let hit = try_get_cached_grid(&flac_s, Some(&specs_s), None, None, None)
+            .expect("cached grid hit");
+        assert_eq!(hit.sample_rate, 96000);
+        assert_eq!(hit.duration_s, 123.456);
+        assert_eq!(hit.grid_bytes, grid.grid_bytes);
 
         let _ = fs::remove_dir_all(&dir);
     }

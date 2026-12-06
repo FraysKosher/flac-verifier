@@ -24,6 +24,8 @@ const MAGMA_STOPS = [
   [1.00, [252, 238, 176]],
 ];
 const MAGMA_LUT = new Uint8Array(256 * 3);
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
+const MAGMA_LUT_U32 = new Uint32Array(256);
 for (let i = 0; i < 256; i++) {
   const v = i / 255;
   let rgb = [252, 238, 176];
@@ -43,8 +45,10 @@ for (let i = 0; i < 256; i++) {
   MAGMA_LUT[i * 3] = rgb[0];
   MAGMA_LUT[i * 3 + 1] = rgb[1];
   MAGMA_LUT[i * 3 + 2] = rgb[2];
+  MAGMA_LUT_U32[i] = (0xff << 24) | (rgb[2] << 16) | (rgb[1] << 8) | rgb[0];
 }
 
+let cachedSpecImg = null;
 function renderSpectrogramCanvas(spec) {
   const w = spec.width;
   const h = spec.height;
@@ -56,22 +60,35 @@ function renderSpectrogramCanvas(spec) {
   canvas.setAttribute('aria-label', 'Spectrogram');
   const ctx = canvas.getContext('2d');
   if (ctx && bytes.length >= w * h) {
-    const img = ctx.createImageData(w, h);
-    const dst = img.data;
+    if (!cachedSpecImg || cachedSpecImg.width !== w || cachedSpecImg.height !== h) {
+      cachedSpecImg = ctx.createImageData(w, h);
+    }
+    const dst = cachedSpecImg.data;
     // Grid row 0 is DC (bottom), row h-1 is Nyquist (top) -> flip vertically for standard spectrogram view.
-    for (let y = 0; y < h; y++) {
-      const srcRow = (h - 1 - y) * w;
-      const dstRow = y * w * 4;
-      for (let x = 0; x < w; x++) {
-        const lut = bytes[srcRow + x] * 3;
-        const p = dstRow + x * 4;
-        dst[p] = MAGMA_LUT[lut];
-        dst[p + 1] = MAGMA_LUT[lut + 1];
-        dst[p + 2] = MAGMA_LUT[lut + 2];
-        dst[p + 3] = 255;
+    if (IS_LITTLE_ENDIAN && (dst.byteOffset & 3) === 0) {
+      const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, w * h);
+      for (let y = 0; y < h; y++) {
+        const srcRow = (h - 1 - y) * w;
+        const dstRow = y * w;
+        for (let x = 0; x < w; x++) {
+          dst32[dstRow + x] = MAGMA_LUT_U32[bytes[srcRow + x]];
+        }
+      }
+    } else {
+      for (let y = 0; y < h; y++) {
+        const srcRow = (h - 1 - y) * w;
+        const dstRow = y * w * 4;
+        for (let x = 0; x < w; x++) {
+          const lut = bytes[srcRow + x] * 3;
+          const p = dstRow + x * 4;
+          dst[p] = MAGMA_LUT[lut];
+          dst[p + 1] = MAGMA_LUT[lut + 1];
+          dst[p + 2] = MAGMA_LUT[lut + 2];
+          dst[p + 3] = 255;
+        }
       }
     }
-    ctx.putImageData(img, 0, 0);
+    ctx.putImageData(cachedSpecImg, 0, 0);
   }
   return canvas;
 }
@@ -156,6 +173,8 @@ async function analyze() {
   try { cache ??= openCache(); } catch { cache = null; }
   state.rows = new Map(); state.warnings = new Map(); state.selected = null;
   state.done = 0; state.total = 0;
+  rowsDirty = true;
+  orderedRows = [];
   $('start').hidden = true; $('results').hidden = false; $('inspector').hidden = true;
   setStatus('Loading engine…');
   const mode = $('mode').value;
@@ -167,7 +186,7 @@ async function analyze() {
     onEvent: handleEvent,
     base: '.',
   });
-  renderTable();
+  flushRenderTable();
   scheduler.run(state.albums, { mode, seconds, ignoreCache: $('ignore-cache').checked });
 }
 
@@ -178,18 +197,31 @@ function handleEvent(ev) {
     state.done += 1;
     const old = state.rows.get(ev.relPath);
     if (old?.url) URL.revokeObjectURL(old.url);
-    state.rows.set(ev.relPath, {
+    const row = {
       album: ev.album, relPath: ev.relPath, result: ev.result,
       url: ev.png ? URL.createObjectURL(new Blob([ev.png], { type: 'image/png' })) : null,
       spec: ev.spec || null,
       coherenceFailed: Boolean(ev.coherence_failed),
-    });
-    renderTable(); renderControls();
+      _sortName: ev.result.archivo || ev.relPath.slice(ev.relPath.lastIndexOf('/') + 1),
+      _tr: null,
+      _trMulti: null,
+    };
+    state.rows.set(ev.relPath, row);
+    rowsDirty = true;
+    scheduleRenderTable();
+    scheduleRenderControls();
     if (state.selected === ev.relPath) renderInspector();
   } else if (ev.type === 'album-warning') {
     state.warnings.set(ev.album, ev.message); renderWarnings();
-  } else if (ev.type === 'done') { setStatus('Idle'); }
-  else if (ev.type === 'fatal') { scheduler.stop(); setStatus('Idle'); showFatal(ev.message); }
+  } else if (ev.type === 'done') {
+    flushRenderTable();
+    setStatus('Idle');
+  } else if (ev.type === 'fatal') {
+    scheduler.stop();
+    flushRenderTable();
+    setStatus('Idle');
+    showFatal(ev.message);
+  }
 }
 
 function showFatal(message) {
@@ -206,10 +238,65 @@ function renderWarnings() {
   }
 }
 
-const rowFile = (r) => r.result.archivo || r.relPath.slice(r.relPath.lastIndexOf('/') + 1);
+const rowFile = (r) => r._sortName || r.result.archivo || r.relPath.slice(r.relPath.lastIndexOf('/') + 1);
 const naturalCmp = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
-const multiAlbum = () => new Set([...state.rows.values()].map((r) => r.album)).size > 1
-  || state.albums.length > 1;
+const multiAlbum = () => {
+  if (state.albums.length > 1) return true;
+  let first = null;
+  for (const r of state.rows.values()) {
+    if (first === null) first = r.album;
+    else if (r.album !== first) return true;
+  }
+  return false;
+};
+
+const hasRaf = typeof globalThis.requestAnimationFrame === 'function';
+const scheduleFrame = hasRaf ? (cb) => globalThis.requestAnimationFrame(cb) : (cb) => setTimeout(cb, 16);
+const cancelFrame = hasRaf ? (id) => globalThis.cancelAnimationFrame(id) : (id) => clearTimeout(id);
+
+let tableFrameId = null;
+let controlsFrameId = null;
+let rowsDirty = true;
+let orderedRows = [];
+let lastHeadMulti = null;
+let filterBtns = null;
+
+function scheduleRenderControls() {
+  if (controlsFrameId !== null) return;
+  controlsFrameId = scheduleFrame(() => {
+    controlsFrameId = null;
+    renderControls();
+  });
+}
+
+function scheduleRenderTable() {
+  if (tableFrameId !== null) return;
+  tableFrameId = scheduleFrame(() => {
+    tableFrameId = null;
+    renderTable();
+  });
+}
+
+function flushRenderTable() {
+  if (tableFrameId !== null) {
+    cancelFrame(tableFrameId);
+    tableFrameId = null;
+  }
+  if (controlsFrameId !== null) {
+    cancelFrame(controlsFrameId);
+    controlsFrameId = null;
+  }
+  renderTable();
+}
+
+function selectRow(relPath) {
+  const prev = state.selected ? state.rows.get(state.selected) : null;
+  if (prev?._tr) prev._tr.className = '';
+  state.selected = relPath;
+  const next = state.rows.get(relPath);
+  if (next?._tr) next._tr.className = 'selected';
+  renderInspector();
+}
 
 function chip(tone, text) {
   const s = document.createElement('span');
@@ -217,51 +304,94 @@ function chip(tone, text) {
 }
 
 function renderFilters() {
-  const bar = $('filters'); bar.replaceChildren();
-  const all = [...state.rows.values()].map((r) => r.result);
-  for (const [key, title, tone] of FILTERS) {
-    const b = document.createElement('button');
-    b.textContent = `${title} (${all.filter((e) => matchesFilter(e, key)).length})`;
-    if (key === state.filter) { b.classList.add('active', tone === 'accent' ? 'primary' : `tone-${tone}`); }
-    b.onclick = () => { state.filter = key; renderTable(); };
-    bar.append(b);
+  const bar = $('filters');
+  const counts = [0, 0, 0, 0];
+  for (const r of state.rows.values()) {
+    const e = r.result;
+    counts[0] += 1;
+    if (matchesFilter(e, 'flagged')) counts[1] += 1;
+    if (matchesFilter(e, 'suspicious')) counts[2] += 1;
+    if (matchesFilter(e, 'errors')) counts[3] += 1;
+  }
+  if (!filterBtns || bar.children.length !== FILTERS.length) {
+    bar.replaceChildren();
+    filterBtns = FILTERS.map(([key, title, tone], idx) => {
+      const b = document.createElement('button');
+      b.onclick = () => { state.filter = key; flushRenderTable(); };
+      bar.append(b);
+      return { b, key, title, tone, idx };
+    });
+  }
+  for (const item of filterBtns) {
+    const { b, key, title, tone, idx } = item;
+    b.textContent = `${title} (${counts[idx]})`;
+    b.className = key === state.filter
+      ? `active ${tone === 'accent' ? 'primary' : `tone-${tone}`}`
+      : '';
   }
 }
 
-function renderTable() {
-  renderFilters();
-  const multi = multiAlbum();
-  const head = $('head'); head.replaceChildren();
+function renderHead(multi) {
+  if (lastHeadMulti === multi) return;
+  lastHeadMulti = multi;
+  const head = $('head');
+  head.replaceChildren();
   const cols = [...(multi ? ['Album'] : []), 'Track', 'Verdict', 'Score', 'Issues'];
   for (const c of cols) {
     const th = document.createElement('th'); th.textContent = c;
     if (c === 'Score' || c === 'Issues') th.className = 'num';
     head.append(th);
   }
-  const body = $('rows'); body.replaceChildren();
-  let shown = 0;
-  const ordered = [...state.rows.values()].sort(
-    (a, b) => naturalCmp(a.album, b.album) || naturalCmp(rowFile(a), rowFile(b)) || naturalCmp(a.relPath, b.relPath),
-  );
-  for (const r of ordered) {
-    const e = r.result;
-    if (!matchesFilter(e, state.filter)) continue;
-    shown += 1;
-    const tr = document.createElement('tr');
-    if (r.relPath === state.selected) tr.className = 'selected';
-    const cell = (content, cls) => {
-      const td = document.createElement('td'); if (cls) td.className = cls;
-      td.append(content); tr.append(td);
-    };
-    if (multi) cell(r.album.split('/').pop());
-    cell(rowFile(r));
-    const vd = verdictDisplay(e);
-    cell(chip(vd.tone, vd.label));
-    cell(scoreText(e), 'num');
-    cell(issueCountText(e), 'num');
-    tr.onclick = () => { state.selected = r.relPath; renderTable(); renderInspector(); };
-    body.append(tr);
+}
+
+function getRowElement(r, multi) {
+  if (r._tr && r._trMulti === multi) {
+    const wantCls = r.relPath === state.selected ? 'selected' : '';
+    if (r._tr.className !== wantCls) r._tr.className = wantCls;
+    return r._tr;
   }
+  const e = r.result;
+  const tr = document.createElement('tr');
+  if (r.relPath === state.selected) tr.className = 'selected';
+  const cell = (content, cls) => {
+    const td = document.createElement('td'); if (cls) td.className = cls;
+    td.append(content); tr.append(td);
+  };
+  if (multi) cell(r.album.split('/').pop());
+  cell(rowFile(r));
+  const vd = verdictDisplay(e);
+  cell(chip(vd.tone, vd.label));
+  cell(scoreText(e), 'num');
+  cell(issueCountText(e), 'num');
+  tr.onclick = () => selectRow(r.relPath);
+  r._tr = tr;
+  r._trMulti = multi;
+  return tr;
+}
+
+function renderTable() {
+  renderFilters();
+  const multi = multiAlbum();
+  renderHead(multi);
+  if (rowsDirty) {
+    orderedRows = [...state.rows.values()].sort(
+      (a, b) => naturalCmp(a.album, b.album) || naturalCmp(rowFile(a), rowFile(b)) || naturalCmp(a.relPath, b.relPath),
+    );
+    rowsDirty = false;
+  }
+  const body = $('rows');
+  const hasFrag = typeof document.createDocumentFragment === 'function';
+  const frag = hasFrag ? document.createDocumentFragment() : [];
+  let shown = 0;
+  for (const r of orderedRows) {
+    if (!matchesFilter(r.result, state.filter)) continue;
+    shown += 1;
+    const tr = getRowElement(r, multi);
+    if (hasFrag) frag.append(tr);
+    else frag.push(tr);
+  }
+  if (hasFrag) body.replaceChildren(frag);
+  else body.replaceChildren(...frag);
   $('empty').hidden = shown > 0;
   const hasRows = state.rows.size > 0;
   if ($('save-album-diag')) $('save-album-diag').disabled = !hasRows;
@@ -514,7 +644,7 @@ function wire() {
   $('theme').onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
   $('mode').onchange = () => { $('seconds-row').hidden = $('mode').value !== 'seconds'; };
   $('analyze').onclick = analyze;
-  $('stop').onclick = () => { scheduler?.stop(); setStatus('Stopped'); };
+  $('stop').onclick = () => { scheduler?.stop(); flushRenderTable(); setStatus('Stopped'); };
   $('browse-folder').onclick = () => $('folder-input').click();
   $('browse-files').onclick = () => $('files-input').click();
   if ($('save-album-diag')) {
@@ -575,7 +705,7 @@ function wire() {
       showError(`Could not read the dropped items: ${err.message}. Try Browse folder.`);
     }
   });
-  setupWorkers(); renderControls(); renderTable();
+  setupWorkers(); renderControls(); flushRenderTable();
   if (!SIMD_SUPPORTED) {
     showError(SIMD_UNSUPPORTED_MESSAGE);
   }

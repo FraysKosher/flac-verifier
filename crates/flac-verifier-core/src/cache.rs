@@ -9,13 +9,14 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use serde_json::{json, Map, Value};
+use serde::Serialize;
+use serde_json::{json, Value};
 
 use crate::flac_io::{hex_lower, normalize_path_fs, retry_io};
 use crate::spectral::SpectralMode;
@@ -325,9 +326,8 @@ pub fn cache_path(audio_path: &Path, mode: SpectralMode, seconds: Option<f64>) -
         .join(format!("{fname}.{key}.json"))
 }
 
-fn file_identity(path: &Path, md5_hex: Option<&str>) -> Option<Value> {
-    let norm = normalize_path_fs(path);
-    let meta = retry_io(|| fs::metadata(&norm)).ok()?;
+#[inline]
+fn extract_size_mtime(meta: &fs::Metadata) -> (u64, u64) {
     let size = meta.len();
     let mtime_ns = meta
         .modified()
@@ -335,30 +335,186 @@ fn file_identity(path: &Path, md5_hex: Option<&str>) -> Option<Value> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    Some(json!({
-        "tamano": size,
-        "mtime_ns": mtime_ns,
-        "md5_hex": md5_hex,
-    }))
+    (size, mtime_ns)
 }
 
-fn analysis_key(mode: SpectralMode, seconds: Option<f64>) -> Value {
-    let sec_val = match seconds {
+#[inline]
+fn normalized_seconds_value(seconds: Option<f64>) -> Option<SecondsKey> {
+    match seconds {
         Some(s) if s > 0.0 => {
             if (s - s.round()).abs() < 1e-9 {
-                json!(s.round() as i64)
+                Some(SecondsKey::Int(s.round() as i64))
             } else {
-                json!(s)
+                Some(SecondsKey::Float(s))
             }
         }
-        _ => Value::Null,
+        _ => None,
+    }
+}
+
+#[derive(Copy, Clone)]
+enum SecondsKey {
+    Int(i64),
+    Float(f64),
+}
+
+impl Serialize for SecondsKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            SecondsKey::Int(i) => serializer.serialize_i64(i),
+            SecondsKey::Float(f) => serializer.serialize_f64(f),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CacheIdentity<'a> {
+    tamano: u64,
+    mtime_ns: u64,
+    md5_hex: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct CacheClave<'a> {
+    motor: &'static str,
+    esquema: &'static str,
+    modo: &'a str,
+    seconds: Option<SecondsKey>,
+}
+
+#[derive(Serialize)]
+struct CacheWriteEnvelope<'a> {
+    identidad: CacheIdentity<'a>,
+    clave: CacheClave<'a>,
+    render: String,
+    resultado: &'a Value,
+}
+
+#[inline]
+fn matches_identity(
+    ident_val: Option<&Value>,
+    size: u64,
+    mtime_ns: u64,
+    md5_hex: Option<&str>,
+) -> bool {
+    let Some(obj) = ident_val.and_then(|v| v.as_object()) else {
+        return false;
     };
-    json!({
-        "motor": ENGINE_VERSION,
-        "esquema": CACHE_SCHEMA_VERSION,
-        "modo": mode_name(mode),
-        "seconds": sec_val,
-    })
+    if obj.len() != 3 {
+        return false;
+    }
+    if obj.get("tamano").and_then(|v| v.as_u64()) != Some(size) {
+        return false;
+    }
+    if obj.get("mtime_ns").and_then(|v| v.as_u64()) != Some(mtime_ns) {
+        return false;
+    }
+    match (obj.get("md5_hex"), md5_hex) {
+        (Some(Value::Null), None) => true,
+        (Some(Value::String(s)), Some(expected)) => s == expected,
+        _ => false,
+    }
+}
+
+#[inline]
+fn matches_clave(clave_val: Option<&Value>, mode: SpectralMode, seconds: Option<f64>) -> bool {
+    let Some(obj) = clave_val.and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if obj.len() != 4 {
+        return false;
+    }
+    if obj.get("motor").and_then(|v| v.as_str()) != Some(ENGINE_VERSION) {
+        return false;
+    }
+    if obj.get("esquema").and_then(|v| v.as_str()) != Some(CACHE_SCHEMA_VERSION) {
+        return false;
+    }
+    if obj.get("modo").and_then(|v| v.as_str()) != Some(mode_name(mode)) {
+        return false;
+    }
+    match (obj.get("seconds"), normalized_seconds_value(seconds)) {
+        (Some(Value::Null), None) => true,
+        (Some(v), Some(SecondsKey::Int(i))) => v.as_i64() == Some(i),
+        (Some(v), Some(SecondsKey::Float(f))) => v.as_f64() == Some(f),
+        _ => false,
+    }
+}
+
+/// Looks up a valid cached result reusing pre-computed cache path and file metadata when available.
+pub(crate) fn read_cache_with_meta(
+    path: &Path,
+    cpath_opt: Option<&Path>,
+    meta_opt: Option<&fs::Metadata>,
+    md5_hex: Option<&str>,
+    mode: SpectralMode,
+    seconds: Option<f64>,
+) -> Option<Value> {
+    let owned_cpath;
+    let cpath = match cpath_opt {
+        Some(p) => p,
+        None => {
+            owned_cpath = normalize_path_fs(&cache_path(path, mode, seconds));
+            &owned_cpath
+        }
+    };
+    let raw = fs::read(cpath).ok()?;
+    let mut entry: Value = serde_json::from_slice(&raw).ok()?;
+    let obj = entry.as_object_mut()?;
+
+    let owned_meta;
+    let meta = match meta_opt {
+        Some(m) => m,
+        None => {
+            let norm = normalize_path_fs(path);
+            owned_meta = retry_io(|| fs::metadata(&norm)).ok()?;
+            &owned_meta
+        }
+    };
+    let (size, mtime_ns) = extract_size_mtime(meta);
+
+    if !matches_identity(obj.get("identidad"), size, mtime_ns, md5_hex) {
+        return None;
+    }
+    if !matches_clave(obj.get("clave"), mode, seconds) {
+        return None;
+    }
+
+    let mut res_val = obj.remove("resultado")?;
+    let res = res_val.as_object_mut()?;
+    {
+        let esp = res.get("esp")?.as_object()?;
+        let _ = esp;
+        for nested in ["clip", "bdi", "md5", "meta"] {
+            if let Some(v) = res.get(nested) {
+                if !v.is_null() && !v.is_object() {
+                    return None;
+                }
+            }
+        }
+        for list_k in ["problemas", "notes"] {
+            if let Some(v) = res.get(list_k) {
+                if !v.is_array() {
+                    return None;
+                }
+            }
+        }
+    }
+
+    res.insert("ruta".into(), json!(path.to_string_lossy().into_owned()));
+    res.insert(
+        "archivo".into(),
+        json!(path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()),
+    );
+    res.insert("desde_cache".into(), json!(true));
+    if let Some(Value::Object(esp_mut)) = res.get_mut("esp") {
+        esp_mut.insert("espectrograma".into(), Value::Null);
+        esp_mut.remove("espectrograma_error");
+    }
+    Some(res_val)
 }
 
 /// Looks up a valid cached result for `(path, md5_hex, mode, seconds)`.
@@ -368,51 +524,7 @@ pub fn read_cache(
     mode: SpectralMode,
     seconds: Option<f64>,
 ) -> Option<Value> {
-    let cpath = normalize_path_fs(&cache_path(path, mode, seconds));
-    let raw = fs::read_to_string(&cpath).ok()?;
-    let entry: Value = serde_json::from_str(&raw).ok()?;
-    let obj = entry.as_object()?;
-
-    let expected_ident = file_identity(path, md5_hex)?;
-    if obj.get("identidad") != Some(&expected_ident) {
-        return None;
-    }
-    if obj.get("clave") != Some(&analysis_key(mode, seconds)) {
-        return None;
-    }
-
-    let res = obj.get("resultado")?.as_object()?;
-    let esp = res.get("esp")?.as_object()?;
-    for nested in ["clip", "bdi", "md5", "meta"] {
-        if let Some(v) = res.get(nested) {
-            if !v.is_null() && !v.is_object() {
-                return None;
-            }
-        }
-    }
-    for list_k in ["problemas", "notes"] {
-        if let Some(v) = res.get(list_k) {
-            if !v.is_array() {
-                return None;
-            }
-        }
-    }
-
-    let mut fresh: Map<String, Value> = res.clone();
-    fresh.insert("ruta".into(), json!(path.to_string_lossy().into_owned()));
-    fresh.insert(
-        "archivo".into(),
-        json!(path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default()),
-    );
-    fresh.insert("desde_cache".into(), json!(true));
-    let mut fresh_esp = esp.clone();
-    fresh_esp.insert("espectrograma".into(), Value::Null);
-    fresh_esp.remove("espectrograma_error");
-    fresh.insert("esp".into(), Value::Object(fresh_esp));
-    Some(Value::Object(fresh))
+    read_cache_with_meta(path, None, None, md5_hex, mode, seconds)
 }
 
 fn replace_with_retries(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -437,6 +549,85 @@ fn replace_with_retries(src: &Path, dst: &Path) -> std::io::Result<()> {
     unreachable!()
 }
 
+/// Atomically writes one track result to the cache reusing pre-computed cache path and metadata.
+pub(crate) fn write_cache_with_meta(
+    path: &Path,
+    cpath_opt: Option<&Path>,
+    meta_opt: Option<&fs::Metadata>,
+    md5_hex: Option<&str>,
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    result: &Value,
+) {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let owned_meta;
+    let meta = match meta_opt {
+        Some(m) => m,
+        None => {
+            let norm = normalize_path_fs(path);
+            let Ok(m) = retry_io(|| fs::metadata(&norm)) else {
+                return;
+            };
+            owned_meta = m;
+            &owned_meta
+        }
+    };
+    let (size, mtime_ns) = extract_size_mtime(meta);
+
+    let owned_dst;
+    let dst = match cpath_opt {
+        Some(p) => p,
+        None => {
+            owned_dst = normalize_path_fs(&cache_path(path, mode, seconds));
+            &owned_dst
+        }
+    };
+    let Some(parent) = dst.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+
+    let envelope = CacheWriteEnvelope {
+        identidad: CacheIdentity {
+            tamano: size,
+            mtime_ns,
+            md5_hex,
+        },
+        clave: CacheClave {
+            motor: ENGINE_VERSION,
+            esquema: CACHE_SCHEMA_VERSION,
+            modo: mode_name(mode),
+            seconds: normalized_seconds_value(seconds),
+        },
+        render: format!("v{ENGINE_VERSION}-rust"),
+        resultado: result,
+    };
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = PathBuf::from(format!("{}.{}.{}.tmp", dst.to_string_lossy(), pid, seq));
+
+    let write_ok = (|| -> std::io::Result<()> {
+        let f = File::create(&tmp)?;
+        let mut bw = BufWriter::with_capacity(16 * 1024, f);
+        serde_json::to_writer(&mut bw, &envelope)
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+        bw.flush()?;
+        Ok(())
+    })();
+
+    if write_ok.is_ok() {
+        if replace_with_retries(&tmp, dst).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 /// Atomically writes one track result to the cache; errors never abort analysis.
 pub fn write_cache(
     path: &Path,
@@ -445,48 +636,11 @@ pub fn write_cache(
     seconds: Option<f64>,
     result: &Value,
 ) {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let Some(ident) = file_identity(path, md5_hex) else {
-        return;
-    };
-    let dst = normalize_path_fs(&cache_path(path, mode, seconds));
-    let Some(parent) = dst.parent() else {
-        return;
-    };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
-
-    let mut payload = json!({
-        "identidad": ident,
-        "clave": analysis_key(mode, seconds),
-        "render": format!("v{ENGINE_VERSION}-rust"),
-        "resultado": result,
-    });
-    sanitize_json_value(&mut payload);
-
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp = PathBuf::from(format!("{}.{}.{}.tmp", dst.to_string_lossy(), pid, seq));
-
-    let write_ok = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
-        let bytes = serde_json::to_vec(&payload)
-            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
-        f.write_all(&bytes)?;
-        f.flush()?;
-        Ok(())
-    })();
-
-    if write_ok.is_ok() {
-        if replace_with_retries(&tmp, &dst).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-    } else {
-        let _ = fs::remove_file(&tmp);
-    }
+    write_cache_with_meta(path, None, None, md5_hex, mode, seconds, result);
 }
+
+#[cfg(test)]
+pub(crate) static TEST_CACHE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -503,6 +657,7 @@ mod tests {
 
     #[test]
     fn cache_roundtrip_and_invalidation() {
+        let _guard = TEST_CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")

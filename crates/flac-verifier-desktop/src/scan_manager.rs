@@ -14,19 +14,36 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use flac_verifier_core::batch::{collect_flac_files, run_batch_two_phase_cancellable};
+use flac_verifier_core::batch::{
+    collect_flac_files, run_batch_two_phase_with_options, BatchOptions, MAX_WORKERS,
+};
 use flac_verifier_core::bits::round_half_even;
+use flac_verifier_core::cache::{cache_path, read_cache, write_cache};
+use flac_verifier_core::flac_io::{
+    hex_lower, normalize_path_fs, read_flac_header_bundle_reader, retry_io, verify_signature_reader,
+    FlacHeaderMetadataBundle,
+};
 use flac_verifier_core::report_pdf::{
     generate_pdf_report_cancellable_with_options, PathPrivacyOptions, PdfReportOutcome,
 };
 use flac_verifier_core::spectral::SpectralMode;
-use flac_verifier_core::spectrogram::SpectrogramGrid;
+use flac_verifier_core::spectrogram::{
+    compute_spectrogram_grid_file, SpectrogramGrid, DEFAULT_GRID_HEIGHT, DEFAULT_GRID_WIDTH,
+};
+use flac_verifier_core::verdict::apply_album_coherence;
+use flac_verifier_core::{analyze_file_full_with_options, FileAnalysisOptions};
 use serde_json::{json, Value};
+use std::fs::{self, File};
+use std::io::{BufReader, Seek, SeekFrom};
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc;
 
 use crate::covers;
 use crate::library_db::LibraryDb;
 use crate::paths::{basename_of, discover_albums, normalize_path, parent_dir_of, path_key};
-use crate::spectrogram_bridge::get_interactive_spectrogram;
+use crate::spectrogram_bridge::{
+    get_interactive_spectrogram, persist_spectrogram_grid_to_cache, try_get_cached_grid,
+};
 
 pub type EventSink = Arc<dyn Fn(Value) + Send + Sync>;
 
@@ -993,6 +1010,7 @@ impl ScanManager {
             &self.specs_dir,
             Some((&self.db, &meta_by_path)),
             None,
+            None,
             privacy,
         );
         if outcome.ok {
@@ -1069,6 +1087,7 @@ impl ScanManager {
                 &self.specs_dir,
                 None,
                 None,
+                None,
                 privacy,
             );
             if outcome.ok {
@@ -1138,6 +1157,14 @@ fn emit_throttled(
     payload: Value,
 ) {
     if payload.get("event").and_then(|v| v.as_str()) == Some("track_progress") {
+        let done = payload
+            .get("tracks_done")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total = payload
+            .get("tracks_total")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let idx = payload
             .get("current_track_index")
             .and_then(|v| v.as_u64())
@@ -1146,12 +1173,14 @@ fn emit_throttled(
             .get("current_track_total")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let is_boundary = idx <= 1 || (tot > 0 && idx >= tot);
+        let is_boundary = done <= 1
+            || (total > 0 && done >= total)
+            || (tot > 0 && idx >= tot);
         if !is_boundary {
             if let Ok(mut guard) = last_progress.lock() {
                 let now = Instant::now();
                 if let Some(prev) = *guard {
-                    if now.duration_since(prev).as_millis() < 80 {
+                    if now.duration_since(prev).as_millis() < 50 {
                         return;
                     }
                 }
@@ -1241,15 +1270,248 @@ fn record_pdf_key(set: &Mutex<HashSet<String>>, pdf_path: &str) {
 
 type TrackSpecHint = (i64, Option<String>, Option<i64>, Option<f64>);
 
+fn grid_from_spec_result(spec: &crate::spectrogram_bridge::SpectrogramResult) -> Option<SpectrogramGrid> {
+    if !spec.meta.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    let grid_bytes = spec.grid_bytes.clone()?;
+    let width = spec.meta.get("width").and_then(|v| v.as_u64()).unwrap_or(720) as usize;
+    let height = spec.meta.get("height").and_then(|v| v.as_u64()).unwrap_or(320) as usize;
+    let sr = spec.meta.get("sample_rate").and_then(|v| v.as_u64()).unwrap_or(44100) as u32;
+    let nyq = spec
+        .meta
+        .get("nyquist_hz")
+        .and_then(|v| v.as_f64())
+        .unwrap_or((sr as f64) * 0.5);
+    let dur = spec.meta.get("duration_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let min_db = spec.meta.get("min_db").and_then(|v| v.as_f64()).unwrap_or(-130.0) as f32;
+    let max_db = spec.meta.get("max_db").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    Some(SpectrogramGrid {
+        width,
+        height,
+        sample_rate: sr,
+        nyquist_hz: nyq,
+        duration_s: dur,
+        min_db,
+        max_db,
+        grid_bytes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_pdf_with_spec_cache(
     analyzed_path: &Path,
     results: &[Value],
     output_dir: Option<&Path>,
     specs_dir: &str,
     db_hint: Option<(&LibraryDb, &HashMap<String, TrackSpecHint>)>,
+    in_memory_grids: Option<&HashMap<String, SpectrogramGrid>>,
     cancel: Option<&AtomicBool>,
     privacy: PathPrivacyOptions,
 ) -> PdfReportOutcome {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if is_cancelled() {
+        return PdfReportOutcome {
+            ok: false,
+            ruta: None,
+            paginas: 0,
+            error: Some("PDF report generation cancelled".to_string()),
+        };
+    }
+
+    // Stage 1: resolve in-memory grids and `.specz` cache hits first; parallelize any
+    // cache-miss `.specz` decodes across bounded workers and batch DB metadata updates.
+    struct SpecMiss {
+        idx: usize,
+        ruta: String,
+        tid: Option<i64>,
+        spec_p: Option<String>,
+        fsize: Option<i64>,
+        fmtime: Option<f64>,
+    }
+
+    let mut resolved_grids: HashMap<String, SpectrogramGrid> = HashMap::new();
+    let mut db_updates: Vec<(i64, String)> = Vec::new();
+    let mut misses: Vec<SpecMiss> = Vec::new();
+
+    for (idx, res) in results.iter().enumerate() {
+        if is_cancelled() {
+            return PdfReportOutcome {
+                ok: false,
+                ruta: None,
+                paginas: 0,
+                error: Some("PDF report generation cancelled".to_string()),
+            };
+        }
+        let has_err = res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+        if has_err {
+            continue;
+        }
+        let Some(ruta) = res.get("ruta").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let key = path_key(ruta);
+        if resolved_grids.contains_key(&key) {
+            continue;
+        }
+        if let Some(grid) = in_memory_grids.and_then(|m| m.get(&key)) {
+            resolved_grids.insert(key, grid.clone());
+            continue;
+        }
+        let hint = db_hint.and_then(|(_, map)| map.get(&key));
+        let (tid, spec_p, fsize, fmtime) = match hint {
+            Some((id, sp, fs, mt)) => (Some(*id), sp.clone(), *fs, *mt),
+            None => (None, None, None, None),
+        };
+        if let Some(hit) =
+            try_get_cached_grid(ruta, Some(specs_dir), spec_p.as_deref(), fsize, fmtime)
+        {
+            if let (Some(_), Some(id), Some(cp)) = (db_hint, tid, hit.cache_path.as_deref()) {
+                if spec_p.as_deref() != Some(cp) {
+                    db_updates.push((id, cp.to_string()));
+                }
+            }
+            resolved_grids.insert(
+                key,
+                SpectrogramGrid {
+                    width: hit.width,
+                    height: hit.height,
+                    sample_rate: hit.sample_rate,
+                    nyquist_hz: hit.nyquist_hz,
+                    duration_s: hit.duration_s,
+                    min_db: hit.min_db,
+                    max_db: hit.max_db,
+                    grid_bytes: hit.grid_bytes,
+                },
+            );
+        } else {
+            misses.push(SpecMiss {
+                idx,
+                ruta: ruta.to_string(),
+                tid,
+                spec_p,
+                fsize,
+                fmtime,
+            });
+        }
+    }
+
+    if !misses.is_empty() && !is_cancelled() {
+        let miss_workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(misses.len());
+        if miss_workers <= 1 {
+            for m in misses {
+                if is_cancelled() {
+                    break;
+                }
+                let spec = get_interactive_spectrogram(
+                    &m.ruta,
+                    results.get(m.idx),
+                    Some(specs_dir),
+                    true,
+                    cancel,
+                    m.spec_p.as_deref(),
+                    m.fsize,
+                    m.fmtime,
+                );
+                if let (Some(_), Some(id), Some(cp)) = (
+                    db_hint,
+                    m.tid,
+                    spec.meta.get("cache_path").and_then(|v| v.as_str()),
+                ) {
+                    if spec
+                        .meta
+                        .get("ok")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        && m.spec_p.as_deref() != Some(cp)
+                    {
+                        db_updates.push((id, cp.to_string()));
+                    }
+                }
+                if let Some(grid) = grid_from_spec_result(&spec) {
+                    resolved_grids.insert(path_key(&m.ruta), grid);
+                }
+            }
+        } else {
+            let next_miss = AtomicUsize::new(0);
+            let (tx, rx) = mpsc::channel();
+            thread::scope(|scope| {
+                for _ in 0..miss_workers {
+                    let tx_w = tx.clone();
+                    let next_ref = &next_miss;
+                    let misses_ref = &misses;
+                    scope.spawn(move || loop {
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            break;
+                        }
+                        let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if pos >= misses_ref.len() {
+                            break;
+                        }
+                        let m = &misses_ref[pos];
+                        let spec = get_interactive_spectrogram(
+                            &m.ruta,
+                            results.get(m.idx),
+                            Some(specs_dir),
+                            true,
+                            cancel,
+                            m.spec_p.as_deref(),
+                            m.fsize,
+                            m.fmtime,
+                        );
+                        let ok = spec
+                            .meta
+                            .get("ok")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let new_cp = if ok {
+                            spec.meta
+                                .get("cache_path")
+                                .and_then(|v| v.as_str())
+                                .filter(|cp| m.spec_p.as_deref() != Some(*cp))
+                                .map(str::to_string)
+                        } else {
+                            None
+                        };
+                        let grid = grid_from_spec_result(&spec);
+                        let _ = tx_w.send((path_key(&m.ruta), m.tid, new_cp, grid));
+                    });
+                }
+                drop(tx);
+                for (key, tid, new_cp, grid_opt) in rx {
+                    if let (Some(_), Some(id), Some(cp)) = (db_hint, tid, new_cp) {
+                        db_updates.push((id, cp));
+                    }
+                    if let Some(grid) = grid_opt {
+                        resolved_grids.insert(key, grid);
+                    }
+                }
+            });
+        }
+    }
+
+    if is_cancelled() {
+        return PdfReportOutcome {
+            ok: false,
+            ruta: None,
+            paginas: 0,
+            error: Some("PDF report generation cancelled".to_string()),
+        };
+    }
+
+    if let Some((db, _)) = db_hint {
+        if !db_updates.is_empty() {
+            db.batch_update_track_spec_cache(&db_updates);
+        }
+    }
+
     generate_pdf_report_cancellable_with_options(
         analyzed_path,
         results,
@@ -1257,56 +1519,327 @@ fn render_pdf_with_spec_cache(
         cancel,
         privacy,
         |res| {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return None;
-        }
-        let ruta = res.get("ruta").and_then(|v| v.as_str())?;
-        let hint = db_hint.and_then(|(_, map)| map.get(&path_key(ruta)));
-        let (tid, spec_p, fsize, fmtime) = match hint {
-            Some((id, sp, fs, mt)) => (Some(*id), sp.as_deref(), *fs, *mt),
-            None => (None, None, None, None),
-        };
-        let spec = get_interactive_spectrogram(
-            ruta,
-            Some(res),
-            Some(specs_dir),
-            true,
-            cancel,
-            spec_p,
-            fsize,
-            fmtime,
-        );
-        if !spec.meta.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            return None;
-        }
-        if let (Some((db, _)), Some(id), Some(cp)) = (
-            db_hint,
-            tid,
-            spec.meta.get("cache_path").and_then(|v| v.as_str()),
-        ) {
-            if spec_p != Some(cp) {
-                db.update_track_spec_cache(id, Some(cp));
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return None;
+            }
+            let ruta = res.get("ruta").and_then(|v| v.as_str())?;
+            resolved_grids.get(&path_key(ruta)).cloned()
+        },
+    )
+}
+
+struct TrackJob {
+    album_seq: u64,
+    orig_idx: usize,
+    path: PathBuf,
+    file_size: u64,
+    no_cache: bool,
+    capture_spec: bool,
+}
+
+struct WorkPool {
+    jobs: Vec<TrackJob>,
+    active_workers: usize,
+    closed: bool,
+}
+
+struct TrackDoneMsg {
+    album_seq: u64,
+    orig_idx: usize,
+    result: Value,
+    bundle: Option<FlacHeaderMetadataBundle>,
+    spec_path: Option<String>,
+    grid: Option<SpectrogramGrid>,
+}
+
+struct ActiveAlbum {
+    task: LibraryAlbumTask,
+    total_tracks: usize,
+    completed_tracks: usize,
+    results: Vec<Option<Value>>,
+    bundles: Vec<Option<FlacHeaderMetadataBundle>>,
+    spec_paths: Vec<Option<String>>,
+    in_mem_grids: HashMap<String, SpectrogramGrid>,
+}
+
+fn process_library_track_job(
+    job: &TrackJob,
+    specs_dir: &str,
+    can_par_fin: bool,
+    cancel: &AtomicBool,
+) -> Option<TrackDoneMsg> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+
+    let path_str = job.path.to_string_lossy().into_owned();
+    let mut cached_hit: Option<(Value, FlacHeaderMetadataBundle)> = None;
+
+    if !job.no_cache {
+        let cpath = normalize_path_fs(&cache_path(&job.path, SpectralMode::Full, None));
+        if cpath.is_file() {
+            let norm = normalize_path_fs(&job.path);
+            if let Ok(file) = retry_io(|| File::open(&norm)) {
+                let mut reader = BufReader::with_capacity(64 * 1024, file);
+                if verify_signature_reader(&mut reader) && reader.seek(SeekFrom::Start(0)).is_ok() {
+                    if let Ok(bundle) = read_flac_header_bundle_reader(&mut reader, true) {
+                        let has_md5 = bundle.header.md5_bytes.iter().any(|&b| b != 0);
+                        let md5_hex = has_md5.then(|| hex_lower(&bundle.header.md5_bytes));
+                        if let Some(mut val) = read_cache(
+                            &job.path,
+                            md5_hex.as_deref(),
+                            SpectralMode::Full,
+                            None,
+                        ) {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("indice_original".into(), json!(job.orig_idx));
+                            }
+                            cached_hit = Some((val, bundle));
+                        }
+                    }
+                }
             }
         }
-        let grid_bytes = spec.grid_bytes?;
-        let width = spec.meta.get("width").and_then(|v| v.as_u64()).unwrap_or(720) as usize;
-        let height = spec.meta.get("height").and_then(|v| v.as_u64()).unwrap_or(320) as usize;
-        let sr = spec.meta.get("sample_rate").and_then(|v| v.as_u64()).unwrap_or(44100) as u32;
-        let nyq = spec.meta.get("nyquist_hz").and_then(|v| v.as_f64()).unwrap_or((sr as f64) * 0.5);
-        let dur = spec.meta.get("duration_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let min_db = spec.meta.get("min_db").and_then(|v| v.as_f64()).unwrap_or(-130.0) as f32;
-        let max_db = spec.meta.get("max_db").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        Some(SpectrogramGrid {
-            width,
-            height,
-            sample_rate: sr,
-            nyquist_hz: nyq,
-            duration_s: dur,
-            min_db,
-            max_db,
-            grid_bytes,
-        })
+    }
+
+    if let Some((val, bundle)) = cached_hit {
+        let mut spec_path: Option<String> = None;
+        let mut grid_out: Option<SpectrogramGrid> = None;
+        if job.capture_spec {
+            if let Some(hit) = try_get_cached_grid(&path_str, Some(specs_dir), None, None, None) {
+                spec_path = hit.cache_path;
+                grid_out = Some(SpectrogramGrid {
+                    width: hit.width,
+                    height: hit.height,
+                    sample_rate: hit.sample_rate,
+                    nyquist_hz: hit.nyquist_hz,
+                    duration_s: hit.duration_s,
+                    min_db: hit.min_db,
+                    max_db: hit.max_db,
+                    grid_bytes: hit.grid_bytes,
+                });
+            } else if let Ok(Some(grid)) = compute_spectrogram_grid_file(
+                &job.path,
+                DEFAULT_GRID_WIDTH,
+                DEFAULT_GRID_HEIGHT,
+                Some(cancel),
+            ) {
+                spec_path =
+                    persist_spectrogram_grid_to_cache(&path_str, &grid, Some(specs_dir), false);
+                grid_out = Some(grid);
+            }
+        }
+        return Some(TrackDoneMsg {
+            album_seq: job.album_seq,
+            orig_idx: job.orig_idx,
+            result: val,
+            bundle: Some(bundle),
+            spec_path,
+            grid: grid_out,
+        });
+    }
+
+    let opts = FileAnalysisOptions {
+        capture_spectrogram: if job.capture_spec {
+            Some((DEFAULT_GRID_WIDTH, DEFAULT_GRID_HEIGHT))
+        } else {
+            None
+        },
+        capture_header_bundle: true,
+        capture_picture: true,
+        parallel_finalize: can_par_fin,
+    };
+    let mut out =
+        analyze_file_full_with_options(&job.path, SpectralMode::Full, None, Some(cancel), &opts);
+    if cancel.load(Ordering::Acquire)
+        || out
+            .result
+            .get("cancelled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        return None;
+    }
+
+    if !job.no_cache {
+        if let Some(obj) = out.result.as_object_mut() {
+            if !obj.contains_key("error") {
+                obj.insert("desde_cache".into(), json!(false));
+                let md5_hex = obj
+                    .get("meta")
+                    .and_then(|m| m.get("md5_hex"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                write_cache(
+                    &job.path,
+                    md5_hex.as_deref(),
+                    SpectralMode::Full,
+                    None,
+                    &out.result,
+                );
+            }
+        }
+    }
+    if let Some(obj) = out.result.as_object_mut() {
+        obj.insert("indice_original".into(), json!(job.orig_idx));
+    }
+
+    let mut spec_path: Option<String> = None;
+    if let Some(ref grid) = out.spectrogram {
+        if out
+            .result
+            .get("error")
+            .and_then(|v| v.as_str())
+            .is_none_or(|s| s.is_empty())
+        {
+            spec_path =
+                persist_spectrogram_grid_to_cache(&path_str, grid, Some(specs_dir), job.no_cache);
+        }
+    }
+
+    Some(TrackDoneMsg {
+        album_seq: job.album_seq,
+        orig_idx: job.orig_idx,
+        result: out.result,
+        bundle: out.bundle,
+        spec_path,
+        grid: out.spectrogram,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_and_emit_album(
+    mut alb: ActiveAlbum,
+    db: &LibraryDb,
+    engine_version: &str,
+    covers_dir: &str,
+    specs_dir: &str,
+    on_event: &EventSink,
+    lib_state: &(Mutex<LibraryState>, Condvar),
+    lib_cancel: &AtomicBool,
+    throttle: &Mutex<Option<Instant>>,
+    generated_pdfs: &Mutex<HashSet<String>>,
+    pdf_privacy: &Mutex<PathPrivacyOptions>,
+) {
+    let mut batch: Vec<Value> = alb
+        .results
+        .into_iter()
+        .enumerate()
+        .map(|(i, opt)| {
+            opt.unwrap_or_else(|| {
+                let p = alb.task.flac_files.get(i).cloned().unwrap_or_default();
+                let fname = basename_of(&p);
+                json!({
+                    "archivo": fname,
+                    "ruta": p,
+                    "error": "could not get the analysis result",
+                    "indice_original": i,
+                })
+            })
+        })
+        .collect();
+
+    if !batch.is_empty() {
+        apply_album_coherence(&mut batch);
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let album_row: Option<Value> = if !batch.is_empty() {
+        let bundles_ref = &alb.bundles;
+        match db.upsert_folder_results_with_bundles(
+            &alb.task.folder_path,
+            &batch,
+            engine_version,
+            alb.task.root_id,
+            true,
+            true,
+            Some(bundles_ref),
+            Some(&alb.spec_paths),
+            |group_paths, group_indices, allow_sidecar| {
+                let preloaded: Vec<covers::PreloadedCover<'_>> = group_indices
+                    .iter()
+                    .map(|&i| match bundles_ref.get(i).and_then(|o| o.as_ref()) {
+                        Some(b) => match b.first_picture.as_ref() {
+                            Some(pic) => covers::PreloadedCover::Picture(pic),
+                            None => covers::PreloadedCover::NoneInFile,
+                        },
+                        None => covers::PreloadedCover::NotCaptured,
+                    })
+                    .collect();
+                covers::extract_album_cover_with_preloaded(
+                    &alb.task.folder_path,
+                    if group_paths.is_empty() {
+                        Some(&alb.task.flac_files)
+                    } else {
+                        Some(group_paths)
+                    },
+                    Some(&preloaded),
+                    Some(covers_dir),
+                    allow_sidecar,
+                )
+            },
+        ) {
+            Ok(rows) => rows.into_iter().next(),
+            Err(err) => {
+                errors.push(err);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut pdf_paths: Vec<String> = Vec::new();
+    if alb.task.pdf && !batch.is_empty() && !lib_cancel.load(Ordering::Acquire) {
+        let out_dir = if alb.task.pdf_dest_mode == "custom" {
+            alb.task.custom_pdf_dir.as_deref().map(Path::new)
+        } else {
+            None
+        };
+        let privacy = *pdf_privacy.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = render_pdf_with_spec_cache(
+            Path::new(&alb.task.folder_path),
+            &batch,
+            out_dir,
+            specs_dir,
+            None,
+            Some(&alb.in_mem_grids),
+            Some(lib_cancel),
+            privacy,
+        );
+        if outcome.ok {
+            if let Some(p) = outcome.ruta {
+                record_pdf_key(generated_pdfs, &p);
+                pdf_paths.push(p);
+            }
+        } else if let Some(err) = outcome.error {
+            errors.push(err);
+        }
+    }
+
+    alb.in_mem_grids.clear();
+
+    let ev = {
+        let (lock, _) = lib_state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let shortfall = alb.total_tracks.saturating_sub(alb.completed_tracks);
+        if shortfall > 0 {
+            st.done_tracks += shortfall;
+            if st.done_tracks > st.total_tracks {
+                st.total_tracks = st.done_tracks;
+            }
+        }
+        st.done_albums += 1;
+        let mut ev = with_lane_event(snapshot_library_status(&st), "library", "album_done");
+        if let Some(obj) = ev.as_object_mut() {
+            obj.insert("folder_path".into(), json!(alb.task.folder_path));
+            obj.insert("album".into(), album_row.unwrap_or(Value::Null));
+            obj.insert("pdf_paths".into(), json!(pdf_paths));
+            obj.insert("errors".into(), json!(errors));
+        }
+        ev
+    };
+    emit_throttled(on_event, throttle, ev);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1333,17 +1866,15 @@ fn library_worker_loop(
     }
 
     let mut cancelled = false;
-    'outer: loop {
-        loop {
-            if lib_cancel.load(Ordering::Acquire) {
-                cancelled = true;
-                break;
-            }
+    let mut next_album_seq = 1u64;
 
-        // Handle pause cleanly between albums.
+    'outer: loop {
+        // Handle pause cleanly at album boundaries before admitting new albums.
         {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if st.paused {
+            if lib_cancel.load(Ordering::Acquire) {
+                cancelled = true;
+            } else if st.paused {
                 st.state = "paused".to_string();
                 let ev = with_lane_event(snapshot_library_status(&st), "library", "paused");
                 drop(st);
@@ -1355,174 +1886,310 @@ fn library_worker_loop(
                 }
                 if lib_cancel.load(Ordering::Relaxed) {
                     cancelled = true;
-                    break;
+                } else {
+                    st2.state = "scanning".to_string();
                 }
-                st2.state = "scanning".to_string();
             }
         }
 
-        let task = {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(task) = st.queue.pop_front() else {
-                break;
+        if !cancelled {
+            let requested_workers = {
+                let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.queue.front().map(|t| t.workers).unwrap_or(0)
             };
-            st.current_album = basename_of(&task.folder_path);
-            st.current_album_path = task.folder_path.clone();
-            st.current_track_file.clear();
-            st.current_track_idx = 0;
-            st.current_track_total = task.flac_files.len();
             let default_w = thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
-                .min(8);
-            st.active_workers = if task.workers > 0 { task.workers } else { default_w };
-            let mut ev = with_lane_event(snapshot_library_status(&st), "library", "album_start");
-            if let Some(obj) = ev.as_object_mut() {
-                obj.insert("folder_path".into(), json!(task.folder_path));
-            }
-            drop(st);
-            emit_throttled(&on_event, &throttle, ev);
-            task
-        };
-
-        let files: Vec<PathBuf> = task.flac_files.iter().map(PathBuf::from).collect();
-        let expected_tracks = files.len();
-
-        let summary = run_batch_two_phase_cancellable(
-            &files,
-            SpectralMode::Full,
-            None,
-            task.workers,
-            !task.no_cache,
-            Some(&lib_cancel),
-            |total, eff_workers, _cache| {
-                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if total > 0 && total != st.current_track_total {
-                    let delta = total as isize - st.current_track_total as isize;
-                    st.current_track_total = total;
-                    st.total_tracks = (st.total_tracks as isize + delta)
-                        .max(st.done_tracks as isize) as usize;
-                }
-                if eff_workers > 0 {
-                    st.active_workers = eff_workers;
-                }
-                let mut ev =
-                    with_lane_event(snapshot_library_status(&st), "library", "track_progress");
-                let cur_file = st.current_track_file.clone();
-                drop(st);
-                if let Some(obj) = ev.as_object_mut() {
-                    obj.insert("file".into(), json!(cur_file));
-                }
-                emit_throttled(&on_event, &throttle, ev);
-            },
-            |track_val| {
-                let fname = track_val
-                    .get("archivo")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                st.current_track_idx += 1;
-                st.done_tracks += 1;
-                if st.done_tracks > st.total_tracks {
-                    st.total_tracks = st.done_tracks;
-                }
-                st.current_track_file = fname.clone();
-                let mut ev =
-                    with_lane_event(snapshot_library_status(&st), "library", "track_progress");
-                drop(st);
-                if let Some(obj) = ev.as_object_mut() {
-                    obj.insert("file".into(), json!(fname));
-                }
-                emit_throttled(&on_event, &throttle, ev);
-            },
-        );
-
-        if summary.cancelled || lib_cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
-        }
-
-        let mut errors: Vec<String> = Vec::new();
-        let album_row: Option<Value> = if !summary.results.is_empty() {
-            match db.upsert_folder_results(
-                &task.folder_path,
-                &summary.results,
-                &engine_version,
-                task.root_id,
-                true,
-                true,
-                |group_paths, allow_sidecar| {
-                    covers::extract_album_cover_with_options(
-                        &task.folder_path,
-                        if group_paths.is_empty() {
-                            Some(&task.flac_files)
-                        } else {
-                            Some(group_paths)
-                        },
-                        Some(&covers_dir),
-                        allow_sidecar,
-                    )
-                },
-            ) {
-                Ok(rows) => rows.into_iter().next(),
-                Err(err) => {
-                    errors.push(err);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let mut pdf_paths: Vec<String> = Vec::new();
-        if task.pdf && !summary.results.is_empty() {
-            let out_dir = if task.pdf_dest_mode == "custom" {
-                task.custom_pdf_dir.as_deref().map(Path::new)
+                .min(MAX_WORKERS);
+            let pool_workers = if requested_workers > 0 {
+                requested_workers.clamp(1, 32)
             } else {
-                None
+                default_w.max(1)
             };
-            let privacy = *pdf_privacy.lock().unwrap_or_else(|e| e.into_inner());
-            let outcome = render_pdf_with_spec_cache(
-                Path::new(&task.folder_path),
-                &summary.results,
-                out_dir,
-                &specs_dir,
-                None,
-                Some(&lib_cancel),
-                privacy,
-            );
-            if outcome.ok {
-                if let Some(p) = outcome.ruta {
-                    record_pdf_key(&generated_pdfs, &p);
-                    pdf_paths.push(p);
-                }
-            } else if let Some(err) = outcome.error {
-                errors.push(err);
-            }
-        }
+            let max_active_albums = if pool_workers <= 1 {
+                1
+            } else {
+                pool_workers.clamp(2, 8)
+            };
 
-        let ev = {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let alb_exp = st.current_track_total.max(expected_tracks);
-            let shortfall = alb_exp.saturating_sub(st.current_track_idx);
-            if shortfall > 0 {
-                st.done_tracks += shortfall;
-                if st.done_tracks > st.total_tracks {
-                    st.total_tracks = st.done_tracks;
+            let pool_pair = Arc::new((
+                Mutex::new(WorkPool {
+                    jobs: Vec::new(),
+                    active_workers: 0,
+                    closed: false,
+                }),
+                Condvar::new(),
+            ));
+            let (tx, rx) = mpsc::channel::<TrackDoneMsg>();
+            let mut active_albums: HashMap<u64, ActiveAlbum> = HashMap::new();
+
+            let admit_albums = |active_albums: &mut HashMap<u64, ActiveAlbum>,
+                                seq_counter: &mut u64| {
+                while active_albums.len() < max_active_albums
+                    && !lib_cancel.load(Ordering::Acquire)
+                {
+                    let (task, ev) = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.paused {
+                            break;
+                        }
+                        let Some(task) = st.queue.pop_front() else {
+                            break;
+                        };
+                        st.current_album = basename_of(&task.folder_path);
+                        st.current_album_path = task.folder_path.clone();
+                        st.current_track_file.clear();
+                        st.current_track_idx = 0;
+                        st.current_track_total = task.flac_files.len();
+                        st.active_workers = pool_workers;
+                        let mut ev =
+                            with_lane_event(snapshot_library_status(&st), "library", "album_start");
+                        if let Some(obj) = ev.as_object_mut() {
+                            obj.insert("folder_path".into(), json!(task.folder_path));
+                        }
+                        (task, ev)
+                    };
+                    emit_throttled(&on_event, &throttle, ev);
+
+                    let total_tracks = task.flac_files.len();
+                    let seq = *seq_counter;
+                    *seq_counter += 1;
+
+                    if total_tracks == 0 {
+                        finalize_and_emit_album(
+                            ActiveAlbum {
+                                task,
+                                total_tracks: 0,
+                                completed_tracks: 0,
+                                results: Vec::new(),
+                                bundles: Vec::new(),
+                                spec_paths: Vec::new(),
+                                in_mem_grids: HashMap::new(),
+                            },
+                            &db,
+                            &engine_version,
+                            &covers_dir,
+                            &specs_dir,
+                            &on_event,
+                            &lib_state,
+                            &lib_cancel,
+                            &throttle,
+                            &generated_pdfs,
+                            &pdf_privacy,
+                        );
+                        continue;
+                    }
+
+                    let mut new_jobs = Vec::with_capacity(total_tracks);
+                    for (orig_idx, raw_path) in task.flac_files.iter().enumerate() {
+                        let p = PathBuf::from(raw_path);
+                        let sz = fs::metadata(normalize_path_fs(&p))
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        new_jobs.push(TrackJob {
+                            album_seq: seq,
+                            orig_idx,
+                            path: p,
+                            file_size: sz,
+                            no_cache: task.no_cache,
+                            capture_spec: task.pdf,
+                        });
+                    }
+
+                    active_albums.insert(
+                        seq,
+                        ActiveAlbum {
+                            task,
+                            total_tracks,
+                            completed_tracks: 0,
+                            results: vec![None; total_tracks],
+                            bundles: (0..total_tracks).map(|_| None).collect(),
+                            spec_paths: vec![None; total_tracks],
+                            in_mem_grids: HashMap::new(),
+                        },
+                    );
+
+                    let (plock, pcvar) = &*pool_pair;
+                    let mut p = plock.lock().unwrap_or_else(|e| e.into_inner());
+                    p.jobs.extend(new_jobs);
+                    // Sort ascending by file_size so `pop()` always dispatches the largest file (LPT).
+                    p.jobs.sort_by(|a, b| {
+                        a.file_size
+                            .cmp(&b.file_size)
+                            .then_with(|| b.orig_idx.cmp(&a.orig_idx))
+                    });
+                    pcvar.notify_all();
+                }
+            };
+
+            admit_albums(&mut active_albums, &mut next_album_seq);
+
+            if !active_albums.is_empty() && !lib_cancel.load(Ordering::Acquire) {
+                thread::scope(|scope| {
+                    for _ in 0..pool_workers {
+                        let pool_ref = Arc::clone(&pool_pair);
+                        let tx_w = tx.clone();
+                        let cancel_ref = Arc::clone(&lib_cancel);
+                        let specs_ref = specs_dir.as_str();
+                        scope.spawn(move || {
+                            let (plock, pcvar) = &*pool_ref;
+                            loop {
+                                let (job, can_par_fin) = {
+                                    let mut p = plock.lock().unwrap_or_else(|e| e.into_inner());
+                                    while p.jobs.is_empty()
+                                        && !p.closed
+                                        && !cancel_ref.load(Ordering::Acquire)
+                                    {
+                                        p = pcvar.wait(p).unwrap_or_else(|e| e.into_inner());
+                                    }
+                                    if cancel_ref.load(Ordering::Acquire)
+                                        || (p.closed && p.jobs.is_empty())
+                                    {
+                                        break;
+                                    }
+                                    let job = p.jobs.pop().expect("non-empty jobs");
+                                    let remaining = p.jobs.len();
+                                    let prev_active = p.active_workers;
+                                    p.active_workers += 1;
+                                    let can_par =
+                                        remaining == 0 && (prev_active + 1) < pool_workers;
+                                    (job, can_par)
+                                };
+
+                                let msg_opt = process_library_track_job(
+                                    &job,
+                                    specs_ref,
+                                    can_par_fin,
+                                    &cancel_ref,
+                                );
+
+                                {
+                                    let mut p = plock.lock().unwrap_or_else(|e| e.into_inner());
+                                    p.active_workers = p.active_workers.saturating_sub(1);
+                                }
+
+                                if let Some(msg) = msg_opt {
+                                    if tx_w.send(msg).is_err() {
+                                        break;
+                                    }
+                                }
+                                if cancel_ref.load(Ordering::Acquire) {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    drop(tx);
+
+                    loop {
+                        if lib_cancel.load(Ordering::Acquire) {
+                            cancelled = true;
+                            break;
+                        }
+                        admit_albums(&mut active_albums, &mut next_album_seq);
+                        if active_albums.is_empty() {
+                            break;
+                        }
+
+                        match rx.recv_timeout(std::time::Duration::from_millis(40)) {
+                            Ok(msg) => {
+                                if lib_cancel.load(Ordering::Acquire) {
+                                    cancelled = true;
+                                    break;
+                                }
+                                let mut finished_alb: Option<ActiveAlbum> = None;
+                                if let Some(alb) = active_albums.get_mut(&msg.album_seq) {
+                                    let idx = msg.orig_idx;
+                                    let fname = msg
+                                        .result
+                                        .get("archivo")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let ruta_key = msg
+                                        .result
+                                        .get("ruta")
+                                        .and_then(|v| v.as_str())
+                                        .map(path_key)
+                                        .unwrap_or_default();
+                                    if idx < alb.results.len() {
+                                        alb.results[idx] = Some(msg.result);
+                                        alb.bundles[idx] = msg.bundle;
+                                        alb.spec_paths[idx] = msg.spec_path;
+                                    }
+                                    if let Some(grid) = msg.grid {
+                                        if !ruta_key.is_empty() {
+                                            alb.in_mem_grids.insert(ruta_key, grid);
+                                        }
+                                    }
+                                    alb.completed_tracks += 1;
+
+                                    let ev = {
+                                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.done_tracks += 1;
+                                        if st.done_tracks > st.total_tracks {
+                                            st.total_tracks = st.done_tracks;
+                                        }
+                                        st.current_album = basename_of(&alb.task.folder_path);
+                                        st.current_album_path = alb.task.folder_path.clone();
+                                        st.current_track_file = fname.clone();
+                                        st.current_track_idx = alb.completed_tracks;
+                                        st.current_track_total = alb.total_tracks;
+                                        let mut ev = with_lane_event(
+                                            snapshot_library_status(&st),
+                                            "library",
+                                            "track_progress",
+                                        );
+                                        if let Some(obj) = ev.as_object_mut() {
+                                            obj.insert("file".into(), json!(fname));
+                                        }
+                                        ev
+                                    };
+                                    emit_throttled(&on_event, &throttle, ev);
+
+                                    if alb.completed_tracks >= alb.total_tracks {
+                                        finished_alb = active_albums.remove(&msg.album_seq);
+                                    }
+                                }
+                                if let Some(done_alb) = finished_alb {
+                                    // Admit next album before DB/PDF commit so workers stay saturated.
+                                    admit_albums(&mut active_albums, &mut next_album_seq);
+                                    finalize_and_emit_album(
+                                        done_alb,
+                                        &db,
+                                        &engine_version,
+                                        &covers_dir,
+                                        &specs_dir,
+                                        &on_event,
+                                        &lib_state,
+                                        &lib_cancel,
+                                        &throttle,
+                                        &generated_pdfs,
+                                        &pdf_privacy,
+                                    );
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+
+                    let (plock, pcvar) = &*pool_pair;
+                    let mut p = plock.lock().unwrap_or_else(|e| e.into_inner());
+                    p.closed = true;
+                    pcvar.notify_all();
+                });
+            }
+
+            if lib_cancel.load(Ordering::Acquire) {
+                cancelled = true;
+            } else {
+                // If paused at album boundary while queue still has albums, loop back to pause-wait.
+                let is_paused = lock.lock().unwrap_or_else(|e| e.into_inner()).paused;
+                if is_paused {
+                    continue 'outer;
                 }
             }
-            st.done_albums += 1;
-            let mut ev = with_lane_event(snapshot_library_status(&st), "library", "album_done");
-            if let Some(obj) = ev.as_object_mut() {
-                obj.insert("folder_path".into(), json!(task.folder_path));
-                obj.insert("album".into(), album_row.unwrap_or(Value::Null));
-                obj.insert("pdf_paths".into(), json!(pdf_paths));
-                obj.insert("errors".into(), json!(errors));
-            }
-            ev
-        };
-            emit_throttled(&on_event, &throttle, ev);
         }
 
         if !cancelled {
@@ -1632,13 +2299,26 @@ fn quick_drop_worker_loop(
             }
         };
 
-        let summary = run_batch_two_phase_cancellable(
+        let batch_opts = BatchOptions {
+            capture_spectrogram: if job.pdf {
+                Some((DEFAULT_GRID_WIDTH, DEFAULT_GRID_HEIGHT))
+            } else {
+                None
+            },
+            capture_header_bundle: false,
+            capture_picture: false,
+        };
+        let mut in_mem_grids: HashMap<String, SpectrogramGrid> = HashMap::new();
+        let mut grids_to_persist: Vec<(String, SpectrogramGrid)> = Vec::new();
+
+        let summary = run_batch_two_phase_with_options(
             &files,
             SpectralMode::Full,
             None,
             job.workers,
             !job.no_cache,
             Some(&drop_cancel),
+            &batch_opts,
             |_total, _w, _cache| {},
             |track_val| {
                 emit_throttled(
@@ -1654,11 +2334,46 @@ fn quick_drop_worker_loop(
                     }),
                 );
             },
+            |orig_idx, extra| {
+                if let Some(grid) = extra.spectrogram {
+                    if let Some(fp) = files.get(orig_idx) {
+                        let pstr = fp.to_string_lossy().into_owned();
+                        in_mem_grids.insert(path_key(&pstr), grid.clone());
+                        grids_to_persist.push((pstr, grid));
+                    }
+                }
+            },
         );
 
         if summary.cancelled || drop_cancel.load(Ordering::Relaxed) {
             cancelled = true;
             break;
+        }
+
+        if !grids_to_persist.is_empty() && !specs_dir.trim().is_empty() {
+            let persist_workers = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8)
+                .min(grids_to_persist.len());
+            let next_p = AtomicUsize::new(0);
+            thread::scope(|scope| {
+                for _ in 0..persist_workers {
+                    let next_ref = &next_p;
+                    let list_ref = &grids_to_persist;
+                    let specs_ref = specs_dir.as_str();
+                    let overwrite = job.no_cache;
+                    scope.spawn(move || loop {
+                        let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if pos >= list_ref.len() {
+                            break;
+                        }
+                        let (ref pstr, ref grid) = list_ref[pos];
+                        let _ =
+                            persist_spectrogram_grid_to_cache(pstr, grid, Some(specs_ref), overwrite);
+                    });
+                }
+            });
         }
 
         if !summary.results.is_empty() {
@@ -1683,6 +2398,7 @@ fn quick_drop_worker_loop(
                     out_dir,
                     &specs_dir,
                     None,
+                    Some(&in_mem_grids),
                     Some(&drop_cancel),
                     privacy,
                 );
@@ -1767,4 +2483,307 @@ fn quick_drop_worker_loop(
             "errors": all_errors,
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    fn test_crc8(data: &[u8]) -> u8 {
+        let mut crc = 0u8;
+        for &b in data {
+            crc ^= b;
+            for _ in 0..8 {
+                crc = if (crc & 0x80) != 0 { (crc << 1) ^ 0x07 } else { crc << 1 };
+            }
+        }
+        crc
+    }
+
+    fn test_crc16(data: &[u8]) -> u16 {
+        let mut crc = 0u16;
+        for &b in data {
+            crc ^= (b as u16) << 8;
+            for _ in 0..8 {
+                crc = if (crc & 0x8000) != 0 { (crc << 1) ^ 0x8005 } else { crc << 1 };
+            }
+        }
+        crc
+    }
+
+    fn make_test_png_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        let img = image::RgbImage::from_fn(24, 24, |x, y| {
+            image::Rgb([(x * 10) as u8, (y * 10) as u8, 180])
+        });
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    fn make_verbatim_flac_with_tags_and_pic(
+        n_frames: usize,
+        album_tag: &str,
+        title_tag: &str,
+        freq_hz: f64,
+        png_bytes: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let sr = 44100u32;
+        let channels = 2u32;
+        let bps = 16u32;
+        let mut pcm = Vec::with_capacity(n_frames * 2);
+        for i in 0..n_frames {
+            let t = (i as f64) / (sr as f64);
+            let v = (14000.0 * (2.0 * PI * freq_hz * t).sin()).round() as i32;
+            pcm.push(v);
+            pcm.push(-v);
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"fLaC");
+        out.push(0x00); // STREAMINFO, not last
+        out.extend_from_slice(&34u32.to_be_bytes()[1..4]);
+        let bs = (n_frames as u16).to_be_bytes();
+        out.extend_from_slice(&bs);
+        out.extend_from_slice(&bs);
+        out.extend_from_slice(&[0u8; 6]);
+        let packed = ((sr as u64) << 44)
+            | (((channels as u64) - 1) << 41)
+            | (((bps as u64) - 1) << 36)
+            | (n_frames as u64);
+        out.extend_from_slice(&packed.to_be_bytes());
+        out.extend_from_slice(&[0u8; 16]); // unset MD5
+
+        let vendor = b"fv_desktop_test";
+        let entries = [
+            format!("ALBUM={album_tag}"),
+            format!("TITLE={title_tag}"),
+            "ARTIST=Test Ensemble".to_string(),
+            "DATE=2025".to_string(),
+        ];
+        let mut vc_len = 4 + vendor.len() + 4;
+        for e in &entries {
+            vc_len += 4 + e.len();
+        }
+        let vc_last = if png_bytes.is_some() { 0x04 } else { 0x84 };
+        out.push(vc_last);
+        out.extend_from_slice(&(vc_len as u32).to_be_bytes()[1..4]);
+        out.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        out.extend_from_slice(vendor);
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for e in &entries {
+            out.extend_from_slice(&(e.len() as u32).to_le_bytes());
+            out.extend_from_slice(e.as_bytes());
+        }
+
+        if let Some(pic) = png_bytes {
+            let mime = b"image/png";
+            let pic_len = 4 + 4 + mime.len() + 4 + 16 + 4 + pic.len();
+            out.push(0x86); // PICTURE, last
+            out.extend_from_slice(&(pic_len as u32).to_be_bytes()[1..4]);
+            out.extend_from_slice(&3u32.to_be_bytes()); // Front Cover
+            out.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+            out.extend_from_slice(mime);
+            out.extend_from_slice(&0u32.to_be_bytes()); // description len
+            out.extend_from_slice(&[0u8; 16]); // dimensions
+            out.extend_from_slice(&(pic.len() as u32).to_be_bytes());
+            out.extend_from_slice(pic);
+        }
+
+        let mut frame = vec![0xFF, 0xF8, (7u8 << 4) | 9u8, (1u8 << 4) | (4u8 << 1), 0x00];
+        frame.extend_from_slice(&((n_frames - 1) as u16).to_be_bytes());
+        frame.push(test_crc8(&frame));
+        for ch in 0..2usize {
+            frame.push(0x02);
+            for i in 0..n_frames {
+                let b = (pcm[i * 2 + ch] as i16).to_be_bytes();
+                frame.extend_from_slice(&b);
+            }
+        }
+        let crc16 = test_crc16(&frame);
+        frame.extend_from_slice(&crc16.to_be_bytes());
+        out.extend_from_slice(&frame);
+        out
+    }
+
+    fn wait_idle(mgr: &ScanManager, timeout: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if mgr.library_status()["state"] == "idle" {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        false
+    }
+
+    #[test]
+    fn library_pdf_captures_specz_and_single_open_tags_cover_during_scan() {
+        let dir = std::env::temp_dir().join(format!(
+            "fv_scan_mgr_specz_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let root_dir = dir.join("Music");
+        let alb1 = root_dir.join("AlbumOne");
+        let alb2 = root_dir.join("AlbumTwo");
+        let covers_dir = dir.join("covers");
+        let specs_dir = dir.join("specs");
+        let pdf_dir = dir.join("pdfs");
+        fs::create_dir_all(&alb1).unwrap();
+        fs::create_dir_all(&alb2).unwrap();
+        fs::create_dir_all(&covers_dir).unwrap();
+        fs::create_dir_all(&specs_dir).unwrap();
+        fs::create_dir_all(&pdf_dir).unwrap();
+
+        let png = make_test_png_bytes();
+        let f1 = make_verbatim_flac_with_tags_and_pic(
+            16384,
+            "Suite One",
+            "Prelude",
+            1000.0,
+            Some(&png),
+        );
+        let f2 = make_verbatim_flac_with_tags_and_pic(
+            16384,
+            "Suite One",
+            "Postlude",
+            1500.0,
+            None,
+        );
+        let f3 = make_verbatim_flac_with_tags_and_pic(
+            16384,
+            "Suite Two",
+            "Nocturne",
+            2000.0,
+            Some(&png),
+        );
+        fs::write(alb1.join("01.flac"), &f1).unwrap();
+        fs::write(alb1.join("02.flac"), &f2).unwrap();
+        fs::write(alb2.join("01.flac"), &f3).unwrap();
+
+        let db = Arc::new(LibraryDb::open(dir.join("library.db").to_str()).unwrap());
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let ev_sink = Arc::clone(&events);
+        let mgr = ScanManager::new(
+            Arc::clone(&db),
+            "17.6",
+            covers_dir.to_string_lossy().into_owned(),
+            specs_dir.to_string_lossy().into_owned(),
+            Arc::new(move |ev| ev_sink.lock().unwrap().push(ev)),
+        );
+
+        let root = db.add_root(&root_dir.to_string_lossy(), Some("Music")).unwrap();
+        let rid = root["id"].as_i64().unwrap();
+        let enq = mgr
+            .enqueue_root_scan(
+                rid,
+                true,
+                4,
+                true,
+                true,
+                "custom",
+                Some(&pdf_dir.to_string_lossy()),
+            )
+            .unwrap();
+        assert_eq!(enq["queued"], 2);
+        assert!(wait_idle(&mgr, Duration::from_secs(20)));
+
+        let albums = db.query_albums(None, "all", "", "title", false);
+        assert_eq!(albums.len(), 2);
+        assert_eq!(albums[0]["title"], "Suite One");
+        assert_eq!(albums[1]["title"], "Suite Two");
+        let expected_hash = covers::cover_hash_for_bytes(&png);
+        assert_eq!(albums[0]["cover_hash"].as_str(), Some(expected_hash.as_str()));
+        assert_eq!(albums[1]["cover_hash"].as_str(), Some(expected_hash.as_str()));
+
+        // Initial scan with `library_pdf=true` must have persisted `.specz` paths in SQLite.
+        let alb1_id = albums[0]["id"].as_i64().unwrap();
+        let rows1 = db.get_album_raw_results(alb1_id);
+        assert_eq!(rows1.len(), 2);
+        for (_, fpath, spec_p, _, _, _) in &rows1 {
+            let sp = spec_p.as_deref().expect("spec_cache_path populated during scan");
+            assert!(Path::new(sp).is_file(), "missing .specz for {fpath}: {sp}");
+            let hit = try_get_cached_grid(fpath, Some(&specs_dir.to_string_lossy()), Some(sp), None, None);
+            assert!(hit.is_some(), "warm .specz must hit after scan");
+        }
+
+        // Parallel Stage 1 fallback on cold specs dir must also batch-update DB `spec_cache_path`.
+        let cold_specs = dir.join("specs_cold");
+        fs::create_dir_all(&cold_specs).unwrap();
+        let mgr_cold = ScanManager::new(
+            Arc::clone(&db),
+            "17.6",
+            covers_dir.to_string_lossy().into_owned(),
+            cold_specs.to_string_lossy().into_owned(),
+            Arc::new(|_| {}),
+        );
+        let pdf_out = mgr_cold.generate_album_pdf(
+            alb1_id,
+            albums[0]["folder_path"].as_str().unwrap(),
+            Some(&pdf_dir.to_string_lossy()),
+        );
+        assert_eq!(pdf_out["ok"], true);
+        let rows_after = db.get_album_raw_results(alb1_id);
+        for (_, _, spec_p, _, _, _) in &rows_after {
+            let sp = spec_p.as_deref().unwrap();
+            assert!(
+                sp.contains("specs_cold"),
+                "batch_update_track_spec_cache must update DB path to cold specs dir, got {sp}"
+            );
+        }
+
+        // Pause / Resume / Cancel monotonic LibraryState check across multiple albums.
+        let mut pause_folders = Vec::new();
+        for i in 0..4usize {
+            let ad = dir.join(format!("PauseAlb_{i}"));
+            fs::create_dir_all(&ad).unwrap();
+            let raw = make_verbatim_flac_with_tags_and_pic(
+                16384,
+                &format!("Pause Album {i}"),
+                "Movement",
+                1200.0 + (i as f64) * 100.0,
+                None,
+            );
+            fs::write(ad.join("01.flac"), &raw).unwrap();
+            pause_folders.push(ad.to_string_lossy().into_owned());
+        }
+        let n_queued = mgr.enqueue_albums(&pause_folders, None, 1, true);
+        assert_eq!(n_queued, 4);
+        mgr.pause_library();
+        let mut saw_paused = false;
+        for _ in 0..200 {
+            let st = mgr.library_status();
+            if st["state"] == "paused" {
+                saw_paused = true;
+                break;
+            }
+            if st["state"] == "idle" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if saw_paused {
+            mgr.resume_library();
+        }
+        assert!(wait_idle(&mgr, Duration::from_secs(20)));
+        assert_eq!(db.get_sidebar_counts()["albums"], 6);
+
+        // Cancel stops scan cleanly and leaves state idle.
+        mgr.enqueue_albums(&pause_folders, None, 2, true);
+        mgr.cancel_library();
+        assert!(wait_idle(&mgr, Duration::from_secs(20)));
+
+        mgr_cold.shutdown();
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

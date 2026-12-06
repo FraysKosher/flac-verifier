@@ -9,7 +9,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { MessageChannel } from 'node:worker_threads';
 import { loadFlacVerifierWasm, supportsWasmSimd128 } from '../flac_verifier_wasm.js';
+import { createScheduler } from '../scheduler.js';
+import { openCache, memoryBackend } from '../cache.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.join(here, '..', 'flac_verifier_wasm.wasm');
@@ -234,4 +237,228 @@ test('WASM buildDiagnosticJson sanitizes local paths and enforces 6500-char GitH
   assert.equal(album.suggested_filename, 'TestAlbum - Diagnostic.json');
   assert.ok(album.issue_url.length <= 6500);
   assert.ok(!album.json_compact.includes('bob'));
+});
+
+test('WASM reusable input buffer retains <= 8 MiB and shrinks after > 8 MiB calls', async () => {
+  const wasmBytes = fs.readFileSync(wasmPath);
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  const ex = instance.exports;
+  const maxRetained = 8 * 1024 * 1024;
+
+  const p1 = ex.fv_ensure_input_buf(1024 * 1024) >>> 0;
+  assert.ok(p1 !== 0);
+  const cap1 = ex.fv_input_buf_cap() >>> 0;
+  assert.ok(cap1 >= 1024 * 1024 && cap1 <= maxRetained);
+
+  ex.fv_input_buf_release();
+  assert.equal(ex.fv_input_buf_cap() >>> 0, cap1);
+
+  const p2 = ex.fv_ensure_input_buf(512 * 1024) >>> 0;
+  assert.equal(p2, p1, 'buffer <= retained capacity must reuse pointer without reallocating');
+
+  const pBig = ex.fv_ensure_input_buf(maxRetained + 65536) >>> 0;
+  assert.ok(pBig !== 0);
+  assert.ok((ex.fv_input_buf_cap() >>> 0) > maxRetained);
+
+  ex.fv_input_buf_release();
+  assert.ok((ex.fv_input_buf_cap() >>> 0) <= maxRetained, 'buffer > 8 MiB must shrink on release');
+
+  const engine = await loadFlacVerifierWasm(wasmBytes);
+  const f16 = makeSyntheticFlac({ sampleRate: 44100, bitsPerSample: 16, channels: 2, numFrames: 4096 });
+  engine.analyzeFlacBytes(f16, 'reuse.flac', { mode: 'full' });
+  assert.ok(engine.inputBufferCapacity() > 0 && engine.inputBufferCapacity() <= maxRetained);
+});
+
+test('WASM gridBytes ArrayBuffer is transferable zero-copy and applyAlbumCoherenceJson matches', async () => {
+  const engine = await loadFlacVerifierWasm(fs.readFileSync(wasmPath));
+  const f16 = makeSyntheticFlac({ sampleRate: 44100, bitsPerSample: 16, channels: 2, numFrames: 44100 });
+  const f24 = makeSyntheticFlac({ sampleRate: 96000, bitsPerSample: 24, channels: 2, numFrames: 48000 });
+
+  const combined = engine.analyzeFlacAndSpectrogram(f16, 'transfer.flac', {
+    mode: 'full',
+    width: 720,
+    height: 320,
+  });
+  assert.ok(combined.spec !== null);
+  const expectedCopy = new Uint8Array(combined.spec.gridBytes);
+  assert.equal(combined.spec.gridBytes.byteOffset, 0);
+  assert.equal(combined.spec.gridBytes.buffer.byteLength, expectedCopy.byteLength);
+
+  const { port1, port2 } = new MessageChannel();
+  const received = await new Promise((resolve) => {
+    port2.once('message', (msg) => resolve(msg));
+    port1.postMessage(combined.spec, [combined.spec.gridBytes.buffer]);
+  });
+  port1.close();
+  port2.close();
+
+  assert.equal(combined.spec.gridBytes.buffer.byteLength, 0, 'sender ArrayBuffer should be neutered');
+  assert.deepEqual(received.gridBytes, expectedCopy);
+
+  const r24 = engine.analyzeFlacBytes(f24, 't24.flac', { mode: 'full' });
+  const objOut = engine.applyAlbumCoherence([combined.result, r24]);
+  const rawOut = engine.applyAlbumCoherenceJson(JSON.stringify([combined.result, r24]));
+  assert.deepEqual(rawOut, objOut);
+});
+
+test('scheduler skips disposition RPC when attached, bounds prefetch, and orders overlapping albums', async () => {
+  let dispositionCalls = 0;
+  let inFlightPrefetches = 0;
+  let maxInFlightPrefetches = 0;
+  const maxConcurrentBytes = { cur: 0, max: 0 };
+
+  const albums = ['AlbumA', 'AlbumB', 'AlbumC'].map((alb) => ({
+    key: alb,
+    label: alb,
+    tracks: Array.from({ length: 4 }, (_, i) => {
+      const name = `0${i + 1}.flac`;
+      const size = 20 * 1024 * 1024; // 20 MiB -> max 2 files (40 MiB <= 64 MiB)
+      return {
+        relPath: `${alb}/${name}`,
+        vpath: `/albums/${alb}/${name}`,
+        file: {
+          name,
+          size,
+          lastModified: 1,
+          async arrayBuffer() {
+            inFlightPrefetches += 1;
+            maxConcurrentBytes.cur += size;
+            maxInFlightPrefetches = Math.max(maxInFlightPrefetches, inFlightPrefetches);
+            maxConcurrentBytes.max = Math.max(maxConcurrentBytes.max, maxConcurrentBytes.cur);
+            await new Promise((r) => setTimeout(r, 2));
+            inFlightPrefetches -= 1;
+            maxConcurrentBytes.cur -= size;
+            return new ArrayBuffer(8);
+          },
+        },
+      };
+    }),
+  }));
+
+  const events = [];
+  const workerFactory = () => ({
+    terminated: false,
+    terminate() { this.terminated = true; },
+    postMessage(m) {
+      if (this.terminated) return;
+      const reply = (d, delay = 1) => setTimeout(() => !this.terminated && this.onmessage({ data: d }), delay);
+      if (m.type === 'init') return reply({ type: 'ready', engineVersion: '17.6' });
+      if (m.type === 'analyze') {
+        // Make AlbumA slower than AlbumB to exercise overlapping completion order.
+        const delay = m.vpath.includes('AlbumA') ? 12 : 2;
+        return reply({
+          type: 'result',
+          id: m.id,
+          json: JSON.stringify({ ruta: m.vpath, veredicto: 'GENUINE LOSSLESS' }),
+          png: null,
+          spec: null,
+          disposition: 'deferred',
+        }, delay);
+      }
+      if (m.fn === 'sort_names') {
+        return reply({ type: 'return', id: m.id, value: JSON.stringify(JSON.parse(m.args[0]).sort()) });
+      }
+      if (m.fn === 'disposition') {
+        dispositionCalls += 1;
+        return reply({ type: 'return', id: m.id, value: 'deferred' });
+      }
+      if (m.fn === 'album_coherence') {
+        return reply({ type: 'return', id: m.id, value: m.args[0] });
+      }
+    },
+  });
+
+  const sched = createScheduler({
+    workerFactory,
+    poolSize: 4,
+    cache: openCache(memoryBackend()),
+    onEvent: (e) => events.push(e),
+    base: '/',
+  });
+  await sched.run(albums, { mode: 'full', seconds: 15, ignoreCache: true });
+
+  assert.equal(dispositionCalls, 0, 'disposition RPC must be skipped when worker attaches disposition');
+  assert.ok(maxInFlightPrefetches <= 2, `expected <= 2 concurrent prefetches, got ${maxInFlightPrefetches}`);
+  assert.ok(maxConcurrentBytes.max <= 64 * 1024 * 1024, `prefetch exceeded 64 MiB: ${maxConcurrentBytes.max}`);
+
+  const doneOrder = events.filter((e) => e.type === 'album-done').map((e) => e.album);
+  assert.deepEqual(doneOrder, ['AlbumA', 'AlbumB', 'AlbumC']);
+  const trackAlbums = events.filter((e) => e.type === 'track').map((e) => e.album);
+  assert.deepEqual(trackAlbums, [
+    'AlbumA', 'AlbumA', 'AlbumA', 'AlbumA',
+    'AlbumB', 'AlbumB', 'AlbumB', 'AlbumB',
+    'AlbumC', 'AlbumC', 'AlbumC', 'AlbumC',
+  ]);
+});
+
+const PARITY_CORPUS_DIR = process.env.FLAC_VERIFIER_PARITY_CORPUS_DIR || '';
+const BASELINE_NDJSON = process.env.FLAC_VERIFIER_BASELINE_NDJSON || '';
+const BASELINE_GRIDS_DIR = process.env.FLAC_VERIFIER_BASELINE_GRIDS_DIR || '';
+const HAS_PARITY_BASELINE = Boolean(
+  PARITY_CORPUS_DIR
+  && BASELINE_NDJSON
+  && fs.existsSync(PARITY_CORPUS_DIR)
+  && fs.existsSync(BASELINE_NDJSON),
+);
+
+test('WASM matches baseline album verdicts, scores, and spectrogram grids (<= 1 ULP)', {
+  skip: !HAS_PARITY_BASELINE && 'Set FLAC_VERIFIER_PARITY_CORPUS_DIR and FLAC_VERIFIER_BASELINE_NDJSON to run corpus parity test',
+}, async () => {
+  const engine = await loadFlacVerifierWasm(fs.readFileSync(wasmPath));
+  const baselineByFile = new Map();
+  for (const line of fs.readFileSync(BASELINE_NDJSON, 'utf8').trim().split(/\r?\n/)) {
+    const obj = JSON.parse(line);
+    if (obj.tipo === 'resultado') baselineByFile.set(obj.archivo, obj);
+  }
+
+  const files = fs.readdirSync(PARITY_CORPUS_DIR)
+    .filter((f) => f.toLowerCase().endsWith('.flac'))
+    .sort();
+  assert.ok(files.length > 0, 'expected at least one .flac file in parity corpus directory');
+
+  const checkGrids = Boolean(BASELINE_GRIDS_DIR && fs.existsSync(BASELINE_GRIDS_DIR));
+  const trackResults = [];
+  for (const fname of files) {
+    const raw = fs.readFileSync(path.join(PARITY_CORPUS_DIR, fname));
+    const { result, spec } = engine.analyzeFlacAndSpectrogram(raw, fname, {
+      mode: 'full',
+      width: 720,
+      height: 320,
+    });
+    result.ruta = `/albums/parity/${fname}`;
+    trackResults.push(result);
+
+    if (checkGrids) {
+      assert.ok(spec !== null, `expected spectrogram for ${fname}`);
+      const stem = path.parse(fname).name;
+      const gridPath = path.join(BASELINE_GRIDS_DIR, `${stem}.grid.bin`);
+      if (fs.existsSync(gridPath)) {
+        const baseGrid = fs.readFileSync(gridPath);
+        assert.equal(spec.gridBytes.length, baseGrid.length);
+        let maxPixelDiff = 0;
+        for (let i = 0; i < baseGrid.length; i++) {
+          const d = Math.abs(spec.gridBytes[i] - baseGrid[i]);
+          if (d > maxPixelDiff) maxPixelDiff = d;
+        }
+        // Native x86_64 baseline uses FMA while wasm32 simd128 rounds per-op (<= 1 ULP at u8 bin boundary).
+        assert.ok(maxPixelDiff <= 1, `expected maxPixelDiff <= 1 for ${fname}, got ${maxPixelDiff}`);
+      }
+    }
+  }
+
+  const coh = engine.applyAlbumCoherence(trackResults);
+  for (const res of coh.results) {
+    const base = baselineByFile.get(res.archivo);
+    assert.ok(base, `missing baseline entry for ${res.archivo}`);
+    assert.equal(res.veredicto, base.veredicto, `veredicto mismatch for ${res.archivo}`);
+    assert.equal(res.score, base.score, `score mismatch for ${res.archivo}`);
+    assert.deepEqual(res.esp.finding_codes, base.esp.finding_codes);
+    assert.deepEqual(res.esp.familias_evidencia_lossy, base.esp.familias_evidencia_lossy);
+    assert.deepEqual(res.md5, base.md5);
+    assert.deepEqual(res.accuraterip, base.accuraterip);
+    assert.deepEqual(res.bdi, base.bdi);
+    assert.deepEqual(res.clip, base.clip);
+    assert.equal(res.coherencia_album ?? false, base.coherencia_album ?? false);
+    assert.equal(res.album_coherence_action ?? null, base.album_coherence_action ?? null);
+  }
 });

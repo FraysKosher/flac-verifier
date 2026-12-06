@@ -856,6 +856,22 @@ impl Radix2Plan {
     /// using multiplication-free len=2/4 stages and fused Radix-4 butterflies for len>=8.
     #[inline]
     pub fn process_batch8_fwd(&self, re: &mut [[f32; 8]], im: &mut [[f32; 8]]) {
+        self.process_batch8_fwd_mode::<false>(re, im);
+    }
+
+    /// FMA-matched variant of `process_batch8_fwd` matching `Radix2Plan::process_in_place`
+    /// bit-for-bit on AVX2+FMA and NEON so batched `RealFftPlan` paths preserve exact parity.
+    #[inline]
+    pub(crate) fn process_batch8_fwd_fma(&self, re: &mut [[f32; 8]], im: &mut [[f32; 8]]) {
+        self.process_batch8_fwd_mode::<true>(re, im);
+    }
+
+    #[inline]
+    fn process_batch8_fwd_mode<const USE_FMA: bool>(
+        &self,
+        re: &mut [[f32; 8]],
+        im: &mut [[f32; 8]],
+    ) {
         let n = self.n;
         assert_eq!(re.len(), n, "Radix2Plan::process_batch8_fwd re length mismatch");
         assert_eq!(im.len(), n, "Radix2Plan::process_batch8_fwd im length mismatch");
@@ -866,7 +882,7 @@ impl Radix2Plan {
         if cpu_has_avx2_fma() {
             // SAFETY: `re.len() == im.len() == self.n` verified above and runtime `avx2` + `fma` verified.
             unsafe {
-                self.process_batch8_fwd_avx2(re, im);
+                self.process_batch8_fwd_avx2::<USE_FMA>(re, im);
             }
             return;
         }
@@ -874,7 +890,7 @@ impl Radix2Plan {
         if cpu_has_neon() {
             // SAFETY: `re.len() == im.len() == self.n` verified above and runtime `neon` verified.
             unsafe {
-                self.process_batch8_fwd_neon(re, im);
+                self.process_batch8_fwd_neon::<USE_FMA>(re, im);
             }
             return;
         }
@@ -892,22 +908,32 @@ impl Radix2Plan {
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[target_feature(enable = "avx2", enable = "fma")]
-    unsafe fn process_batch8_fwd_avx2(&self, re: &mut [[f32; 8]], im: &mut [[f32; 8]]) {
+    unsafe fn process_batch8_fwd_avx2<const USE_FMA: bool>(
+        &self,
+        re: &mut [[f32; 8]],
+        im: &mut [[f32; 8]],
+    ) {
         #[cfg(target_arch = "x86")]
         use std::arch::x86::*;
         #[cfg(target_arch = "x86_64")]
         use std::arch::x86_64::*;
 
         #[inline(always)]
-        unsafe fn cmul_s8_avx2(
+        unsafe fn cmul_s8_avx2<const USE_FMA: bool>(
             ar: __m256,
             ai: __m256,
             tr: __m256,
             ti: __m256,
         ) -> (__m256, __m256) {
-            let rr = _mm256_fmsub_ps(ar, tr, _mm256_mul_ps(ai, ti));
-            let ri = _mm256_fmadd_ps(ar, ti, _mm256_mul_ps(ai, tr));
-            (rr, ri)
+            if USE_FMA {
+                let rr = _mm256_fmsub_ps(ar, tr, _mm256_mul_ps(ai, ti));
+                let ri = _mm256_fmadd_ps(ai, tr, _mm256_mul_ps(ar, ti));
+                (rr, ri)
+            } else {
+                let rr = _mm256_sub_ps(_mm256_mul_ps(ar, tr), _mm256_mul_ps(ai, ti));
+                let ri = _mm256_add_ps(_mm256_mul_ps(ar, ti), _mm256_mul_ps(ai, tr));
+                (rr, ri)
+            }
         }
 
         let n = self.n;
@@ -1001,7 +1027,7 @@ impl Radix2Plan {
 
                     let x0r = _mm256_loadu_ps(re_ptr.add(i0));
                     let x0i = _mm256_loadu_ps(im_ptr.add(i0));
-                    let (t1r, t1i) = cmul_s8_avx2(
+                    let (t1r, t1i) = cmul_s8_avx2::<USE_FMA>(
                         _mm256_loadu_ps(re_ptr.add(i1)),
                         _mm256_loadu_ps(im_ptr.add(i1)),
                         w1r,
@@ -1014,7 +1040,7 @@ impl Radix2Plan {
 
                     let x2r = _mm256_loadu_ps(re_ptr.add(i2));
                     let x2i = _mm256_loadu_ps(im_ptr.add(i2));
-                    let (t3r, t3i) = cmul_s8_avx2(
+                    let (t3r, t3i) = cmul_s8_avx2::<USE_FMA>(
                         _mm256_loadu_ps(re_ptr.add(i3)),
                         _mm256_loadu_ps(im_ptr.add(i3)),
                         w1r,
@@ -1025,8 +1051,8 @@ impl Radix2Plan {
                     let a3r = _mm256_sub_ps(x2r, t3r);
                     let a3i = _mm256_sub_ps(x2i, t3i);
 
-                    let (p2r, p2i) = cmul_s8_avx2(a2r, a2i, w2r, w2i);
-                    let (p3r, p3i) = cmul_s8_avx2(a3r, a3i, w2qr, w2qi);
+                    let (p2r, p2i) = cmul_s8_avx2::<USE_FMA>(a2r, a2i, w2r, w2i);
+                    let (p3r, p3i) = cmul_s8_avx2::<USE_FMA>(a3r, a3i, w2qr, w2qi);
 
                     _mm256_storeu_ps(re_ptr.add(i0), _mm256_add_ps(a0r, p2r));
                     _mm256_storeu_ps(im_ptr.add(i0), _mm256_add_ps(a0i, p2i));
@@ -1055,7 +1081,7 @@ impl Radix2Plan {
                 let w = *stage_tw.get_unchecked(k);
                 let wr = _mm256_set1_ps(w.re);
                 let wi = _mm256_set1_ps(w.im);
-                let (vr, vi) = cmul_s8_avx2(
+                let (vr, vi) = cmul_s8_avx2::<USE_FMA>(
                     _mm256_loadu_ps(re_ptr.add(i1)),
                     _mm256_loadu_ps(im_ptr.add(i1)),
                     wr,
@@ -1071,19 +1097,29 @@ impl Radix2Plan {
 
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
-    unsafe fn process_batch8_fwd_neon(&self, re: &mut [[f32; 8]], im: &mut [[f32; 8]]) {
+    unsafe fn process_batch8_fwd_neon<const USE_FMA: bool>(
+        &self,
+        re: &mut [[f32; 8]],
+        im: &mut [[f32; 8]],
+    ) {
         use std::arch::aarch64::*;
 
         #[inline(always)]
-        unsafe fn cmul_s4_neon(
+        unsafe fn cmul_s4_neon<const USE_FMA: bool>(
             ar: float32x4_t,
             ai: float32x4_t,
             tr: float32x4_t,
             ti: float32x4_t,
         ) -> (float32x4_t, float32x4_t) {
-            let rr = vfmsq_f32(vmulq_f32(ar, tr), ai, ti);
-            let ri = vfmaq_f32(vmulq_f32(ai, tr), ar, ti);
-            (rr, ri)
+            if USE_FMA {
+                let rr = vfmsq_f32(vmulq_f32(ar, tr), ai, ti);
+                let ri = vfmaq_f32(vmulq_f32(ai, tr), ar, ti);
+                (rr, ri)
+            } else {
+                let rr = vsubq_f32(vmulq_f32(ar, tr), vmulq_f32(ai, ti));
+                let ri = vaddq_f32(vmulq_f32(ai, tr), vmulq_f32(ar, ti));
+                (rr, ri)
+            }
         }
 
         let n = self.n;
@@ -1177,7 +1213,7 @@ impl Radix2Plan {
 
                         let x0r = vld1q_f32(re_ptr.add(i0));
                         let x0i = vld1q_f32(im_ptr.add(i0));
-                        let (t1r, t1i) = cmul_s4_neon(
+                        let (t1r, t1i) = cmul_s4_neon::<USE_FMA>(
                             vld1q_f32(re_ptr.add(i1)),
                             vld1q_f32(im_ptr.add(i1)),
                             w1r,
@@ -1190,7 +1226,7 @@ impl Radix2Plan {
 
                         let x2r = vld1q_f32(re_ptr.add(i2));
                         let x2i = vld1q_f32(im_ptr.add(i2));
-                        let (t3r, t3i) = cmul_s4_neon(
+                        let (t3r, t3i) = cmul_s4_neon::<USE_FMA>(
                             vld1q_f32(re_ptr.add(i3)),
                             vld1q_f32(im_ptr.add(i3)),
                             w1r,
@@ -1201,8 +1237,8 @@ impl Radix2Plan {
                         let a3r = vsubq_f32(x2r, t3r);
                         let a3i = vsubq_f32(x2i, t3i);
 
-                        let (p2r, p2i) = cmul_s4_neon(a2r, a2i, w2r, w2i);
-                        let (p3r, p3i) = cmul_s4_neon(a3r, a3i, w2qr, w2qi);
+                        let (p2r, p2i) = cmul_s4_neon::<USE_FMA>(a2r, a2i, w2r, w2i);
+                        let (p3r, p3i) = cmul_s4_neon::<USE_FMA>(a3r, a3i, w2qr, w2qi);
 
                         vst1q_f32(re_ptr.add(i0), vaddq_f32(a0r, p2r));
                         vst1q_f32(im_ptr.add(i0), vaddq_f32(a0i, p2i));
@@ -1233,7 +1269,7 @@ impl Radix2Plan {
                     let i1 = (k + half) * 8 + half_off;
                     let ur = vld1q_f32(re_ptr.add(i0));
                     let ui = vld1q_f32(im_ptr.add(i0));
-                    let (vr, vi) = cmul_s4_neon(
+                    let (vr, vi) = cmul_s4_neon::<USE_FMA>(
                         vld1q_f32(re_ptr.add(i1)),
                         vld1q_f32(im_ptr.add(i1)),
                         wr,
@@ -2766,7 +2802,6 @@ impl Dct4Plan {
         let re_ptr = scratch.re.as_mut_ptr() as *mut f32;
         let im_ptr = scratch.im.as_mut_ptr() as *mut f32;
         let out_ptr = scratch.out.as_mut_ptr() as *mut f32;
-        let zero = _mm256_setzero_ps();
         let neg_zero = _mm256_set1_ps(-0.0_f32);
 
         for m in 0..q {
@@ -2777,7 +2812,10 @@ impl Dct4Plan {
             let wd = _mm256_set1_ps(*win_ptr.add(idx_d));
             let sc = _mm256_loadu_ps(sig_ptr.add(idx_c));
             let sd = _mm256_loadu_ps(sig_ptr.add(idx_d));
-            let zr = _mm256_sub_ps(zero, _mm256_fmadd_ps(sc, wc, _mm256_mul_ps(sd, wd)));
+            let zr = _mm256_sub_ps(
+                _mm256_xor_ps(_mm256_mul_ps(sc, wc), neg_zero),
+                _mm256_mul_ps(sd, wd),
+            );
 
             let j_im = half - 1 - i_re;
             let idx_a = j_im;
@@ -2786,13 +2824,13 @@ impl Dct4Plan {
             let wb = _mm256_set1_ps(*win_ptr.add(idx_b));
             let sa = _mm256_loadu_ps(sig_ptr.add(idx_a));
             let sb = _mm256_loadu_ps(sig_ptr.add(idx_b));
-            let zi = _mm256_fmsub_ps(sa, wa, _mm256_mul_ps(sb, wb));
+            let zi = _mm256_sub_ps(_mm256_mul_ps(sa, wa), _mm256_mul_ps(sb, wb));
 
             let tw = *self.pre_tw.get_unchecked(m);
             let tr = _mm256_set1_ps(tw.re);
             let ti = _mm256_set1_ps(tw.im);
-            let pr = _mm256_fmsub_ps(zr, tr, _mm256_mul_ps(zi, ti));
-            let pi = _mm256_fmadd_ps(zr, ti, _mm256_mul_ps(zi, tr));
+            let pr = _mm256_sub_ps(_mm256_mul_ps(zr, tr), _mm256_mul_ps(zi, ti));
+            let pi = _mm256_add_ps(_mm256_mul_ps(zr, ti), _mm256_mul_ps(zi, tr));
             _mm256_storeu_ps(re_ptr.add(m * 8), pr);
             _mm256_storeu_ps(im_ptr.add(m * 8), pi);
         }
@@ -2805,7 +2843,7 @@ impl Dct4Plan {
             let wb = _mm256_set1_ps(*win_ptr.add(idx_b));
             let sa = _mm256_loadu_ps(sig_ptr.add(idx_a));
             let sb = _mm256_loadu_ps(sig_ptr.add(idx_b));
-            let zr = _mm256_fmsub_ps(sa, wa, _mm256_mul_ps(sb, wb));
+            let zr = _mm256_sub_ps(_mm256_mul_ps(sa, wa), _mm256_mul_ps(sb, wb));
 
             let i_im = n - 1 - 2 * m;
             let idx_c = n + half - 1 - i_im;
@@ -2814,20 +2852,23 @@ impl Dct4Plan {
             let wd = _mm256_set1_ps(*win_ptr.add(idx_d));
             let sc = _mm256_loadu_ps(sig_ptr.add(idx_c));
             let sd = _mm256_loadu_ps(sig_ptr.add(idx_d));
-            let zi = _mm256_sub_ps(zero, _mm256_fmadd_ps(sc, wc, _mm256_mul_ps(sd, wd)));
+            let zi = _mm256_sub_ps(
+                _mm256_xor_ps(_mm256_mul_ps(sc, wc), neg_zero),
+                _mm256_mul_ps(sd, wd),
+            );
 
             let tw = *self.pre_tw.get_unchecked(m);
             let tr = _mm256_set1_ps(tw.re);
             let ti = _mm256_set1_ps(tw.im);
-            let pr = _mm256_fmsub_ps(zr, tr, _mm256_mul_ps(zi, ti));
-            let pi = _mm256_fmadd_ps(zr, ti, _mm256_mul_ps(zi, tr));
+            let pr = _mm256_sub_ps(_mm256_mul_ps(zr, tr), _mm256_mul_ps(zi, ti));
+            let pi = _mm256_add_ps(_mm256_mul_ps(zr, ti), _mm256_mul_ps(zi, tr));
             _mm256_storeu_ps(re_ptr.add(m * 8), pr);
             _mm256_storeu_ps(im_ptr.add(m * 8), pi);
         }
 
         match &self.kernel {
             ComplexKernel::Radix2(p) => {
-                p.process_batch8_fwd_avx2(&mut scratch.re, &mut scratch.im);
+                p.process_batch8_fwd_avx2::<false>(&mut scratch.re, &mut scratch.im);
             }
             ComplexKernel::MixedRadix(p) => {
                 p.process_batch8_fwd_avx2(
@@ -2861,8 +2902,8 @@ impl Dct4Plan {
             let tw = *self.post_tw.get_unchecked(r);
             let tr = _mm256_set1_ps(tw.re);
             let ti = _mm256_set1_ps(tw.im);
-            let vr = _mm256_fmsub_ps(xr, tr, _mm256_mul_ps(xi, ti));
-            let vi = _mm256_fmadd_ps(xr, ti, _mm256_mul_ps(xi, tr));
+            let vr = _mm256_sub_ps(_mm256_mul_ps(xr, tr), _mm256_mul_ps(xi, ti));
+            let vi = _mm256_add_ps(_mm256_mul_ps(xr, ti), _mm256_mul_ps(xi, tr));
             _mm256_storeu_ps(out_ptr.add((2 * r) * 8), vr);
             _mm256_storeu_ps(out_ptr.add((n - 1 - 2 * r) * 8), _mm256_xor_ps(vi, neg_zero));
         }
@@ -2906,14 +2947,14 @@ impl Dct4Plan {
             for h in [0usize, 4usize] {
                 let sc = vld1q_f32(sig_ptr.add(idx_c + h));
                 let sd = vld1q_f32(sig_ptr.add(idx_d + h));
-                let zr = vnegq_f32(vfmaq_f32(vmulq_f32(sc, wc), sd, wd));
+                let zr = vnegq_f32(vaddq_f32(vmulq_f32(sc, wc), vmulq_f32(sd, wd)));
 
                 let sa = vld1q_f32(sig_ptr.add(idx_a + h));
                 let sb = vld1q_f32(sig_ptr.add(idx_b + h));
-                let zi = vfmsq_f32(vmulq_f32(sa, wa), sb, wb);
+                let zi = vsubq_f32(vmulq_f32(sa, wa), vmulq_f32(sb, wb));
 
-                let pr = vfmsq_f32(vmulq_f32(zr, tr), zi, ti);
-                let pi = vfmaq_f32(vmulq_f32(zi, tr), zr, ti);
+                let pr = vsubq_f32(vmulq_f32(zr, tr), vmulq_f32(zi, ti));
+                let pi = vaddq_f32(vmulq_f32(zi, tr), vmulq_f32(zr, ti));
                 vst1q_f32(re_ptr.add(m * 8 + h), pr);
                 vst1q_f32(im_ptr.add(m * 8 + h), pi);
             }
@@ -2937,14 +2978,14 @@ impl Dct4Plan {
             for h in [0usize, 4usize] {
                 let sa = vld1q_f32(sig_ptr.add(idx_a + h));
                 let sb = vld1q_f32(sig_ptr.add(idx_b + h));
-                let zr = vfmsq_f32(vmulq_f32(sa, wa), sb, wb);
+                let zr = vsubq_f32(vmulq_f32(sa, wa), vmulq_f32(sb, wb));
 
                 let sc = vld1q_f32(sig_ptr.add(idx_c + h));
                 let sd = vld1q_f32(sig_ptr.add(idx_d + h));
-                let zi = vnegq_f32(vfmaq_f32(vmulq_f32(sc, wc), sd, wd));
+                let zi = vnegq_f32(vaddq_f32(vmulq_f32(sc, wc), vmulq_f32(sd, wd)));
 
-                let pr = vfmsq_f32(vmulq_f32(zr, tr), zi, ti);
-                let pi = vfmaq_f32(vmulq_f32(zi, tr), zr, ti);
+                let pr = vsubq_f32(vmulq_f32(zr, tr), vmulq_f32(zi, ti));
+                let pi = vaddq_f32(vmulq_f32(zi, tr), vmulq_f32(zr, ti));
                 vst1q_f32(re_ptr.add(m * 8 + h), pr);
                 vst1q_f32(im_ptr.add(m * 8 + h), pi);
             }
@@ -2952,7 +2993,7 @@ impl Dct4Plan {
 
         match &self.kernel {
             ComplexKernel::Radix2(p) => {
-                p.process_batch8_fwd_neon(&mut scratch.re, &mut scratch.im);
+                p.process_batch8_fwd_neon::<false>(&mut scratch.re, &mut scratch.im);
             }
             ComplexKernel::MixedRadix(p) => {
                 p.process_batch8_fwd_neon(
@@ -2987,8 +3028,8 @@ impl Dct4Plan {
             for h in [0usize, 4usize] {
                 let xr = vld1q_f32(re_ptr.add(r * 8 + h));
                 let xi = vld1q_f32(im_ptr.add(r * 8 + h));
-                let vr = vfmsq_f32(vmulq_f32(xr, tr), xi, ti);
-                let vi = vfmaq_f32(vmulq_f32(xi, tr), xr, ti);
+                let vr = vsubq_f32(vmulq_f32(xr, tr), vmulq_f32(xi, ti));
+                let vi = vaddq_f32(vmulq_f32(xi, tr), vmulq_f32(xr, ti));
                 vst1q_f32(out_ptr.add((2 * r) * 8 + h), vr);
                 vst1q_f32(out_ptr.add((n - 1 - 2 * r) * 8 + h), vnegq_f32(vi));
             }

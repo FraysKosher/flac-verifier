@@ -781,7 +781,7 @@ unsafe fn unpack_batch8_band_power_avx2(
             let out_r = _mm256_add_ps(even_r, tw_r);
             let out_i = _mm256_add_ps(even_i, tw_i);
             _mm256_max_ps(
-                _mm256_fmadd_ps(out_r, out_r, _mm256_mul_ps(out_i, out_i)),
+                _mm256_add_ps(_mm256_mul_ps(out_r, out_r), _mm256_mul_ps(out_i, out_i)),
                 floor_v,
             )
         };
@@ -842,7 +842,10 @@ unsafe fn unpack_batch8_band_power_neon(
                 let tw_i = vfmaq_f32(vmulq_f32(odd_i, tr), odd_r, ti);
                 let out_r = vaddq_f32(even_r, tw_r);
                 let out_i = vaddq_f32(even_i, tw_i);
-                vmaxq_f32(vfmaq_f32(vmulq_f32(out_r, out_r), out_i, out_i), floor_v)
+                vmaxq_f32(
+                    vaddq_f32(vmulq_f32(out_r, out_r), vmulq_f32(out_i, out_i)),
+                    floor_v,
+                )
             };
             let d0 = vdivq_f64(vcvt_f64_f32(vget_low_f32(p_vec)), gain_v);
             let d1 = vdivq_f64(vcvt_high_f64_f32(p_vec), gain_v);
@@ -1009,7 +1012,7 @@ pub fn analyze_quiet_24bit_floor(
                     }
                 }
 
-                radix2_half.process_batch8_fwd(&mut batch_re, &mut batch_im);
+                radix2_half.process_batch8_fwd_fma(&mut batch_re, &mut batch_im);
 
                 unpack_batch8_band_power(
                     &batch_re,

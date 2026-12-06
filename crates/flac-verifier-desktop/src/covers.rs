@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use flac_verifier_core::batch::natural_sort_key;
 use flac_verifier_core::cache::sha256_bytes;
-use flac_verifier_core::flac_io::{hex_lower, read_flac_pictures};
+use flac_verifier_core::flac_io::{hex_lower, read_flac_pictures, FlacPicture};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ColorType, ImageReader, Rgb, RgbImage};
@@ -247,9 +247,33 @@ pub fn extract_album_cover(
 /// from multiple distinct albums), only embedded `METADATA_BLOCK_PICTURE` art
 /// from that group's tracks is used so a stray `cover.jpg` cannot stamp onto
 /// unrelated albums.
+/// Pre-parsed embedded picture status from a single-open FLAC header scan.
+#[derive(Debug, Clone, Copy)]
+pub enum PreloadedCover<'a> {
+    /// Header bundle was not captured; fall back to `read_flac_pictures`.
+    NotCaptured,
+    /// Header bundle was captured and confirmed no valid embedded picture exists.
+    NoneInFile,
+    /// Front-cover (or first fallback) picture extracted during the single open.
+    Picture(&'a FlacPicture),
+}
+
 pub fn extract_album_cover_with_options(
     album_folder: &str,
     flac_paths: Option<&[String]>,
+    cache_dir: Option<&str>,
+    allow_sidecar: bool,
+) -> Option<String> {
+    extract_album_cover_with_preloaded(album_folder, flac_paths, None, cache_dir, allow_sidecar)
+}
+
+/// Extracts and caches one `320x320` cover for an album group, reusing preloaded
+/// embedded `FlacPicture` metadata captured during the single-open scan pass when
+/// available so already-scanned FLAC files do not need to be reopened.
+pub fn extract_album_cover_with_preloaded(
+    album_folder: &str,
+    flac_paths: Option<&[String]>,
+    preloaded_covers: Option<&[PreloadedCover<'_>]>,
     cache_dir: Option<&str>,
     allow_sidecar: bool,
 ) -> Option<String> {
@@ -279,14 +303,44 @@ pub fn extract_album_cover_with_options(
 
     // 1. Embedded FLAC METADATA_BLOCK_PICTURE (stops at first valid decodable cover).
     let mut seen_digests: HashSet<String> = HashSet::new();
-    for flac_path in &files {
-        for pic in read_flac_pictures(flac_path, MAX_IMAGE_BYTES) {
-            let digest = cover_hash_for_bytes(&pic.data);
-            if !seen_digests.insert(digest) {
-                continue;
+    for (idx, flac_path) in files.iter().enumerate() {
+        let pre = preloaded_covers
+            .and_then(|arr| arr.get(idx))
+            .copied()
+            .unwrap_or(PreloadedCover::NotCaptured);
+        match pre {
+            PreloadedCover::Picture(pic) => {
+                let digest = cover_hash_for_bytes(&pic.data);
+                if seen_digests.insert(digest) {
+                    if let Some(cached) = cache_cover_bytes(&pic.data, cache_dir) {
+                        return Some(cached);
+                    }
+                }
+                // Preloaded first picture failed to decode (corrupt image); fall back
+                // to full picture scan in case another picture block in this file is valid.
+                for fallback_pic in read_flac_pictures(flac_path, MAX_IMAGE_BYTES) {
+                    let d = cover_hash_for_bytes(&fallback_pic.data);
+                    if !seen_digests.insert(d) {
+                        continue;
+                    }
+                    if let Some(cached) = cache_cover_bytes(&fallback_pic.data, cache_dir) {
+                        return Some(cached);
+                    }
+                }
             }
-            if let Some(cached) = cache_cover_bytes(&pic.data, cache_dir) {
-                return Some(cached);
+            PreloadedCover::NoneInFile => {
+                // Header bundle already checked this file and found no valid embedded picture.
+            }
+            PreloadedCover::NotCaptured => {
+                for pic in read_flac_pictures(flac_path, MAX_IMAGE_BYTES) {
+                    let digest = cover_hash_for_bytes(&pic.data);
+                    if !seen_digests.insert(digest) {
+                        continue;
+                    }
+                    if let Some(cached) = cache_cover_bytes(&pic.data, cache_dir) {
+                        return Some(cached);
+                    }
+                }
             }
         }
     }
@@ -390,6 +444,48 @@ mod tests {
 
         let pruned = prune_unused_covers(&HashSet::new(), Some(&dir_s));
         assert_eq!(pruned, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preloaded_cover_skips_disk_open_and_matches_hash() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("test_covers_preloaded");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache_dir = dir.join("cache");
+        let cache_s = cache_dir.to_string_lossy().into_owned();
+
+        let mut png_bytes = Vec::new();
+        let img = RgbImage::from_fn(64, 64, |x, y| Rgb([x as u8, y as u8, 128]));
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let pic = FlacPicture {
+            picture_type: 3,
+            mime_type: "image/png".to_string(),
+            data: png_bytes.clone(),
+        };
+        let missing_flac = dir.join("nonexistent_track.flac").to_string_lossy().into_owned();
+        let preloaded = [PreloadedCover::NoneInFile, PreloadedCover::Picture(&pic)];
+        let files = [missing_flac.clone(), missing_flac];
+        let hash = extract_album_cover_with_preloaded(
+            &dir.to_string_lossy(),
+            Some(&files),
+            Some(&preloaded),
+            Some(&cache_s),
+            false,
+        )
+        .expect("preloaded cover must succeed without opening FLAC on disk");
+        assert_eq!(hash, cover_hash_for_bytes(&png_bytes));
+        assert!(cover_file_path(&hash, Some(&cache_s)).is_some());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

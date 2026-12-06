@@ -15,7 +15,7 @@ use std::f64::consts::PI;
 use serde_json::{json, Map, Value};
 
 use crate::bits::{round_half_even, FRAMES_BY_BLOCK};
-use crate::fft::{cached_radix2_plan, cached_rfft_plan, Complex32};
+use crate::fft::{cached_rfft_plan, Complex32};
 use crate::hires::{analyze_quiet_24bit_floor, assess_hires_authenticity};
 use crate::lattice::{probe_hires_lapped_codec_lattice, probe_lapped_codec_lattice};
 use crate::pillars::{
@@ -1580,10 +1580,17 @@ unsafe fn mean_db_prod8_avx2(slice: &[f32]) -> f64 {
         let v = _mm256_max_ps(_mm256_loadu_ps(ch.as_ptr()), floor_v);
         let lo = _mm256_cvtps_pd(_mm256_castps256_ps128(v));
         let hi = _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1));
-        let prod4 = _mm256_mul_pd(lo, hi);
-        let mut p = [0.0_f64; 4];
-        _mm256_storeu_pd(p.as_mut_ptr(), prod4);
-        let prod = (p[0] * p[1]) * (p[2] * p[3]);
+        // Pair adjacent elements so product matches `((p0*p1)*(p2*p3))*((p4*p5)*(p6*p7))`.
+        let evens = _mm256_unpacklo_pd(lo, hi); // [p0, p4, p2, p6]
+        let odds = _mm256_unpackhi_pd(lo, hi); // [p1, p5, p3, p7]
+        let pair_prod = _mm256_mul_pd(evens, odds); // [p0*p1, p4*p5, p2*p3, p6*p7]
+        let quad = _mm_mul_pd(
+            _mm256_castpd256_pd128(pair_prod),
+            _mm256_extractf128_pd(pair_prod, 1),
+        ); // [(p0*p1)*(p2*p3), (p4*p5)*(p6*p7)]
+        let mut q = [0.0_f64; 2];
+        _mm_storeu_pd(q.as_mut_ptr(), quad);
+        let prod = q[0] * q[1];
         if prod > 1e-300 && prod < 1e300 {
             sum_log10 += prod.log10();
         } else {
@@ -1609,14 +1616,14 @@ unsafe fn mean_db_prod8_neon(slice: &[f32]) -> f64 {
     for ch in chunks {
         let v0 = vmaxq_f32(vld1q_f32(ch.as_ptr()), floor_v);
         let v1 = vmaxq_f32(vld1q_f32(ch.as_ptr().add(4)), floor_v);
-        let d0 = vcvt_f64_f32(vget_low_f32(v0));
-        let d1 = vcvt_high_f64_f32(v0);
-        let d2 = vcvt_f64_f32(vget_low_f32(v1));
-        let d3 = vcvt_high_f64_f32(v1);
-        let p01 = vmulq_f64(d0, d1);
-        let p23 = vmulq_f64(d2, d3);
-        let p4 = vmulq_f64(p01, p23);
-        let prod = vgetq_lane_f64(p4, 0) * vgetq_lane_f64(p4, 1);
+        let d0 = vcvt_f64_f32(vget_low_f32(v0)); // [p0, p1]
+        let d1 = vcvt_high_f64_f32(v0); // [p2, p3]
+        let d2 = vcvt_f64_f32(vget_low_f32(v1)); // [p4, p5]
+        let d3 = vcvt_high_f64_f32(v1); // [p6, p7]
+        let q_lo = vmulq_f64(vuzp1q_f64(d0, d1), vuzp2q_f64(d0, d1)); // [p0*p1, p2*p3]
+        let q_hi = vmulq_f64(vuzp1q_f64(d2, d3), vuzp2q_f64(d2, d3)); // [p4*p5, p6*p7]
+        let quad = vmulq_f64(vtrn1q_f64(q_lo, q_hi), vtrn2q_f64(q_lo, q_hi));
+        let prod = vgetq_lane_f64(quad, 0) * vgetq_lane_f64(quad, 1);
         if prod > 1e-300 && prod < 1e300 {
             sum_log10 += prod.log10();
         } else {
@@ -1641,14 +1648,14 @@ unsafe fn mean_db_prod8_wasm_simd128(slice: &[f32]) -> f64 {
     for ch in chunks {
         let v0 = f32x4_pmax(floor_v, v128_load(ch.as_ptr() as *const v128));
         let v1 = f32x4_pmax(floor_v, v128_load(ch.as_ptr().add(4) as *const v128));
-        let d0 = f64x2_promote_low_f32x4(v0);
-        let d1 = f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 0, 1>(v0, v0));
-        let d2 = f64x2_promote_low_f32x4(v1);
-        let d3 = f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 0, 1>(v1, v1));
-        let p01 = f64x2_mul(d0, d1);
-        let p23 = f64x2_mul(d2, d3);
-        let p4 = f64x2_mul(p01, p23);
-        let prod = f64x2_extract_lane::<0>(p4) * f64x2_extract_lane::<1>(p4);
+        let d0 = f64x2_promote_low_f32x4(v0); // [p0, p1]
+        let d1 = f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 0, 1>(v0, v0)); // [p2, p3]
+        let d2 = f64x2_promote_low_f32x4(v1); // [p4, p5]
+        let d3 = f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 0, 1>(v1, v1)); // [p6, p7]
+        let q_lo = f64x2_mul(i64x2_shuffle::<0, 2>(d0, d1), i64x2_shuffle::<1, 3>(d0, d1));
+        let q_hi = f64x2_mul(i64x2_shuffle::<0, 2>(d2, d3), i64x2_shuffle::<1, 3>(d2, d3));
+        let quad = f64x2_mul(i64x2_shuffle::<0, 2>(q_lo, q_hi), i64x2_shuffle::<1, 3>(q_lo, q_hi));
+        let prod = f64x2_extract_lane::<0>(quad) * f64x2_extract_lane::<1>(quad);
         if prod > 1e-300 && prod < 1e300 {
             sum_log10 += prod.log10();
         } else {
@@ -2556,182 +2563,6 @@ fn select_multichannel_layout(chosen: &[SelectedBlock]) -> (Vec<usize>, Vec<usiz
     (active, pair)
 }
 
-/// Separates complex DFT output `Z = DFT(L + i*R)` of even length `N` into `ZL[0..=N/2]` and `ZR[0..=N/2]`.
-#[inline]
-pub(crate) fn unpack_stereo_complex_to_lr(
-    packed: &[Complex32],
-    zl: &mut [Complex32],
-    zr: &mut [Complex32],
-) {
-    let n = packed.len();
-    assert!(n >= 2 && n.is_multiple_of(2), "unpack_stereo_complex_to_lr requires even N >= 2");
-    let half = n / 2;
-    assert!(zl.len() > half && zr.len() > half, "unpack_stereo_complex_to_lr output too small");
-
-    let z0 = packed[0];
-    zl[0] = Complex32::new(z0.re, 0.0);
-    zr[0] = Complex32::new(z0.im, 0.0);
-    let zh = packed[half];
-    zl[half] = Complex32::new(zh.re, 0.0);
-    zr[half] = Complex32::new(zh.im, 0.0);
-
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if half >= 8 && crate::fft::cpu_has_avx2_fma() {
-        // SAFETY: `n >= 16`, `zl.len() > half`, `zr.len() > half`, runtime `avx2` verified.
-        unsafe {
-            unpack_stereo_complex_to_lr_avx2(packed, zl, zr);
-        }
-        return;
-    }
-    #[cfg(target_arch = "aarch64")]
-    if half >= 4 && crate::fft::cpu_has_neon() {
-        // SAFETY: `n >= 8`, `zl.len() > half`, `zr.len() > half`, runtime `neon` verified.
-        unsafe {
-            unpack_stereo_complex_to_lr_neon(packed, zl, zr);
-        }
-        return;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if half >= 4 {
-        // SAFETY: `n >= 8`, `zl.len() > half`, `zr.len() > half`, `simd128` active.
-        unsafe {
-            unpack_stereo_complex_to_lr_wasm_simd128(packed, zl, zr);
-        }
-        return;
-    }
-
-    for b in 1..half {
-        let zp = packed[b];
-        let zm = packed[n - b];
-        zl[b] = Complex32::new(0.5 * (zp.re + zm.re), 0.5 * (zp.im - zm.im));
-        zr[b] = Complex32::new(0.5 * (zp.im + zm.im), 0.5 * (zm.re - zp.re));
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn unpack_stereo_complex_to_lr_avx2(
-    packed: &[Complex32],
-    zl: &mut [Complex32],
-    zr: &mut [Complex32],
-) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let n = packed.len();
-    let half = n / 2;
-    let p_ptr = packed.as_ptr() as *const f32;
-    let l_ptr = zl.as_mut_ptr() as *mut f32;
-    let r_ptr = zr.as_mut_ptr() as *mut f32;
-    let half_v = _mm256_set1_ps(0.5_f32);
-    let conj_mask = _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0);
-
-    let mut b = 1usize;
-    while b + 4 <= half {
-        let zp = _mm256_loadu_ps(p_ptr.add(b * 2));
-        let raw_m = _mm256_loadu_ps(p_ptr.add((n - b - 3) * 2));
-        let h_swap = _mm256_permute2f128_ps(raw_m, raw_m, 0x01);
-        let zm = _mm256_permute_ps(h_swap, 0x4E);
-        let zm_conj = _mm256_xor_ps(zm, conj_mask);
-        let zl_v = _mm256_mul_ps(half_v, _mm256_add_ps(zp, zm_conj));
-        let diff = _mm256_mul_ps(half_v, _mm256_sub_ps(zp, zm_conj));
-        let zr_v = _mm256_xor_ps(_mm256_permute_ps(diff, 0xB1), conj_mask);
-        _mm256_storeu_ps(l_ptr.add(b * 2), zl_v);
-        _mm256_storeu_ps(r_ptr.add(b * 2), zr_v);
-        b += 4;
-    }
-    while b < half {
-        let zp = *packed.get_unchecked(b);
-        let zm = *packed.get_unchecked(n - b);
-        *zl.get_unchecked_mut(b) = Complex32::new(0.5 * (zp.re + zm.re), 0.5 * (zp.im - zm.im));
-        *zr.get_unchecked_mut(b) = Complex32::new(0.5 * (zp.im + zm.im), 0.5 * (zm.re - zp.re));
-        b += 1;
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn unpack_stereo_complex_to_lr_neon(
-    packed: &[Complex32],
-    zl: &mut [Complex32],
-    zr: &mut [Complex32],
-) {
-    use std::arch::aarch64::*;
-
-    let n = packed.len();
-    let half = n / 2;
-    let p_ptr = packed.as_ptr() as *const f32;
-    let l_ptr = zl.as_mut_ptr() as *mut f32;
-    let r_ptr = zr.as_mut_ptr() as *mut f32;
-    let half_v = vdupq_n_f32(0.5_f32);
-    let conj_arr: [u32; 4] = [0, 0x8000_0000, 0, 0x8000_0000];
-    let conj_mask = vld1q_u32(conj_arr.as_ptr());
-
-    let mut b = 1usize;
-    while b + 2 <= half {
-        let zp = vld1q_f32(p_ptr.add(b * 2));
-        let raw_m = vld1q_f32(p_ptr.add((n - b - 1) * 2));
-        let zm = vextq_f32(raw_m, raw_m, 2);
-        let zm_conj = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(zm), conj_mask));
-        let zl_v = vmulq_f32(half_v, vaddq_f32(zp, zm_conj));
-        let diff = vmulq_f32(half_v, vsubq_f32(zp, zm_conj));
-        let zr_v = vreinterpretq_f32_u32(veorq_u32(
-            vreinterpretq_u32_f32(vrev64q_f32(diff)),
-            conj_mask,
-        ));
-        vst1q_f32(l_ptr.add(b * 2), zl_v);
-        vst1q_f32(r_ptr.add(b * 2), zr_v);
-        b += 2;
-    }
-    while b < half {
-        let zp = *packed.get_unchecked(b);
-        let zm = *packed.get_unchecked(n - b);
-        *zl.get_unchecked_mut(b) = Complex32::new(0.5 * (zp.re + zm.re), 0.5 * (zp.im - zm.im));
-        *zr.get_unchecked_mut(b) = Complex32::new(0.5 * (zp.im + zm.im), 0.5 * (zm.re - zp.re));
-        b += 1;
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-unsafe fn unpack_stereo_complex_to_lr_wasm_simd128(
-    packed: &[Complex32],
-    zl: &mut [Complex32],
-    zr: &mut [Complex32],
-) {
-    use core::arch::wasm32::*;
-
-    let n = packed.len();
-    let half = n / 2;
-    let p_ptr = packed.as_ptr() as *const f32;
-    let l_ptr = zl.as_mut_ptr() as *mut f32;
-    let r_ptr = zr.as_mut_ptr() as *mut f32;
-    let half_v = f32x4_splat(0.5_f32);
-    let conj_mask = f32x4(0.0, -0.0, 0.0, -0.0);
-
-    let mut b = 1usize;
-    while b + 2 <= half {
-        let zp = v128_load(p_ptr.add(b * 2) as *const v128);
-        let raw_m = v128_load(p_ptr.add((n - b - 1) * 2) as *const v128);
-        let zm = i32x4_shuffle::<2, 3, 0, 1>(raw_m, raw_m);
-        let zm_conj = v128_xor(zm, conj_mask);
-        let zl_v = f32x4_mul(half_v, f32x4_add(zp, zm_conj));
-        let diff = f32x4_mul(half_v, f32x4_sub(zp, zm_conj));
-        let zr_v = v128_xor(i32x4_shuffle::<1, 0, 3, 2>(diff, diff), conj_mask);
-        v128_store(l_ptr.add(b * 2) as *mut v128, zl_v);
-        v128_store(r_ptr.add(b * 2) as *mut v128, zr_v);
-        b += 2;
-    }
-    while b < half {
-        let zp = *packed.get_unchecked(b);
-        let zm = *packed.get_unchecked(n - b);
-        *zl.get_unchecked_mut(b) = Complex32::new(0.5 * (zp.re + zm.re), 0.5 * (zp.im - zm.im));
-        *zr.get_unchecked_mut(b) = Complex32::new(0.5 * (zp.im + zm.im), 0.5 * (zm.re - zp.re));
-        b += 1;
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn accumulate_stereo_power_cross(
@@ -2894,7 +2725,7 @@ fn accumulate_stereo_power_cross_scalar(
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2", enable = "fma")]
+#[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn accumulate_stereo_power_cross_avx2(
     zl: &[Complex32],
@@ -2941,14 +2772,14 @@ unsafe fn accumulate_stereo_power_cross_avx2(
         let r_re = _mm_shuffle_ps(r_lo, r_hi, 0x88);
         let r_im = _mm_shuffle_ps(r_lo, r_hi, 0xDD);
 
-        let rl = _mm_fmadd_ps(l_re, l_re, _mm_mul_ps(l_im, l_im));
-        let rr = _mm_fmadd_ps(r_re, r_re, _mm_mul_ps(r_im, r_im));
-        let cre = _mm_fmadd_ps(l_re, r_re, _mm_mul_ps(l_im, r_im));
-        let cim = _mm_fmsub_ps(l_im, r_re, _mm_mul_ps(l_re, r_im));
+        let rl = _mm_add_ps(_mm_mul_ps(l_re, l_re), _mm_mul_ps(l_im, l_im));
+        let rr = _mm_add_ps(_mm_mul_ps(r_re, r_re), _mm_mul_ps(r_im, r_im));
+        let cre = _mm_add_ps(_mm_mul_ps(l_re, r_re), _mm_mul_ps(l_im, r_im));
+        let cim = _mm_sub_ps(_mm_mul_ps(l_im, r_re), _mm_mul_ps(l_re, r_im));
 
         let s_re = _mm_mul_ps(half_v, _mm_sub_ps(l_re, r_re));
         let s_im = _mm_mul_ps(half_v, _mm_sub_ps(l_im, r_im));
-        let rs = _mm_fmadd_ps(s_re, s_re, _mm_mul_ps(s_im, s_im));
+        let rs = _mm_add_ps(_mm_mul_ps(s_re, s_re), _mm_mul_ps(s_im, s_im));
         let rm = _mm_max_ps(_mm_sub_ps(_mm_mul_ps(half_v, _mm_add_ps(rl, rr)), rs), floor_v);
         let rs_f = _mm_max_ps(rs, floor_v);
         let pt = _mm_add_ps(rm, rs_f);
@@ -3032,14 +2863,14 @@ unsafe fn accumulate_stereo_power_cross_neon(
         let r_re = rp.0;
         let r_im = rp.1;
 
-        let rl = vfmaq_f32(vmulq_f32(l_re, l_re), l_im, l_im);
-        let rr = vfmaq_f32(vmulq_f32(r_re, r_re), r_im, r_im);
-        let cre = vfmaq_f32(vmulq_f32(l_re, r_re), l_im, r_im);
-        let cim = vfmsq_f32(vmulq_f32(l_im, r_re), l_re, r_im);
+        let rl = vaddq_f32(vmulq_f32(l_re, l_re), vmulq_f32(l_im, l_im));
+        let rr = vaddq_f32(vmulq_f32(r_re, r_re), vmulq_f32(r_im, r_im));
+        let cre = vaddq_f32(vmulq_f32(l_re, r_re), vmulq_f32(l_im, r_im));
+        let cim = vsubq_f32(vmulq_f32(l_im, r_re), vmulq_f32(l_re, r_im));
 
         let s_re = vmulq_f32(half_v, vsubq_f32(l_re, r_re));
         let s_im = vmulq_f32(half_v, vsubq_f32(l_im, r_im));
-        let rs = vfmaq_f32(vmulq_f32(s_re, s_re), s_im, s_im);
+        let rs = vaddq_f32(vmulq_f32(s_re, s_re), vmulq_f32(s_im, s_im));
         let rm = vmaxq_f32(vsubq_f32(vmulq_f32(half_v, vaddq_f32(rl, rr)), rs), floor_v);
         let rs_f = vmaxq_f32(rs, floor_v);
         let pt = vaddq_f32(rm, rs_f);
@@ -3181,9 +3012,10 @@ unsafe fn accumulate_stereo_power_cross_wasm_simd128(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn stereo_batch8_unpack_and_accum(
+fn r2c_batch4_stereo_unpack_and_accum(
     batch_re: &[[f32; 8]],
     batch_im: &[[f32; 8]],
+    unpack_tw: &[Complex32],
     batch_pt: &mut [f32],
     batch_ps: &mut [f32],
     sum_l: &mut [f64],
@@ -3196,13 +3028,12 @@ fn stereo_batch8_unpack_and_accum(
     sum_cross_re: &mut [f64],
     sum_cross_im: &mut [f64],
 ) {
-    let n = batch_re.len();
-    assert!(n >= 2 && n.is_multiple_of(2) && batch_im.len() == n);
-    let half = n / 2;
+    let half = batch_re.len();
+    assert!(half >= 1 && batch_im.len() == half && unpack_tw.len() > half);
     let n_bins = half + 1;
     assert!(
-        batch_pt.len() >= 8 * n_bins
-            && batch_ps.len() >= 8 * n_bins
+        batch_pt.len() >= 4 * n_bins
+            && batch_ps.len() >= 4 * n_bins
             && sum_l.len() >= n_bins
             && sum_r.len() >= n_bins
             && sum_total.len() >= n_bins
@@ -3212,16 +3043,17 @@ fn stereo_batch8_unpack_and_accum(
             && sum_r64.len() >= n_bins
             && sum_cross_re.len() >= n_bins
             && sum_cross_im.len() >= n_bins,
-        "stereo_batch8_unpack_and_accum buffer length invariant violated"
+        "r2c_batch4_stereo_unpack_and_accum buffer length invariant violated"
     );
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if crate::fft::cpu_has_avx2_fma() {
-        // SAFETY: all slice lengths >= `n_bins` / `n` / `8 * n_bins` asserted above; runtime `avx2` + `fma` verified.
+        // SAFETY: all slice lengths >= `n_bins` / `half` / `4 * n_bins` asserted above; runtime `avx2` + `fma` verified.
         unsafe {
-            stereo_batch8_unpack_and_accum_avx2(
+            r2c_batch4_stereo_unpack_and_accum_avx2(
                 batch_re,
                 batch_im,
+                unpack_tw,
                 batch_pt,
                 batch_ps,
                 sum_l,
@@ -3239,11 +3071,12 @@ fn stereo_batch8_unpack_and_accum(
     }
     #[cfg(target_arch = "aarch64")]
     if crate::fft::cpu_has_neon() {
-        // SAFETY: all slice lengths >= `n_bins` / `n` / `8 * n_bins` asserted above; runtime `neon` verified.
+        // SAFETY: all slice lengths >= `n_bins` / `half` / `4 * n_bins` asserted above; runtime `neon` verified.
         unsafe {
-            stereo_batch8_unpack_and_accum_neon(
+            r2c_batch4_stereo_unpack_and_accum_neon(
                 batch_re,
                 batch_im,
+                unpack_tw,
                 batch_pt,
                 batch_ps,
                 sum_l,
@@ -3261,11 +3094,12 @@ fn stereo_batch8_unpack_and_accum(
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        // SAFETY: all slice lengths >= `n_bins` / `n` / `8 * n_bins` asserted above; `simd128` active.
+        // SAFETY: all slice lengths >= `n_bins` / `half` / `4 * n_bins` asserted above; `simd128` active.
         unsafe {
-            stereo_batch8_unpack_and_accum_wasm_simd128(
+            r2c_batch4_stereo_unpack_and_accum_wasm_simd128(
                 batch_re,
                 batch_im,
+                unpack_tw,
                 batch_pt,
                 batch_ps,
                 sum_l,
@@ -3284,42 +3118,46 @@ fn stereo_batch8_unpack_and_accum(
 
     #[allow(unreachable_code)]
     for b in 0..n_bins {
-        let (cl_r, cl_i, cr_r, cr_i) = if b == 0 {
-            (batch_re[0], [0.0_f32; 8], batch_im[0], [0.0_f32; 8])
+        let mut out_re = [0.0_f32; 8];
+        let mut out_im = [0.0_f32; 8];
+        if b == 0 {
+            for lane in 0..8 {
+                out_re[lane] = batch_re[0][lane] + batch_im[0][lane];
+            }
         } else if b == half {
-            (batch_re[half], [0.0_f32; 8], batch_im[half], [0.0_f32; 8])
+            for lane in 0..8 {
+                out_re[lane] = batch_re[0][lane] - batch_im[0][lane];
+            }
         } else {
             let zr_p = batch_re[b];
             let zi_p = batch_im[b];
-            let zr_m = batch_re[n - b];
-            let zi_m = batch_im[n - b];
-            let mut clr = [0.0_f32; 8];
-            let mut cli = [0.0_f32; 8];
-            let mut crr = [0.0_f32; 8];
-            let mut cri = [0.0_f32; 8];
+            let zr_m = batch_re[half - b];
+            let zi_m = batch_im[half - b];
+            let tw = unpack_tw[b];
             for lane in 0..8 {
-                clr[lane] = 0.5 * (zr_p[lane] + zr_m[lane]);
-                cli[lane] = 0.5 * (zi_p[lane] - zi_m[lane]);
-                crr[lane] = 0.5 * (zi_p[lane] + zi_m[lane]);
-                cri[lane] = 0.5 * (zr_m[lane] - zr_p[lane]);
+                let even_re = 0.5_f32 * (zr_p[lane] + zr_m[lane]);
+                let even_im = 0.5_f32 * (zi_p[lane] - zi_m[lane]);
+                let odd_re = 0.5_f32 * (zi_p[lane] + zi_m[lane]);
+                let odd_im = -0.5_f32 * (zr_p[lane] - zr_m[lane]);
+                out_re[lane] = even_re + (odd_re * tw.re - odd_im * tw.im);
+                out_im[lane] = even_im + (odd_im * tw.re + odd_re * tw.im);
             }
-            (clr, cli, crr, cri)
-        };
+        }
 
-        let mut acc_l = 0.0_f64;
-        let mut acc_r = 0.0_f64;
-        let mut acc_l64 = 0.0_f64;
-        let mut acc_r64 = 0.0_f64;
-        let mut acc_cre = 0.0_f64;
-        let mut acc_cim = 0.0_f64;
-        let mut acc_m = 0.0_f64;
-        let mut acc_s = 0.0_f64;
-        let mut acc_t = 0.0_f64;
-        for lane in 0..8 {
-            let lr = cl_r[lane];
-            let li = cl_i[lane];
-            let rr_v = cr_r[lane];
-            let ri_v = cr_i[lane];
+        let mut acc_l = sum_l[b];
+        let mut acc_r = sum_r[b];
+        let mut acc_l64 = sum_l64[b];
+        let mut acc_r64 = sum_r64[b];
+        let mut acc_cre = sum_cross_re[b];
+        let mut acc_cim = sum_cross_im[b];
+        let mut acc_m = sum_mid[b];
+        let mut acc_s = sum_side[b];
+        let mut acc_t = sum_total[b];
+        for lane in 0..4usize {
+            let lr = out_re[lane];
+            let li = out_im[lane];
+            let rr_v = out_re[4 + lane];
+            let ri_v = out_im[4 + lane];
             let rl = lr * lr + li * li;
             let rr = rr_v * rr_v + ri_v * ri_v;
             let s_re = 0.5_f32 * (lr - rr_v);
@@ -3340,24 +3178,25 @@ fn stereo_batch8_unpack_and_accum(
             batch_pt[lane * n_bins + b] = pt;
             batch_ps[lane * n_bins + b] = rs_f;
         }
-        sum_l[b] += acc_l;
-        sum_r[b] += acc_r;
-        sum_l64[b] += acc_l64;
-        sum_r64[b] += acc_r64;
-        sum_cross_re[b] += acc_cre;
-        sum_cross_im[b] += acc_cim;
-        sum_mid[b] += acc_m;
-        sum_side[b] += acc_s;
-        sum_total[b] += acc_t;
+        sum_l[b] = acc_l;
+        sum_r[b] = acc_r;
+        sum_l64[b] = acc_l64;
+        sum_r64[b] = acc_r64;
+        sum_cross_re[b] = acc_cre;
+        sum_cross_im[b] = acc_cim;
+        sum_mid[b] = acc_m;
+        sum_side[b] = acc_s;
+        sum_total[b] = acc_t;
     }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2", enable = "fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn stereo_batch8_unpack_and_accum_avx2(
+unsafe fn r2c_batch4_stereo_unpack_and_accum_avx2(
     batch_re: &[[f32; 8]],
     batch_im: &[[f32; 8]],
+    unpack_tw: &[Complex32],
     batch_pt: &mut [f32],
     batch_ps: &mut [f32],
     sum_l: &mut [f64],
@@ -3376,100 +3215,135 @@ unsafe fn stereo_batch8_unpack_and_accum_avx2(
     use std::arch::x86_64::*;
 
     #[inline(always)]
-    unsafe fn sum8_f32_to_f64(v: __m256) -> f64 {
-        let lo = _mm256_cvtps_pd(_mm256_castps256_ps128(v));
-        let hi = _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1));
-        let s4 = _mm256_add_pd(lo, hi);
-        let lo2 = _mm256_castpd256_pd128(s4);
-        let hi2 = _mm256_extractf128_pd(s4, 1);
-        let s2 = _mm_add_pd(lo2, hi2);
-        let shuf = _mm_unpackhi_pd(s2, s2);
-        _mm_cvtsd_f64(_mm_add_sd(s2, shuf))
+    unsafe fn add4_seq_f32_to_f64(dst: *mut f64, v: __m128) {
+        let d = _mm256_cvtps_pd(v);
+        let mut a = [0.0_f64; 4];
+        _mm256_storeu_pd(a.as_mut_ptr(), d);
+        *dst = (((*dst + a[0]) + a[1]) + a[2]) + a[3];
     }
 
-    let n = batch_re.len();
-    let half = n / 2;
+    let half = batch_re.len();
     let n_bins = half + 1;
     let re_ptr = batch_re.as_ptr() as *const f32;
     let im_ptr = batch_im.as_ptr() as *const f32;
     let pt_ptr = batch_pt.as_mut_ptr();
     let ps_ptr = batch_ps.as_mut_ptr();
-    let half_v = _mm256_set1_ps(0.5_f32);
-    let floor_v = _mm256_set1_ps(FLOOR_F32);
-    let zero_v = _mm256_setzero_ps();
+    let half_v8 = _mm256_set1_ps(0.5_f32);
+    let neg_half_v8 = _mm256_set1_ps(-0.5_f32);
+    let zero_v8 = _mm256_setzero_ps();
+    let half_v4 = _mm_set1_ps(0.5_f32);
+    let floor_v4 = _mm_set1_ps(FLOOR_F32);
 
-    for b in 0..n_bins {
-        let (cl_re, cl_im, cr_re, cr_im) = if b == 0 {
-            (
-                _mm256_loadu_ps(re_ptr),
-                zero_v,
-                _mm256_loadu_ps(im_ptr),
-                zero_v,
-            )
-        } else if b == half {
-            (
-                _mm256_loadu_ps(re_ptr.add(half * 8)),
-                zero_v,
-                _mm256_loadu_ps(im_ptr.add(half * 8)),
-                zero_v,
-            )
-        } else {
-            let zr_p = _mm256_loadu_ps(re_ptr.add(b * 8));
-            let zi_p = _mm256_loadu_ps(im_ptr.add(b * 8));
-            let zr_m = _mm256_loadu_ps(re_ptr.add((n - b) * 8));
-            let zi_m = _mm256_loadu_ps(im_ptr.add((n - b) * 8));
-            (
-                _mm256_mul_ps(half_v, _mm256_add_ps(zr_p, zr_m)),
-                _mm256_mul_ps(half_v, _mm256_sub_ps(zi_p, zi_m)),
-                _mm256_mul_ps(half_v, _mm256_add_ps(zi_p, zi_m)),
-                _mm256_mul_ps(half_v, _mm256_sub_ps(zr_m, zr_p)),
-            )
-        };
+    macro_rules! accum_bin {
+        ($b:expr, $out_re:expr, $out_im:expr) => {{
+            let b = $b;
+            let l_re = _mm256_castps256_ps128($out_re);
+            let r_re = _mm256_extractf128_ps($out_re, 1);
+            let l_im = _mm256_castps256_ps128($out_im);
+            let r_im = _mm256_extractf128_ps($out_im, 1);
 
-        let rl = _mm256_fmadd_ps(cl_re, cl_re, _mm256_mul_ps(cl_im, cl_im));
-        let rr = _mm256_fmadd_ps(cr_re, cr_re, _mm256_mul_ps(cr_im, cr_im));
-        let cre = _mm256_fmadd_ps(cl_re, cr_re, _mm256_mul_ps(cl_im, cr_im));
-        let cim = _mm256_fmsub_ps(cl_im, cr_re, _mm256_mul_ps(cl_re, cr_im));
+            let rl = _mm_add_ps(_mm_mul_ps(l_re, l_re), _mm_mul_ps(l_im, l_im));
+            let rr = _mm_add_ps(_mm_mul_ps(r_re, r_re), _mm_mul_ps(r_im, r_im));
+            let cre = _mm_add_ps(_mm_mul_ps(l_re, r_re), _mm_mul_ps(l_im, r_im));
+            let cim = _mm_sub_ps(_mm_mul_ps(l_im, r_re), _mm_mul_ps(l_re, r_im));
 
-        let s_re = _mm256_mul_ps(half_v, _mm256_sub_ps(cl_re, cr_re));
-        let s_im = _mm256_mul_ps(half_v, _mm256_sub_ps(cl_im, cr_im));
-        let rs = _mm256_fmadd_ps(s_re, s_re, _mm256_mul_ps(s_im, s_im));
-        let rm = _mm256_max_ps(
-            _mm256_sub_ps(_mm256_mul_ps(half_v, _mm256_add_ps(rl, rr)), rs),
-            floor_v,
-        );
-        let rs_f = _mm256_max_ps(rs, floor_v);
-        let pt = _mm256_add_ps(rm, rs_f);
-        let rl_f = _mm256_max_ps(rl, floor_v);
-        let rr_f = _mm256_max_ps(rr, floor_v);
+            let s_re = _mm_mul_ps(half_v4, _mm_sub_ps(l_re, r_re));
+            let s_im = _mm_mul_ps(half_v4, _mm_sub_ps(l_im, r_im));
+            let rs = _mm_add_ps(_mm_mul_ps(s_re, s_re), _mm_mul_ps(s_im, s_im));
+            let rm = _mm_max_ps(
+                _mm_sub_ps(_mm_mul_ps(half_v4, _mm_add_ps(rl, rr)), rs),
+                floor_v4,
+            );
+            let rs_f = _mm_max_ps(rs, floor_v4);
+            let pt = _mm_add_ps(rm, rs_f);
+            let rl_f = _mm_max_ps(rl, floor_v4);
+            let rr_f = _mm_max_ps(rr, floor_v4);
 
-        let mut pt_lanes = [0.0_f32; 8];
-        let mut ps_lanes = [0.0_f32; 8];
-        _mm256_storeu_ps(pt_lanes.as_mut_ptr(), pt);
-        _mm256_storeu_ps(ps_lanes.as_mut_ptr(), rs_f);
-        for lane in 0..8 {
-            *pt_ptr.add(lane * n_bins + b) = pt_lanes[lane];
-            *ps_ptr.add(lane * n_bins + b) = ps_lanes[lane];
-        }
+            let mut pt_lanes = [0.0_f32; 4];
+            let mut ps_lanes = [0.0_f32; 4];
+            _mm_storeu_ps(pt_lanes.as_mut_ptr(), pt);
+            _mm_storeu_ps(ps_lanes.as_mut_ptr(), rs_f);
+            for lane in 0..4usize {
+                *pt_ptr.add(lane * n_bins + b) = pt_lanes[lane];
+                *ps_ptr.add(lane * n_bins + b) = ps_lanes[lane];
+            }
 
-        *sum_l.get_unchecked_mut(b) += sum8_f32_to_f64(rl_f);
-        *sum_r.get_unchecked_mut(b) += sum8_f32_to_f64(rr_f);
-        *sum_l64.get_unchecked_mut(b) += sum8_f32_to_f64(rl);
-        *sum_r64.get_unchecked_mut(b) += sum8_f32_to_f64(rr);
-        *sum_cross_re.get_unchecked_mut(b) += sum8_f32_to_f64(cre);
-        *sum_cross_im.get_unchecked_mut(b) += sum8_f32_to_f64(cim);
-        *sum_mid.get_unchecked_mut(b) += sum8_f32_to_f64(rm);
-        *sum_side.get_unchecked_mut(b) += sum8_f32_to_f64(rs_f);
-        *sum_total.get_unchecked_mut(b) += sum8_f32_to_f64(pt);
+            add4_seq_f32_to_f64(sum_l.as_mut_ptr().add(b), rl_f);
+            add4_seq_f32_to_f64(sum_r.as_mut_ptr().add(b), rr_f);
+            add4_seq_f32_to_f64(sum_l64.as_mut_ptr().add(b), rl);
+            add4_seq_f32_to_f64(sum_r64.as_mut_ptr().add(b), rr);
+            add4_seq_f32_to_f64(sum_cross_re.as_mut_ptr().add(b), cre);
+            add4_seq_f32_to_f64(sum_cross_im.as_mut_ptr().add(b), cim);
+            add4_seq_f32_to_f64(sum_mid.as_mut_ptr().add(b), rm);
+            add4_seq_f32_to_f64(sum_side.as_mut_ptr().add(b), rs_f);
+            add4_seq_f32_to_f64(sum_total.as_mut_ptr().add(b), pt);
+        }};
     }
+
+    let z0_re = _mm256_loadu_ps(re_ptr);
+    let z0_im = _mm256_loadu_ps(im_ptr);
+    accum_bin!(0, _mm256_add_ps(z0_re, z0_im), zero_v8);
+
+    // Match `RealFftPlan::unpack_even_fwd_avx2`: bins `1..tw_lim` use FMA twiddle mul,
+    // while tail bins `tw_lim..half` use scalar non-FMA twiddle mul.
+    let tw_lim = if half >= 4 { 1 + ((half - 1) & !3) } else { 1 };
+    for b in 1..tw_lim {
+        let zk_re = _mm256_loadu_ps(re_ptr.add(b * 8));
+        let zk_im = _mm256_loadu_ps(im_ptr.add(b * 8));
+        let zmk_re = _mm256_loadu_ps(re_ptr.add((half - b) * 8));
+        let zmk_im = _mm256_loadu_ps(im_ptr.add((half - b) * 8));
+
+        let even_re = _mm256_mul_ps(half_v8, _mm256_add_ps(zk_re, zmk_re));
+        let even_im = _mm256_mul_ps(half_v8, _mm256_sub_ps(zk_im, zmk_im));
+        let odd_re = _mm256_mul_ps(half_v8, _mm256_add_ps(zk_im, zmk_im));
+        let odd_im = _mm256_mul_ps(neg_half_v8, _mm256_sub_ps(zk_re, zmk_re));
+
+        let tw = *unpack_tw.get_unchecked(b);
+        let wr = _mm256_set1_ps(tw.re);
+        let wi = _mm256_set1_ps(tw.im);
+        let tw_odd_re = _mm256_fmsub_ps(odd_re, wr, _mm256_mul_ps(odd_im, wi));
+        let tw_odd_im = _mm256_fmadd_ps(odd_im, wr, _mm256_mul_ps(odd_re, wi));
+
+        accum_bin!(
+            b,
+            _mm256_add_ps(even_re, tw_odd_re),
+            _mm256_add_ps(even_im, tw_odd_im)
+        );
+    }
+    for b in tw_lim..half {
+        let zk_re = _mm256_loadu_ps(re_ptr.add(b * 8));
+        let zk_im = _mm256_loadu_ps(im_ptr.add(b * 8));
+        let zmk_re = _mm256_loadu_ps(re_ptr.add((half - b) * 8));
+        let zmk_im = _mm256_loadu_ps(im_ptr.add((half - b) * 8));
+
+        let even_re = _mm256_mul_ps(half_v8, _mm256_add_ps(zk_re, zmk_re));
+        let even_im = _mm256_mul_ps(half_v8, _mm256_sub_ps(zk_im, zmk_im));
+        let odd_re = _mm256_mul_ps(half_v8, _mm256_add_ps(zk_im, zmk_im));
+        let odd_im = _mm256_mul_ps(neg_half_v8, _mm256_sub_ps(zk_re, zmk_re));
+
+        let tw = *unpack_tw.get_unchecked(b);
+        let wr = _mm256_set1_ps(tw.re);
+        let wi = _mm256_set1_ps(tw.im);
+        let tw_odd_re = _mm256_sub_ps(_mm256_mul_ps(odd_re, wr), _mm256_mul_ps(odd_im, wi));
+        let tw_odd_im = _mm256_add_ps(_mm256_mul_ps(odd_im, wr), _mm256_mul_ps(odd_re, wi));
+
+        accum_bin!(
+            b,
+            _mm256_add_ps(even_re, tw_odd_re),
+            _mm256_add_ps(even_im, tw_odd_im)
+        );
+    }
+
+    accum_bin!(half, _mm256_sub_ps(z0_re, z0_im), zero_v8);
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn stereo_batch8_unpack_and_accum_neon(
+unsafe fn r2c_batch4_stereo_unpack_and_accum_neon(
     batch_re: &[[f32; 8]],
     batch_im: &[[f32; 8]],
+    unpack_tw: &[Complex32],
     batch_pt: &mut [f32],
     batch_ps: &mut [f32],
     sum_l: &mut [f64],
@@ -3485,72 +3359,45 @@ unsafe fn stereo_batch8_unpack_and_accum_neon(
     use std::arch::aarch64::*;
 
     #[inline(always)]
-    unsafe fn sum4_f32_to_f64(v: float32x4_t) -> f64 {
+    unsafe fn add4_seq_f32_to_f64(dst: *mut f64, v: float32x4_t) {
         let d0 = vcvt_f64_f32(vget_low_f32(v));
         let d1 = vcvt_high_f64_f32(v);
-        let s = vaddq_f64(d0, d1);
-        vgetq_lane_f64(s, 0) + vgetq_lane_f64(s, 1)
+        *dst = (((*dst + vgetq_lane_f64(d0, 0)) + vgetq_lane_f64(d0, 1))
+            + vgetq_lane_f64(d1, 0))
+            + vgetq_lane_f64(d1, 1);
     }
 
-    let n = batch_re.len();
-    let half = n / 2;
+    let half = batch_re.len();
     let n_bins = half + 1;
     let re_ptr = batch_re.as_ptr() as *const f32;
     let im_ptr = batch_im.as_ptr() as *const f32;
     let pt_ptr = batch_pt.as_mut_ptr();
     let ps_ptr = batch_ps.as_mut_ptr();
     let half_v = vdupq_n_f32(0.5_f32);
+    let neg_half_v = vdupq_n_f32(-0.5_f32);
     let floor_v = vdupq_n_f32(FLOOR_F32);
     let zero_v = vdupq_n_f32(0.0_f32);
 
-    for b in 0..n_bins {
-        let mut acc_l = 0.0_f64;
-        let mut acc_r = 0.0_f64;
-        let mut acc_l64 = 0.0_f64;
-        let mut acc_r64 = 0.0_f64;
-        let mut acc_cre = 0.0_f64;
-        let mut acc_cim = 0.0_f64;
-        let mut acc_m = 0.0_f64;
-        let mut acc_s = 0.0_f64;
-        let mut acc_t = 0.0_f64;
+    macro_rules! accum_bin {
+        ($b:expr, $l_re:expr, $l_im:expr, $r_re:expr, $r_im:expr) => {{
+            let b = $b;
+            let l_re = $l_re;
+            let l_im = $l_im;
+            let r_re = $r_re;
+            let r_im = $r_im;
 
-        for h in [0usize, 4usize] {
-            let (cl_re, cl_im, cr_re, cr_im) = if b == 0 {
-                (
-                    vld1q_f32(re_ptr.add(h)),
-                    zero_v,
-                    vld1q_f32(im_ptr.add(h)),
-                    zero_v,
-                )
-            } else if b == half {
-                (
-                    vld1q_f32(re_ptr.add(half * 8 + h)),
-                    zero_v,
-                    vld1q_f32(im_ptr.add(half * 8 + h)),
-                    zero_v,
-                )
-            } else {
-                let zr_p = vld1q_f32(re_ptr.add(b * 8 + h));
-                let zi_p = vld1q_f32(im_ptr.add(b * 8 + h));
-                let zr_m = vld1q_f32(re_ptr.add((n - b) * 8 + h));
-                let zi_m = vld1q_f32(im_ptr.add((n - b) * 8 + h));
-                (
-                    vmulq_f32(half_v, vaddq_f32(zr_p, zr_m)),
-                    vmulq_f32(half_v, vsubq_f32(zi_p, zi_m)),
-                    vmulq_f32(half_v, vaddq_f32(zi_p, zi_m)),
-                    vmulq_f32(half_v, vsubq_f32(zr_m, zr_p)),
-                )
-            };
+            let rl = vaddq_f32(vmulq_f32(l_re, l_re), vmulq_f32(l_im, l_im));
+            let rr = vaddq_f32(vmulq_f32(r_re, r_re), vmulq_f32(r_im, r_im));
+            let cre = vaddq_f32(vmulq_f32(l_re, r_re), vmulq_f32(l_im, r_im));
+            let cim = vsubq_f32(vmulq_f32(l_im, r_re), vmulq_f32(l_re, r_im));
 
-            let rl = vfmaq_f32(vmulq_f32(cl_re, cl_re), cl_im, cl_im);
-            let rr = vfmaq_f32(vmulq_f32(cr_re, cr_re), cr_im, cr_im);
-            let cre = vfmaq_f32(vmulq_f32(cl_re, cr_re), cl_im, cr_im);
-            let cim = vfmsq_f32(vmulq_f32(cl_im, cr_re), cl_re, cr_im);
-
-            let s_re = vmulq_f32(half_v, vsubq_f32(cl_re, cr_re));
-            let s_im = vmulq_f32(half_v, vsubq_f32(cl_im, cr_im));
-            let rs = vfmaq_f32(vmulq_f32(s_re, s_re), s_im, s_im);
-            let rm = vmaxq_f32(vsubq_f32(vmulq_f32(half_v, vaddq_f32(rl, rr)), rs), floor_v);
+            let s_re = vmulq_f32(half_v, vsubq_f32(l_re, r_re));
+            let s_im = vmulq_f32(half_v, vsubq_f32(l_im, r_im));
+            let rs = vaddq_f32(vmulq_f32(s_re, s_re), vmulq_f32(s_im, s_im));
+            let rm = vmaxq_f32(
+                vsubq_f32(vmulq_f32(half_v, vaddq_f32(rl, rr)), rs),
+                floor_v,
+            );
             let rs_f = vmaxq_f32(rs, floor_v);
             let pt = vaddq_f32(rm, rs_f);
             let rl_f = vmaxq_f32(rl, floor_v);
@@ -3560,39 +3407,80 @@ unsafe fn stereo_batch8_unpack_and_accum_neon(
             let mut ps_lanes = [0.0_f32; 4];
             vst1q_f32(pt_lanes.as_mut_ptr(), pt);
             vst1q_f32(ps_lanes.as_mut_ptr(), rs_f);
-            for lane in 0..4 {
-                *pt_ptr.add((h + lane) * n_bins + b) = pt_lanes[lane];
-                *ps_ptr.add((h + lane) * n_bins + b) = ps_lanes[lane];
+            for lane in 0..4usize {
+                *pt_ptr.add(lane * n_bins + b) = pt_lanes[lane];
+                *ps_ptr.add(lane * n_bins + b) = ps_lanes[lane];
             }
 
-            acc_l += sum4_f32_to_f64(rl_f);
-            acc_r += sum4_f32_to_f64(rr_f);
-            acc_l64 += sum4_f32_to_f64(rl);
-            acc_r64 += sum4_f32_to_f64(rr);
-            acc_cre += sum4_f32_to_f64(cre);
-            acc_cim += sum4_f32_to_f64(cim);
-            acc_m += sum4_f32_to_f64(rm);
-            acc_s += sum4_f32_to_f64(rs_f);
-            acc_t += sum4_f32_to_f64(pt);
-        }
-
-        *sum_l.get_unchecked_mut(b) += acc_l;
-        *sum_r.get_unchecked_mut(b) += acc_r;
-        *sum_l64.get_unchecked_mut(b) += acc_l64;
-        *sum_r64.get_unchecked_mut(b) += acc_r64;
-        *sum_cross_re.get_unchecked_mut(b) += acc_cre;
-        *sum_cross_im.get_unchecked_mut(b) += acc_cim;
-        *sum_mid.get_unchecked_mut(b) += acc_m;
-        *sum_side.get_unchecked_mut(b) += acc_s;
-        *sum_total.get_unchecked_mut(b) += acc_t;
+            add4_seq_f32_to_f64(sum_l.as_mut_ptr().add(b), rl_f);
+            add4_seq_f32_to_f64(sum_r.as_mut_ptr().add(b), rr_f);
+            add4_seq_f32_to_f64(sum_l64.as_mut_ptr().add(b), rl);
+            add4_seq_f32_to_f64(sum_r64.as_mut_ptr().add(b), rr);
+            add4_seq_f32_to_f64(sum_cross_re.as_mut_ptr().add(b), cre);
+            add4_seq_f32_to_f64(sum_cross_im.as_mut_ptr().add(b), cim);
+            add4_seq_f32_to_f64(sum_mid.as_mut_ptr().add(b), rm);
+            add4_seq_f32_to_f64(sum_side.as_mut_ptr().add(b), rs_f);
+            add4_seq_f32_to_f64(sum_total.as_mut_ptr().add(b), pt);
+        }};
     }
+
+    let z0_l_re = vld1q_f32(re_ptr);
+    let z0_r_re = vld1q_f32(re_ptr.add(4));
+    let z0_l_im = vld1q_f32(im_ptr);
+    let z0_r_im = vld1q_f32(im_ptr.add(4));
+    accum_bin!(
+        0,
+        vaddq_f32(z0_l_re, z0_l_im),
+        zero_v,
+        vaddq_f32(z0_r_re, z0_r_im),
+        zero_v
+    );
+
+    for b in 1..half {
+        let tw = *unpack_tw.get_unchecked(b);
+        let wr = vdupq_n_f32(tw.re);
+        let wi = vdupq_n_f32(tw.im);
+
+        let zl_re = vld1q_f32(re_ptr.add(b * 8));
+        let zl_im = vld1q_f32(im_ptr.add(b * 8));
+        let zml_re = vld1q_f32(re_ptr.add((half - b) * 8));
+        let zml_im = vld1q_f32(im_ptr.add((half - b) * 8));
+        let el_re = vmulq_f32(half_v, vaddq_f32(zl_re, zml_re));
+        let el_im = vmulq_f32(half_v, vsubq_f32(zl_im, zml_im));
+        let ol_re = vmulq_f32(half_v, vaddq_f32(zl_im, zml_im));
+        let ol_im = vmulq_f32(neg_half_v, vsubq_f32(zl_re, zml_re));
+        let l_re = vaddq_f32(el_re, vsubq_f32(vmulq_f32(ol_re, wr), vmulq_f32(ol_im, wi)));
+        let l_im = vaddq_f32(el_im, vaddq_f32(vmulq_f32(ol_im, wr), vmulq_f32(ol_re, wi)));
+
+        let zr_re = vld1q_f32(re_ptr.add(b * 8 + 4));
+        let zr_im = vld1q_f32(im_ptr.add(b * 8 + 4));
+        let zmr_re = vld1q_f32(re_ptr.add((half - b) * 8 + 4));
+        let zmr_im = vld1q_f32(im_ptr.add((half - b) * 8 + 4));
+        let er_re = vmulq_f32(half_v, vaddq_f32(zr_re, zmr_re));
+        let er_im = vmulq_f32(half_v, vsubq_f32(zr_im, zmr_im));
+        let or_re = vmulq_f32(half_v, vaddq_f32(zr_im, zmr_im));
+        let or_im = vmulq_f32(neg_half_v, vsubq_f32(zr_re, zmr_re));
+        let r_re = vaddq_f32(er_re, vsubq_f32(vmulq_f32(or_re, wr), vmulq_f32(or_im, wi)));
+        let r_im = vaddq_f32(er_im, vaddq_f32(vmulq_f32(or_im, wr), vmulq_f32(or_re, wi)));
+
+        accum_bin!(b, l_re, l_im, r_re, r_im);
+    }
+
+    accum_bin!(
+        half,
+        vsubq_f32(z0_l_re, z0_l_im),
+        zero_v,
+        vsubq_f32(z0_r_re, z0_r_im),
+        zero_v
+    );
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(clippy::too_many_arguments)]
-unsafe fn stereo_batch8_unpack_and_accum_wasm_simd128(
+unsafe fn r2c_batch4_stereo_unpack_and_accum_wasm_simd128(
     batch_re: &[[f32; 8]],
     batch_im: &[[f32; 8]],
+    unpack_tw: &[Complex32],
     batch_pt: &mut [f32],
     batch_ps: &mut [f32],
     sum_l: &mut [f64],
@@ -3608,65 +3496,40 @@ unsafe fn stereo_batch8_unpack_and_accum_wasm_simd128(
     use core::arch::wasm32::*;
 
     #[inline(always)]
-    unsafe fn sum4_f32_to_f64(v: v128) -> f64 {
+    unsafe fn add4_seq_f32_to_f64(dst: *mut f64, v: v128) {
         let d0 = f64x2_promote_low_f32x4(v);
         let d1 = f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 0, 1>(v, v));
-        let s = f64x2_add(d0, d1);
-        f64x2_extract_lane::<0>(s) + f64x2_extract_lane::<1>(s)
+        *dst = (((*dst + f64x2_extract_lane::<0>(d0)) + f64x2_extract_lane::<1>(d0))
+            + f64x2_extract_lane::<0>(d1))
+            + f64x2_extract_lane::<1>(d1);
     }
 
-    let n = batch_re.len();
-    let half = n / 2;
+    let half = batch_re.len();
     let n_bins = half + 1;
     let re_ptr = batch_re.as_ptr() as *const v128;
     let im_ptr = batch_im.as_ptr() as *const v128;
     let pt_ptr = batch_pt.as_mut_ptr();
     let ps_ptr = batch_ps.as_mut_ptr();
     let half_v = f32x4_splat(0.5_f32);
+    let neg_half_v = f32x4_splat(-0.5_f32);
     let floor_v = f32x4_splat(FLOOR_F32);
     let zero_v = f32x4_splat(0.0_f32);
 
-    for b in 0..n_bins {
-        let mut acc_l = 0.0_f64;
-        let mut acc_r = 0.0_f64;
-        let mut acc_l64 = 0.0_f64;
-        let mut acc_r64 = 0.0_f64;
-        let mut acc_cre = 0.0_f64;
-        let mut acc_cim = 0.0_f64;
-        let mut acc_m = 0.0_f64;
-        let mut acc_s = 0.0_f64;
-        let mut acc_t = 0.0_f64;
+    macro_rules! accum_bin {
+        ($b:expr, $l_re:expr, $l_im:expr, $r_re:expr, $r_im:expr) => {{
+            let b = $b;
+            let l_re = $l_re;
+            let l_im = $l_im;
+            let r_re = $r_re;
+            let r_im = $r_im;
 
-        for h in 0..2usize {
-            let (cl_re, cl_im, cr_re, cr_im) = if b == 0 {
-                (v128_load(re_ptr.add(h)), zero_v, v128_load(im_ptr.add(h)), zero_v)
-            } else if b == half {
-                (
-                    v128_load(re_ptr.add(half * 2 + h)),
-                    zero_v,
-                    v128_load(im_ptr.add(half * 2 + h)),
-                    zero_v,
-                )
-            } else {
-                let zr_p = v128_load(re_ptr.add(b * 2 + h));
-                let zi_p = v128_load(im_ptr.add(b * 2 + h));
-                let zr_m = v128_load(re_ptr.add((n - b) * 2 + h));
-                let zi_m = v128_load(im_ptr.add((n - b) * 2 + h));
-                (
-                    f32x4_mul(half_v, f32x4_add(zr_p, zr_m)),
-                    f32x4_mul(half_v, f32x4_sub(zi_p, zi_m)),
-                    f32x4_mul(half_v, f32x4_add(zi_p, zi_m)),
-                    f32x4_mul(half_v, f32x4_sub(zr_m, zr_p)),
-                )
-            };
+            let rl = f32x4_add(f32x4_mul(l_re, l_re), f32x4_mul(l_im, l_im));
+            let rr = f32x4_add(f32x4_mul(r_re, r_re), f32x4_mul(r_im, r_im));
+            let cre = f32x4_add(f32x4_mul(l_re, r_re), f32x4_mul(l_im, r_im));
+            let cim = f32x4_sub(f32x4_mul(l_im, r_re), f32x4_mul(l_re, r_im));
 
-            let rl = f32x4_add(f32x4_mul(cl_re, cl_re), f32x4_mul(cl_im, cl_im));
-            let rr = f32x4_add(f32x4_mul(cr_re, cr_re), f32x4_mul(cr_im, cr_im));
-            let cre = f32x4_add(f32x4_mul(cl_re, cr_re), f32x4_mul(cl_im, cr_im));
-            let cim = f32x4_sub(f32x4_mul(cl_im, cr_re), f32x4_mul(cl_re, cr_im));
-
-            let s_re = f32x4_mul(half_v, f32x4_sub(cl_re, cr_re));
-            let s_im = f32x4_mul(half_v, f32x4_sub(cl_im, cr_im));
+            let s_re = f32x4_mul(half_v, f32x4_sub(l_re, r_re));
+            let s_im = f32x4_mul(half_v, f32x4_sub(l_im, r_im));
             let rs = f32x4_add(f32x4_mul(s_re, s_re), f32x4_mul(s_im, s_im));
             let rm = f32x4_pmax(
                 floor_v,
@@ -3681,33 +3544,72 @@ unsafe fn stereo_batch8_unpack_and_accum_wasm_simd128(
             let mut ps_lanes = [0.0_f32; 4];
             v128_store(pt_lanes.as_mut_ptr() as *mut v128, pt);
             v128_store(ps_lanes.as_mut_ptr() as *mut v128, rs_f);
-            let lane_base = h * 4;
-            for lane in 0..4 {
-                *pt_ptr.add((lane_base + lane) * n_bins + b) = pt_lanes[lane];
-                *ps_ptr.add((lane_base + lane) * n_bins + b) = ps_lanes[lane];
+            for lane in 0..4usize {
+                *pt_ptr.add(lane * n_bins + b) = pt_lanes[lane];
+                *ps_ptr.add(lane * n_bins + b) = ps_lanes[lane];
             }
 
-            acc_l += sum4_f32_to_f64(rl_f);
-            acc_r += sum4_f32_to_f64(rr_f);
-            acc_l64 += sum4_f32_to_f64(rl);
-            acc_r64 += sum4_f32_to_f64(rr);
-            acc_cre += sum4_f32_to_f64(cre);
-            acc_cim += sum4_f32_to_f64(cim);
-            acc_m += sum4_f32_to_f64(rm);
-            acc_s += sum4_f32_to_f64(rs_f);
-            acc_t += sum4_f32_to_f64(pt);
-        }
-
-        *sum_l.get_unchecked_mut(b) += acc_l;
-        *sum_r.get_unchecked_mut(b) += acc_r;
-        *sum_l64.get_unchecked_mut(b) += acc_l64;
-        *sum_r64.get_unchecked_mut(b) += acc_r64;
-        *sum_cross_re.get_unchecked_mut(b) += acc_cre;
-        *sum_cross_im.get_unchecked_mut(b) += acc_cim;
-        *sum_mid.get_unchecked_mut(b) += acc_m;
-        *sum_side.get_unchecked_mut(b) += acc_s;
-        *sum_total.get_unchecked_mut(b) += acc_t;
+            add4_seq_f32_to_f64(sum_l.as_mut_ptr().add(b), rl_f);
+            add4_seq_f32_to_f64(sum_r.as_mut_ptr().add(b), rr_f);
+            add4_seq_f32_to_f64(sum_l64.as_mut_ptr().add(b), rl);
+            add4_seq_f32_to_f64(sum_r64.as_mut_ptr().add(b), rr);
+            add4_seq_f32_to_f64(sum_cross_re.as_mut_ptr().add(b), cre);
+            add4_seq_f32_to_f64(sum_cross_im.as_mut_ptr().add(b), cim);
+            add4_seq_f32_to_f64(sum_mid.as_mut_ptr().add(b), rm);
+            add4_seq_f32_to_f64(sum_side.as_mut_ptr().add(b), rs_f);
+            add4_seq_f32_to_f64(sum_total.as_mut_ptr().add(b), pt);
+        }};
     }
+
+    let z0_l_re = v128_load(re_ptr);
+    let z0_r_re = v128_load(re_ptr.add(1));
+    let z0_l_im = v128_load(im_ptr);
+    let z0_r_im = v128_load(im_ptr.add(1));
+    accum_bin!(
+        0,
+        f32x4_add(z0_l_re, z0_l_im),
+        zero_v,
+        f32x4_add(z0_r_re, z0_r_im),
+        zero_v
+    );
+
+    for b in 1..half {
+        let tw = *unpack_tw.get_unchecked(b);
+        let wr = f32x4_splat(tw.re);
+        let wi = f32x4_splat(tw.im);
+
+        let zl_re = v128_load(re_ptr.add(b * 2));
+        let zl_im = v128_load(im_ptr.add(b * 2));
+        let zml_re = v128_load(re_ptr.add((half - b) * 2));
+        let zml_im = v128_load(im_ptr.add((half - b) * 2));
+        let el_re = f32x4_mul(half_v, f32x4_add(zl_re, zml_re));
+        let el_im = f32x4_mul(half_v, f32x4_sub(zl_im, zml_im));
+        let ol_re = f32x4_mul(half_v, f32x4_add(zl_im, zml_im));
+        let ol_im = f32x4_mul(neg_half_v, f32x4_sub(zl_re, zml_re));
+        let l_re = f32x4_add(el_re, f32x4_sub(f32x4_mul(ol_re, wr), f32x4_mul(ol_im, wi)));
+        let l_im = f32x4_add(el_im, f32x4_add(f32x4_mul(ol_im, wr), f32x4_mul(ol_re, wi)));
+
+        let zr_re = v128_load(re_ptr.add(b * 2 + 1));
+        let zr_im = v128_load(im_ptr.add(b * 2 + 1));
+        let zmr_re = v128_load(re_ptr.add((half - b) * 2 + 1));
+        let zmr_im = v128_load(im_ptr.add((half - b) * 2 + 1));
+        let er_re = f32x4_mul(half_v, f32x4_add(zr_re, zmr_re));
+        let er_im = f32x4_mul(half_v, f32x4_sub(zr_im, zmr_im));
+        let or_re = f32x4_mul(half_v, f32x4_add(zr_im, zmr_im));
+        let or_im = f32x4_mul(neg_half_v, f32x4_sub(zr_re, zmr_re));
+        let r_re = f32x4_add(er_re, f32x4_sub(f32x4_mul(or_re, wr), f32x4_mul(or_im, wi)));
+        let r_im = f32x4_add(er_im, f32x4_add(f32x4_mul(or_im, wr), f32x4_mul(or_re, wi)));
+
+        accum_bin!(b, l_re, l_im, r_re, r_im);
+    }
+
+    accum_bin!(
+        half,
+        f32x4_sub(z0_l_re, z0_l_im),
+        zero_v,
+        f32x4_sub(z0_r_re, z0_r_im),
+        zero_v
+    );
 }
 
 #[inline]
@@ -3747,7 +3649,7 @@ fn accumulate_mono_power(zl: &[Complex32], sum_l: &mut [f64], p_total_buf: &mut 
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2", enable = "fma")]
+#[target_feature(enable = "avx2")]
 unsafe fn accumulate_mono_power_avx2(zl: &[Complex32], sum_l: &mut [f64], p_total_buf: &mut [f32]) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
@@ -3763,7 +3665,7 @@ unsafe fn accumulate_mono_power_avx2(zl: &[Complex32], sum_l: &mut [f64], p_tota
         let hi = _mm_loadu_ps(l_ptr.add((b + 2) * 2));
         let re = _mm_shuffle_ps(lo, hi, 0x88);
         let im = _mm_shuffle_ps(lo, hi, 0xDD);
-        let p = _mm_max_ps(_mm_fmadd_ps(re, re, _mm_mul_ps(im, im)), floor_v);
+        let p = _mm_max_ps(_mm_add_ps(_mm_mul_ps(re, re), _mm_mul_ps(im, im)), floor_v);
         _mm_storeu_ps(p_total_buf.as_mut_ptr().add(b), p);
         let pd = _mm256_cvtps_pd(p);
         let cur = _mm256_loadu_pd(sum_l.as_ptr().add(b));
@@ -3790,7 +3692,7 @@ unsafe fn accumulate_mono_power_neon(zl: &[Complex32], sum_l: &mut [f64], p_tota
     let mut b = 0usize;
     while b + 4 <= n_bins {
         let lp = vld2q_f32(l_ptr.add(b * 2));
-        let p = vmaxq_f32(vfmaq_f32(vmulq_f32(lp.0, lp.0), lp.1, lp.1), floor_v);
+        let p = vmaxq_f32(vaddq_f32(vmulq_f32(lp.0, lp.0), vmulq_f32(lp.1, lp.1)), floor_v);
         vst1q_f32(p_total_buf.as_mut_ptr().add(b), p);
         let d0 = vcvt_f64_f32(vget_low_f32(p));
         let d1 = vcvt_high_f64_f32(p);
@@ -4342,11 +4244,6 @@ impl SpectralAccumulator {
             .collect();
 
         let r2c = cached_rfft_plan(nperseg);
-        let c2c_opt = if nperseg.is_power_of_two() {
-            Some(cached_radix2_plan(nperseg))
-        } else {
-            None
-        };
         let mut fft_in = vec![0.0_f32; nperseg];
         let mut fft_in_r = Vec::new();
         let mut fft_scratch = r2c.make_scratch();
@@ -4420,7 +4317,6 @@ impl SpectralAccumulator {
         };
 
         let mut z_ch_flat: Vec<Complex32> = Vec::new();
-        let mut stereo_buf: Vec<Complex32> = Vec::new();
         let mut batch_re: Vec<[f32; 8]> = Vec::new();
         let mut batch_im: Vec<[f32; 8]> = Vec::new();
         let mut batch_pt: Vec<f32> = Vec::new();
@@ -4502,32 +4398,45 @@ impl SpectralAccumulator {
                 let inv_nperseg = 1.0_f32 / (nperseg as f32);
                 let mut f_idx = 0usize;
 
-                if let Some(ref c2c) = c2c_opt {
-                    if n_frames_blk >= 8 {
-                        batch_re.resize(nperseg, [0.0_f32; 8]);
-                        batch_im.resize(nperseg, [0.0_f32; 8]);
-                        batch_pt.resize(8 * n_bins, 0.0_f32);
-                        batch_ps.resize(8 * n_bins, 0.0_f32);
+                if let Some(c2c_half) = r2c.kernel_radix2() {
+                    let half = nperseg / 2;
+                    let unpack_tw = r2c.unpack_tw();
+                    if n_frames_blk >= 4 {
+                        batch_re.resize(half, [0.0_f32; 8]);
+                        batch_im.resize(half, [0.0_f32; 8]);
+                        batch_pt.resize(4 * n_bins, 0.0_f32);
+                        batch_ps.resize(4 * n_bins, 0.0_f32);
 
-                        while f_idx + 8 <= n_frames_blk {
+                        while f_idx + 4 <= n_frames_blk {
                             let mut unclip_mask = 0u8;
                             if n_ch == 2 {
                                 if track_hires_unclip {
-                                    for lane in 0..8usize {
+                                    for lane in 0..4usize {
                                         let base = (f_idx + lane) * hop;
                                         let frame_slice = &blk.audio[base * 2..(base + nperseg) * 2];
                                         let mut pk = 0.0_f32;
                                         let mut sum_sq_l = 0.0_f32;
                                         let mut sum_sq_r = 0.0_f32;
-                                        for (k, pair) in frame_slice.as_chunks::<2>().0.iter().enumerate() {
-                                            let sl = pair[0];
-                                            let sr_s = pair[1];
-                                            let w = scaled_window[k];
-                                            batch_re[k][lane] = sl * w;
-                                            batch_im[k][lane] = sr_s * w;
-                                            pk = pk.max(sl.abs()).max(sr_s.abs());
-                                            sum_sq_l += sl * sl;
-                                            sum_sq_r += sr_s * sr_s;
+                                        for (m, quad) in frame_slice.as_chunks::<4>().0.iter().enumerate() {
+                                            let l0 = quad[0];
+                                            let r0 = quad[1];
+                                            let l1 = quad[2];
+                                            let r1 = quad[3];
+                                            let w0 = scaled_window[2 * m];
+                                            let w1 = scaled_window[2 * m + 1];
+                                            batch_re[m][lane] = l0 * w0;
+                                            batch_im[m][lane] = l1 * w1;
+                                            batch_re[m][4 + lane] = r0 * w0;
+                                            batch_im[m][4 + lane] = r1 * w1;
+                                            pk = pk
+                                                .max(l0.abs())
+                                                .max(r0.abs())
+                                                .max(l1.abs())
+                                                .max(r1.abs());
+                                            sum_sq_l += l0 * l0;
+                                            sum_sq_l += l1 * l1;
+                                            sum_sq_r += r0 * r0;
+                                            sum_sq_r += r1 * r1;
                                         }
                                         if pk >= 0.995_f32 {
                                             frames_clipped += 1;
@@ -4540,32 +4449,48 @@ impl SpectralAccumulator {
                                         }
                                     }
                                 } else {
-                                    for lane in 0..8usize {
+                                    for lane in 0..4usize {
                                         let base = (f_idx + lane) * hop;
                                         let frame_slice = &blk.audio[base * 2..(base + nperseg) * 2];
-                                        for (k, pair) in frame_slice.as_chunks::<2>().0.iter().enumerate() {
-                                            let w = scaled_window[k];
-                                            batch_re[k][lane] = pair[0] * w;
-                                            batch_im[k][lane] = pair[1] * w;
+                                        for (m, quad) in frame_slice.as_chunks::<4>().0.iter().enumerate() {
+                                            let w0 = scaled_window[2 * m];
+                                            let w1 = scaled_window[2 * m + 1];
+                                            batch_re[m][lane] = quad[0] * w0;
+                                            batch_im[m][lane] = quad[2] * w1;
+                                            batch_re[m][4 + lane] = quad[1] * w0;
+                                            batch_im[m][4 + lane] = quad[3] * w1;
                                         }
                                     }
                                 }
                             } else {
-                                for lane in 0..8usize {
+                                for lane in 0..4usize {
                                     let base = (f_idx + lane) * hop;
                                     let mut pk = 0.0_f32;
                                     let mut sum_sq_l = 0.0_f32;
                                     let mut sum_sq_r = 0.0_f32;
-                                    for k in 0..nperseg {
-                                        let sl = blk.audio[(base + k) * n_ch];
-                                        let sr_s = blk.audio[(base + k) * n_ch + 1];
-                                        let w = scaled_window[k];
-                                        batch_re[k][lane] = sl * w;
-                                        batch_im[k][lane] = sr_s * w;
+                                    for m in 0..half {
+                                        let k0 = 2 * m;
+                                        let k1 = k0 + 1;
+                                        let l0 = blk.audio[(base + k0) * n_ch];
+                                        let r0 = blk.audio[(base + k0) * n_ch + 1];
+                                        let l1 = blk.audio[(base + k1) * n_ch];
+                                        let r1 = blk.audio[(base + k1) * n_ch + 1];
+                                        let w0 = scaled_window[k0];
+                                        let w1 = scaled_window[k1];
+                                        batch_re[m][lane] = l0 * w0;
+                                        batch_im[m][lane] = l1 * w1;
+                                        batch_re[m][4 + lane] = r0 * w0;
+                                        batch_im[m][4 + lane] = r1 * w1;
                                         if track_hires_unclip {
-                                            pk = pk.max(sl.abs()).max(sr_s.abs());
-                                            sum_sq_l += sl * sl;
-                                            sum_sq_r += sr_s * sr_s;
+                                            pk = pk
+                                                .max(l0.abs())
+                                                .max(r0.abs())
+                                                .max(l1.abs())
+                                                .max(r1.abs());
+                                            sum_sq_l += l0 * l0;
+                                            sum_sq_l += l1 * l1;
+                                            sum_sq_r += r0 * r0;
+                                            sum_sq_r += r1 * r1;
                                         }
                                     }
                                     if track_hires_unclip {
@@ -4582,10 +4507,11 @@ impl SpectralAccumulator {
                                 }
                             }
 
-                            c2c.process_batch8_fwd(&mut batch_re, &mut batch_im);
-                            stereo_batch8_unpack_and_accum(
+                            c2c_half.process_batch8_fwd_fma(&mut batch_re, &mut batch_im);
+                            r2c_batch4_stereo_unpack_and_accum(
                                 &batch_re,
                                 &batch_im,
+                                unpack_tw,
                                 &mut batch_pt,
                                 &mut batch_ps,
                                 &mut sum_l,
@@ -4599,7 +4525,7 @@ impl SpectralAccumulator {
                                 &mut sum_cross_im,
                             );
                             if unclip_mask != 0 {
-                                for lane in 0..8usize {
+                                for lane in 0..4usize {
                                     if (unclip_mask & (1u8 << lane)) != 0 {
                                         let pt_s = &batch_pt[lane * n_bins..(lane + 1) * n_bins];
                                         let ps_s = &batch_ps[lane * n_bins..(lane + 1) * n_bins];
@@ -4611,91 +4537,17 @@ impl SpectralAccumulator {
                                     }
                                 }
                             }
-                            for lane in 0..8usize {
+                            for lane in 0..4usize {
                                 let pt_s = &batch_pt[lane * n_bins..(lane + 1) * n_bins];
                                 let ps_s = &batch_ps[lane * n_bins..(lane + 1) * n_bins];
                                 psycho.add_frame(pt_s, &freqs, &window, Some(ps_s));
                             }
-                            f_idx += 8;
+                            f_idx += 4;
                         }
                     }
+                }
 
-                    if f_idx < n_frames_blk {
-                        stereo_buf.resize(nperseg, Complex32::new(0.0, 0.0));
-                        while f_idx < n_frames_blk {
-                            let base = f_idx * hop;
-                            let mut pk = 0.0_f32;
-                            let mut sum_sq_l = 0.0_f32;
-                            let mut sum_sq_r = 0.0_f32;
-                            if n_ch == 2 {
-                                let frame_slice = &blk.audio[base * 2..(base + nperseg) * 2];
-                                if track_hires_unclip {
-                                    for (k, pair) in frame_slice.as_chunks::<2>().0.iter().enumerate() {
-                                        let sl = pair[0];
-                                        let sr_s = pair[1];
-                                        let w = scaled_window[k];
-                                        stereo_buf[k] = Complex32::new(sl * w, sr_s * w);
-                                        pk = pk.max(sl.abs()).max(sr_s.abs());
-                                        sum_sq_l += sl * sl;
-                                        sum_sq_r += sr_s * sr_s;
-                                    }
-                                } else {
-                                    for (k, pair) in frame_slice.as_chunks::<2>().0.iter().enumerate() {
-                                        let w = scaled_window[k];
-                                        stereo_buf[k] = Complex32::new(pair[0] * w, pair[1] * w);
-                                    }
-                                }
-                            } else {
-                                for k in 0..nperseg {
-                                    let sl = blk.audio[(base + k) * n_ch];
-                                    let sr_s = blk.audio[(base + k) * n_ch + 1];
-                                    let w = scaled_window[k];
-                                    stereo_buf[k] = Complex32::new(sl * w, sr_s * w);
-                                    if track_hires_unclip {
-                                        pk = pk.max(sl.abs()).max(sr_s.abs());
-                                        sum_sq_l += sl * sl;
-                                        sum_sq_r += sr_s * sr_s;
-                                    }
-                                }
-                            }
-
-                            c2c.process_in_place(&mut stereo_buf, false);
-                            unpack_stereo_complex_to_lr(&stereo_buf, &mut zl, &mut zr);
-                            accumulate_stereo_power_cross(
-                                &zl,
-                                &zr,
-                                &mut sum_l,
-                                &mut sum_r,
-                                &mut sum_total,
-                                &mut sum_mid,
-                                &mut sum_side,
-                                &mut sum_l64,
-                                &mut sum_r64,
-                                &mut sum_cross_re,
-                                &mut sum_cross_im,
-                                &mut p_total_buf,
-                                &mut p_side_buf,
-                            );
-                            if track_hires_unclip {
-                                if pk >= 0.995_f32 {
-                                    frames_clipped += 1;
-                                } else {
-                                    let rms_u = 0.5_f32
-                                        * ((sum_sq_l * inv_nperseg) + (sum_sq_r * inv_nperseg));
-                                    if rms_u > 1e-4_f32 {
-                                        for b in 0..n_bins {
-                                            let rm = (p_total_buf[b] - p_side_buf[b]).max(FLOOR_F32);
-                                            sum_mid_unclip[b] += rm as f64;
-                                        }
-                                        frames_unclip += 1;
-                                    }
-                                }
-                            }
-                            psycho.add_frame(&p_total_buf, &freqs, &window, Some(&p_side_buf));
-                            f_idx += 1;
-                        }
-                    }
-                } else {
+                if f_idx < n_frames_blk {
                     fft_in_r.resize(nperseg, 0.0_f32);
                     while f_idx < n_frames_blk {
                         let base = f_idx * hop;
@@ -5434,18 +5286,19 @@ mod tests {
     }
 
     #[test]
-    fn stereo_packed_stft_and_batch8_match_separate_rfft_within_1e6() {
+    fn r2c_batch4_stereo_matches_separate_rfft_bit_for_bit() {
         for &nperseg in &[256usize, 512, 1024, 4096] {
-            let n_bins = nperseg / 2 + 1;
+            let half = nperseg / 2;
+            let n_bins = half + 1;
             let r2c = cached_rfft_plan(nperseg);
-            let c2c = cached_radix2_plan(nperseg);
+            let c2c_half = r2c.kernel_radix2().expect("power-of-two Radix2 kernel");
             let mut r2c_sc = r2c.make_scratch();
 
-            let mut l_frames = vec![vec![0.0_f32; nperseg]; 8];
-            let mut r_frames = vec![vec![0.0_f32; nperseg]; 8];
-            for lane in 0..8 {
-                let win = periodic_hann_f32(nperseg);
-                let inv_sum = 2.0_f32 / (nperseg as f32);
+            let mut l_frames = vec![vec![0.0_f32; nperseg]; 4];
+            let mut r_frames = vec![vec![0.0_f32; nperseg]; 4];
+            let win = periodic_hann_f32(nperseg);
+            let inv_sum = 2.0_f32 / (nperseg as f32);
+            for lane in 0..4 {
                 for k in 0..nperseg {
                     let t = (k as f32) * 0.031 + (lane as f32) * 0.17;
                     let w = win[k] * inv_sum;
@@ -5469,7 +5322,7 @@ mod tests {
             let mut zl_ref = vec![Complex32::default(); n_bins];
             let mut zr_ref = vec![Complex32::default(); n_bins];
 
-            for lane in 0..8 {
+            for lane in 0..4 {
                 r2c.process(&l_frames[lane], &mut zl_ref, &mut r2c_sc);
                 r2c.process(&r_frames[lane], &mut zr_ref, &mut r2c_sc);
                 accumulate_stereo_power_cross_scalar(
@@ -5489,101 +5342,58 @@ mod tests {
                 );
             }
 
-            // Candidate 1: single-frame L+iR complex-packed STFT + SIMD power/cross
-            let mut p1_l = vec![0.0_f64; n_bins];
-            let mut p1_r = vec![0.0_f64; n_bins];
-            let mut p1_tot = vec![0.0_f64; n_bins];
-            let mut p1_mid = vec![0.0_f64; n_bins];
-            let mut p1_side = vec![0.0_f64; n_bins];
-            let mut p1_l64 = vec![0.0_f64; n_bins];
-            let mut p1_r64 = vec![0.0_f64; n_bins];
-            let mut p1_cre = vec![0.0_f64; n_bins];
-            let mut p1_cim = vec![0.0_f64; n_bins];
-            let mut p1_pt = vec![0.0_f32; n_bins];
-            let mut p1_ps = vec![0.0_f32; n_bins];
-            let mut packed = vec![Complex32::default(); nperseg];
-            let mut zl_1 = vec![Complex32::default(); n_bins];
-            let mut zr_1 = vec![Complex32::default(); n_bins];
-
-            for lane in 0..8 {
-                for k in 0..nperseg {
-                    packed[k] = Complex32::new(l_frames[lane][k], r_frames[lane][k]);
-                }
-                c2c.process_in_place(&mut packed, false);
-                unpack_stereo_complex_to_lr(&packed, &mut zl_1, &mut zr_1);
-                accumulate_stereo_power_cross(
-                    &zl_1,
-                    &zr_1,
-                    &mut p1_l,
-                    &mut p1_r,
-                    &mut p1_tot,
-                    &mut p1_mid,
-                    &mut p1_side,
-                    &mut p1_l64,
-                    &mut p1_r64,
-                    &mut p1_cre,
-                    &mut p1_cim,
-                    &mut p1_pt,
-                    &mut p1_ps,
-                );
-            }
-
-            // Candidate 2: 8-frame batched L+iR complex-packed STFT
-            let mut b_re = vec![[0.0_f32; 8]; nperseg];
-            let mut b_im = vec![[0.0_f32; 8]; nperseg];
-            for k in 0..nperseg {
-                for lane in 0..8 {
-                    b_re[k][lane] = l_frames[lane][k];
-                    b_im[k][lane] = r_frames[lane][k];
+            // Candidate: 4-stereo-frame (8-real-frame) batched RealFftPlan
+            let mut b_re = vec![[0.0_f32; 8]; half];
+            let mut b_im = vec![[0.0_f32; 8]; half];
+            for m in 0..half {
+                for lane in 0..4 {
+                    b_re[m][lane] = l_frames[lane][2 * m];
+                    b_im[m][lane] = l_frames[lane][2 * m + 1];
+                    b_re[m][4 + lane] = r_frames[lane][2 * m];
+                    b_im[m][4 + lane] = r_frames[lane][2 * m + 1];
                 }
             }
-            c2c.process_batch8_fwd(&mut b_re, &mut b_im);
-            let mut b_pt = vec![0.0_f32; 8 * n_bins];
-            let mut b_ps = vec![0.0_f32; 8 * n_bins];
-            let mut p8_l = vec![0.0_f64; n_bins];
-            let mut p8_r = vec![0.0_f64; n_bins];
-            let mut p8_tot = vec![0.0_f64; n_bins];
-            let mut p8_mid = vec![0.0_f64; n_bins];
-            let mut p8_side = vec![0.0_f64; n_bins];
-            let mut p8_l64 = vec![0.0_f64; n_bins];
-            let mut p8_r64 = vec![0.0_f64; n_bins];
-            let mut p8_cre = vec![0.0_f64; n_bins];
-            let mut p8_cim = vec![0.0_f64; n_bins];
-            stereo_batch8_unpack_and_accum(
+            c2c_half.process_batch8_fwd_fma(&mut b_re, &mut b_im);
+            let mut b_pt = vec![0.0_f32; 4 * n_bins];
+            let mut b_ps = vec![0.0_f32; 4 * n_bins];
+            let mut p4_l = vec![0.0_f64; n_bins];
+            let mut p4_r = vec![0.0_f64; n_bins];
+            let mut p4_tot = vec![0.0_f64; n_bins];
+            let mut p4_mid = vec![0.0_f64; n_bins];
+            let mut p4_side = vec![0.0_f64; n_bins];
+            let mut p4_l64 = vec![0.0_f64; n_bins];
+            let mut p4_r64 = vec![0.0_f64; n_bins];
+            let mut p4_cre = vec![0.0_f64; n_bins];
+            let mut p4_cim = vec![0.0_f64; n_bins];
+            r2c_batch4_stereo_unpack_and_accum(
                 &b_re,
                 &b_im,
+                r2c.unpack_tw(),
                 &mut b_pt,
                 &mut b_ps,
-                &mut p8_l,
-                &mut p8_r,
-                &mut p8_tot,
-                &mut p8_mid,
-                &mut p8_side,
-                &mut p8_l64,
-                &mut p8_r64,
-                &mut p8_cre,
-                &mut p8_cim,
+                &mut p4_l,
+                &mut p4_r,
+                &mut p4_tot,
+                &mut p4_mid,
+                &mut p4_side,
+                &mut p4_l64,
+                &mut p4_r64,
+                &mut p4_cre,
+                &mut p4_cim,
             );
 
             for b in 0..n_bins {
                 for (name, a, c) in [
-                    ("l_1", p1_l[b], ref_l[b]),
-                    ("r_1", p1_r[b], ref_r[b]),
-                    ("tot_1", p1_tot[b], ref_tot[b]),
-                    ("mid_1", p1_mid[b], ref_mid[b]),
-                    ("side_1", p1_side[b], ref_side[b]),
-                    ("cre_1", p1_cre[b], ref_cre[b]),
-                    ("cim_1", p1_cim[b], ref_cim[b]),
-                    ("l_8", p8_l[b], ref_l[b]),
-                    ("r_8", p8_r[b], ref_r[b]),
-                    ("tot_8", p8_tot[b], ref_tot[b]),
-                    ("mid_8", p8_mid[b], ref_mid[b]),
-                    ("side_8", p8_side[b], ref_side[b]),
-                    ("cre_8", p8_cre[b], ref_cre[b]),
-                    ("cim_8", p8_cim[b], ref_cim[b]),
+                    ("l", p4_l[b], ref_l[b]),
+                    ("r", p4_r[b], ref_r[b]),
+                    ("tot", p4_tot[b], ref_tot[b]),
+                    ("mid", p4_mid[b], ref_mid[b]),
+                    ("side", p4_side[b], ref_side[b]),
+                    ("cre", p4_cre[b], ref_cre[b]),
+                    ("cim", p4_cim[b], ref_cim[b]),
                 ] {
                     assert!(
-                        (a - c).abs() < 1e-6,
+                        (a - c).abs() < 1e-12,
                         "nperseg={nperseg} bin={b} {name}: got={a}, ref={c}"
                     );
                 }

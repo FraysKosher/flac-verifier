@@ -20,19 +20,21 @@ use std::thread;
 
 use serde_json::{json, Value};
 
-use crate::{analyze_file_full, analyze_file_full_cancellable};
-use crate::cache::{cache_path, read_cache, write_cache};
+use crate::cache::{cache_path, read_cache_with_meta, write_cache_with_meta};
 use crate::flac_io::{
-    normalize_path_fs, parse_flac_header_reader, retry_io, verify_signature_reader,
+    hex_lower, normalize_path_fs, parse_flac_header_reader, read_flac_header_bundle_reader,
+    retry_io, verify_signature_reader, FlacHeaderMetadataBundle,
 };
 use crate::spectral::SpectralMode;
+use crate::spectrogram::SpectrogramGrid;
 use crate::verdict::{apply_album_coherence, classify_batch_disposition, BatchDisposition};
+use crate::{analyze_file_full_with_options, FileAnalysisOptions};
 
-pub const MIN_FILES_PARALLEL: usize = 3;
-pub const MAX_WORKERS: usize = 8;
+pub const MIN_FILES_PARALLEL: usize = 2;
+pub const MAX_WORKERS: usize = 16;
 const APPLEDOUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
 
-/// Default worker count capped at `MAX_WORKERS` (8) matching `motor_flac.py`.
+/// Default worker count capped at `MAX_WORKERS` (16) and bounded by `n_files`.
 pub fn default_workers(n_files: usize) -> usize {
     let cpus = thread::available_parallelism()
         .map(|n| n.get())
@@ -50,10 +52,7 @@ pub fn resolve_workers(requested: usize, n_pending: usize) -> usize {
     } else {
         default_workers(n_pending)
     };
-    if w > 1 && n_pending >= MIN_FILES_PARALLEL {
-        w.min(n_pending)
-    } else if requested > 1 {
-        // Honour explicit `--workers N` even on 2 files when user asks for it.
+    if (w > 1 && n_pending >= MIN_FILES_PARALLEL) || requested > 1 {
         w.min(n_pending)
     } else {
         1
@@ -173,12 +172,130 @@ fn is_deferred(val: &Value) -> bool {
         .is_some_and(|m| classify_batch_disposition(m) == BatchDisposition::Deferred)
 }
 
+/// Extra single-open metadata and single-pass spectrogram data optionally captured per track.
+#[derive(Debug, Clone, Default)]
+pub struct BatchTrackExtra {
+    pub bundle: Option<FlacHeaderMetadataBundle>,
+    pub spectrogram: Option<SpectrogramGrid>,
+}
+
+/// Optional per-track captures enabled during batch analysis.
+#[derive(Debug, Clone, Default)]
+pub struct BatchOptions {
+    pub capture_spectrogram: Option<(usize, usize)>,
+    pub capture_header_bundle: bool,
+    pub capture_picture: bool,
+}
+
 pub struct BatchSummary {
     pub results: Vec<Value>,
     pub updated_by_coherence: usize,
     pub effective_workers: usize,
     pub from_cache: usize,
     pub cancelled: bool,
+}
+
+struct ProbeOutcome {
+    orig_idx: usize,
+    hit: Option<Value>,
+    bundle: Option<FlacHeaderMetadataBundle>,
+    cpath: Option<PathBuf>,
+    meta: Option<fs::Metadata>,
+    size: u64,
+}
+
+fn probe_single_track(
+    orig_idx: usize,
+    path: &Path,
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    use_cache: bool,
+    options: &BatchOptions,
+) -> ProbeOutcome {
+    let norm = normalize_path_fs(path);
+    if !use_cache {
+        let meta = fs::metadata(&norm).ok();
+        let size = meta.as_ref().map_or(0, fs::Metadata::len);
+        return ProbeOutcome {
+            orig_idx,
+            hit: None,
+            bundle: None,
+            cpath: None,
+            meta,
+            size,
+        };
+    }
+
+    let cpath = normalize_path_fs(&cache_path(path, mode, seconds));
+    let mut file_meta: Option<fs::Metadata> = None;
+    let mut hit: Option<Value> = None;
+    let mut bundle_out: Option<FlacHeaderMetadataBundle> = None;
+
+    if cpath.is_file() {
+        if let Ok(file) = retry_io(|| File::open(&norm)) {
+            file_meta = file.metadata().ok();
+            let cap = if options.capture_header_bundle {
+                64 * 1024
+            } else {
+                8 * 1024
+            };
+            let mut reader = BufReader::with_capacity(cap, file);
+            if verify_signature_reader(&mut reader) && reader.seek(SeekFrom::Start(0)).is_ok() {
+                if options.capture_header_bundle {
+                    if let Ok(bundle) =
+                        read_flac_header_bundle_reader(&mut reader, options.capture_picture)
+                    {
+                        let has_md5 = bundle.header.md5_bytes.iter().any(|&b| b != 0);
+                        let md5_hex = has_md5.then(|| hex_lower(&bundle.header.md5_bytes));
+                        if let Some(mut cached) = read_cache_with_meta(
+                            path,
+                            Some(&cpath),
+                            file_meta.as_ref(),
+                            md5_hex.as_deref(),
+                            mode,
+                            seconds,
+                        ) {
+                            if let Some(obj) = cached.as_object_mut() {
+                                obj.insert("indice_original".into(), json!(orig_idx));
+                            }
+                            hit = Some(cached);
+                            bundle_out = Some(bundle);
+                        }
+                    }
+                } else if let Ok(hdr) = parse_flac_header_reader(&mut reader) {
+                    let has_md5 = hdr.md5_bytes.iter().any(|&b| b != 0);
+                    let md5_hex = has_md5.then(|| hex_lower(&hdr.md5_bytes));
+                    if let Some(mut cached) = read_cache_with_meta(
+                        path,
+                        Some(&cpath),
+                        file_meta.as_ref(),
+                        md5_hex.as_deref(),
+                        mode,
+                        seconds,
+                    ) {
+                        if let Some(obj) = cached.as_object_mut() {
+                            obj.insert("indice_original".into(), json!(orig_idx));
+                        }
+                        hit = Some(cached);
+                    }
+                }
+            }
+        }
+    }
+
+    if hit.is_none() && file_meta.is_none() {
+        file_meta = fs::metadata(&norm).ok();
+    }
+    let size = file_meta.as_ref().map_or(0, fs::Metadata::len);
+
+    ProbeOutcome {
+        orig_idx,
+        hit,
+        bundle: bundle_out,
+        cpath: Some(cpath),
+        meta: file_meta,
+        size,
+    }
 }
 
 /// Runs LPT-scheduled parallel analysis with optional per-track caching and
@@ -223,68 +340,152 @@ pub fn run_batch_two_phase_cancellable<F>(
     requested_workers: usize,
     use_cache: bool,
     cancel: Option<&AtomicBool>,
-    mut on_start: impl FnMut(usize, usize, bool),
-    mut on_result: F,
+    on_start: impl FnMut(usize, usize, bool),
+    on_result: F,
 ) -> BatchSummary
 where
     F: FnMut(&Value),
 {
+    run_batch_two_phase_with_options(
+        files,
+        mode,
+        seconds,
+        requested_workers,
+        use_cache,
+        cancel,
+        &BatchOptions::default(),
+        on_start,
+        on_result,
+        |_, _| {},
+    )
+}
+
+/// Options-driven LPT-scheduled batch runner emitting per-track `BatchTrackExtra`
+/// (single-open header bundle/cover and single-pass `SpectrogramGrid`) alongside
+/// standard two-phase verdict streaming.
+#[allow(clippy::too_many_arguments)]
+pub fn run_batch_two_phase_with_options<F, E>(
+    files: &[PathBuf],
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    requested_workers: usize,
+    use_cache: bool,
+    cancel: Option<&AtomicBool>,
+    options: &BatchOptions,
+    mut on_start: impl FnMut(usize, usize, bool),
+    mut on_result: F,
+    mut on_extra: E,
+) -> BatchSummary
+where
+    F: FnMut(&Value),
+    E: FnMut(usize, BatchTrackExtra),
+{
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     let total = files.len();
+    if is_cancelled() {
+        return BatchSummary {
+            results: Vec::new(),
+            updated_by_coherence: 0,
+            effective_workers: 0,
+            from_cache: 0,
+            cancelled: true,
+        };
+    }
+
     let mut results_slot: Vec<Option<Value>> = vec![None; total];
+    let mut extras_slot: Vec<Option<BatchTrackExtra>> = vec![None; total];
+    let mut meta_slot: Vec<Option<fs::Metadata>> = vec![None; total];
+    let mut cpath_slot: Vec<Option<PathBuf>> = vec![None; total];
     let mut deferred_indices: Vec<usize> = Vec::new();
     let mut pending: Vec<(usize, u64)> = Vec::new();
     let mut from_cache = 0usize;
 
-    // 1. Fast cache pre-scan (avoids decoding already-verified tracks).
-    for (orig_idx, path) in files.iter().enumerate() {
-        if is_cancelled() {
-            return BatchSummary {
-                results: Vec::new(),
-                updated_by_coherence: 0,
-                effective_workers: 0,
-                from_cache,
-                cancelled: true,
-            };
-        }
-        let mut hit: Option<Value> = None;
-        let mut known_size: Option<u64> = None;
-        if use_cache {
-            let cpath = normalize_path_fs(&cache_path(path, mode, seconds));
-            if cpath.is_file() {
-                let norm = normalize_path_fs(path);
-                if let Ok(file) = retry_io(|| File::open(&norm)) {
-                    known_size = file.metadata().ok().map(|m| m.len());
-                    let mut reader = BufReader::with_capacity(8 * 1024, file);
-                    if verify_signature_reader(&mut reader)
-                        && reader.seek(SeekFrom::Start(0)).is_ok()
-                    {
-                        if let Ok(hdr) = parse_flac_header_reader(&mut reader) {
-                            let meta = hdr.to_metadata();
-                            if let Some(mut cached) =
-                                read_cache(path, meta.md5_hex.as_deref(), mode, seconds)
-                            {
-                                if let Some(obj) = cached.as_object_mut() {
-                                    obj.insert("indice_original".into(), json!(orig_idx));
-                                }
-                                hit = Some(cached);
-                            }
-                        }
+    // 1. Parallel cache & file-size probe (eliminates sequential pre-scan stall).
+    let probe_workers = if requested_workers > 0 {
+        requested_workers.min(total)
+    } else {
+        default_workers(total)
+    };
+    let use_parallel_probe = probe_workers > 1 && ((use_cache && total >= 4) || total >= 64);
+
+    if use_parallel_probe {
+        let next_probe = AtomicUsize::new(0);
+        let (ptx, prx) = mpsc::channel::<ProbeOutcome>();
+        thread::scope(|scope| {
+            for _ in 0..probe_workers {
+                let tx_w = ptx.clone();
+                let next_ref = &next_probe;
+                scope.spawn(move || loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        break;
                     }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let outcome = probe_single_track(
+                        idx,
+                        &files[idx],
+                        mode,
+                        seconds,
+                        use_cache,
+                        options,
+                    );
+                    let _ = tx_w.send(outcome);
+                });
+            }
+            drop(ptx);
+            for out in prx {
+                let idx = out.orig_idx;
+                meta_slot[idx] = out.meta;
+                cpath_slot[idx] = out.cpath;
+                if let Some(cached_val) = out.hit {
+                    from_cache += 1;
+                    results_slot[idx] = Some(cached_val);
+                    extras_slot[idx] = Some(BatchTrackExtra {
+                        bundle: out.bundle,
+                        spectrogram: None,
+                    });
+                } else {
+                    pending.push((idx, out.size));
                 }
             }
+        });
+    } else {
+        for (orig_idx, path) in files.iter().enumerate() {
+            if is_cancelled() {
+                return BatchSummary {
+                    results: Vec::new(),
+                    updated_by_coherence: 0,
+                    effective_workers: 0,
+                    from_cache,
+                    cancelled: true,
+                };
+            }
+            let out = probe_single_track(orig_idx, path, mode, seconds, use_cache, options);
+            meta_slot[orig_idx] = out.meta;
+            cpath_slot[orig_idx] = out.cpath;
+            if let Some(cached_val) = out.hit {
+                from_cache += 1;
+                results_slot[orig_idx] = Some(cached_val);
+                extras_slot[orig_idx] = Some(BatchTrackExtra {
+                    bundle: out.bundle,
+                    spectrogram: None,
+                });
+            } else {
+                pending.push((orig_idx, out.size));
+            }
         }
-        if let Some(cached_val) = hit {
-            from_cache += 1;
-            results_slot[orig_idx] = Some(cached_val);
-        } else {
-            let sz = known_size.unwrap_or_else(|| {
-                fs::metadata(normalize_path_fs(path))
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-            });
-            pending.push((orig_idx, sz));
-        }
+    }
+
+    if is_cancelled() {
+        return BatchSummary {
+            results: Vec::new(),
+            updated_by_coherence: 0,
+            effective_workers: 0,
+            from_cache,
+            cancelled: true,
+        };
     }
 
     let workers = resolve_workers(requested_workers, pending.len());
@@ -306,12 +507,22 @@ where
                 deferred_indices.push(orig_idx);
             } else {
                 on_result(val);
+                on_extra(orig_idx, extras_slot[orig_idx].take().unwrap_or_default());
             }
         }
     }
 
     // 2. LPT sort: largest files dispatched first to eliminate tail worker idle time.
     pending.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let max_budget = if requested_workers > 0 {
+        requested_workers
+    } else {
+        thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(MAX_WORKERS)
+    };
 
     if workers <= 1 {
         for &(orig_idx, _) in &pending {
@@ -325,8 +536,20 @@ where
                 };
             }
             let path = &files[orig_idx];
-            let mut val = analyze_file_full_cancellable(path, mode, seconds, cancel);
-            if is_cancelled() || val.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let file_opts = FileAnalysisOptions {
+                capture_spectrogram: options.capture_spectrogram,
+                capture_header_bundle: options.capture_header_bundle,
+                capture_picture: options.capture_picture,
+                parallel_finalize: max_budget >= 2,
+            };
+            let mut out = analyze_file_full_with_options(path, mode, seconds, cancel, &file_opts);
+            if is_cancelled()
+                || out
+                    .result
+                    .get("cancelled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            {
                 return BatchSummary {
                     results: Vec::new(),
                     updated_by_coherence: 0,
@@ -336,37 +559,55 @@ where
                 };
             }
             if use_cache {
-                if let Some(obj) = val.as_object_mut() {
+                if let Some(obj) = out.result.as_object_mut() {
                     if !obj.contains_key("error") {
                         obj.insert("desde_cache".into(), json!(false));
                         let md5_hex = obj
                             .get("meta")
                             .and_then(|m| m.get("md5_hex"))
                             .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        write_cache(path, md5_hex.as_deref(), mode, seconds, &Value::Object(obj.clone()));
+                            .map(str::to_string);
+                        write_cache_with_meta(
+                            path,
+                            cpath_slot[orig_idx].as_deref(),
+                            meta_slot[orig_idx].as_ref(),
+                            md5_hex.as_deref(),
+                            mode,
+                            seconds,
+                            &out.result,
+                        );
                     }
                 }
             }
-            if let Some(obj) = val.as_object_mut() {
+            if let Some(obj) = out.result.as_object_mut() {
                 obj.insert("indice_original".into(), json!(orig_idx));
             }
-            if is_deferred(&val) {
+            let extra = BatchTrackExtra {
+                bundle: out.bundle,
+                spectrogram: out.spectrogram,
+            };
+            if is_deferred(&out.result) {
                 deferred_indices.push(orig_idx);
+                extras_slot[orig_idx] = Some(extra);
             } else {
-                on_result(&val);
+                on_result(&out.result);
+                on_extra(orig_idx, extra);
             }
-            results_slot[orig_idx] = Some(val);
+            results_slot[orig_idx] = Some(out.result);
         }
     } else {
         let next_idx = AtomicUsize::new(0);
-        let (tx, rx) = mpsc::channel::<(usize, Value)>();
+        let active_tracks = AtomicUsize::new(0);
+        let (tx, rx) = mpsc::channel::<(usize, Value, BatchTrackExtra)>();
 
         thread::scope(|scope| {
             for _ in 0..workers {
                 let tx_w = tx.clone();
                 let next_ref = &next_idx;
+                let active_ref = &active_tracks;
                 let pending_ref = &pending;
+                let meta_ref = &meta_slot;
+                let cpath_ref = &cpath_slot;
                 scope.spawn(move || loop {
                     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         break;
@@ -377,45 +618,70 @@ where
                     }
                     let orig_idx = pending_ref[pos].0;
                     let path = &files[orig_idx];
-                    let mut val = analyze_file_full_cancellable(path, mode, seconds, cancel);
+                    let prev_active = active_ref.fetch_add(1, Ordering::AcqRel);
+                    let remaining_after = pending_ref.len().saturating_sub(pos + 1);
+                    let can_par_fin =
+                        remaining_after == 0 && (prev_active + 1) < max_budget;
+                    let file_opts = FileAnalysisOptions {
+                        capture_spectrogram: options.capture_spectrogram,
+                        capture_header_bundle: options.capture_header_bundle,
+                        capture_picture: options.capture_picture,
+                        parallel_finalize: can_par_fin,
+                    };
+                    let mut out =
+                        analyze_file_full_with_options(path, mode, seconds, cancel, &file_opts);
+                    active_ref.fetch_sub(1, Ordering::AcqRel);
+
                     if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-                        || val.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false)
+                        || out
+                            .result
+                            .get("cancelled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
                     {
                         break;
                     }
                     if use_cache {
-                        if let Some(obj) = val.as_object_mut() {
+                        if let Some(obj) = out.result.as_object_mut() {
                             if !obj.contains_key("error") {
                                 obj.insert("desde_cache".into(), json!(false));
                                 let md5_hex = obj
                                     .get("meta")
                                     .and_then(|m| m.get("md5_hex"))
                                     .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string());
-                                write_cache(
+                                    .map(str::to_string);
+                                write_cache_with_meta(
                                     path,
+                                    cpath_ref[orig_idx].as_deref(),
+                                    meta_ref[orig_idx].as_ref(),
                                     md5_hex.as_deref(),
                                     mode,
                                     seconds,
-                                    &Value::Object(obj.clone()),
+                                    &out.result,
                                 );
                             }
                         }
                     }
-                    if let Some(obj) = val.as_object_mut() {
+                    if let Some(obj) = out.result.as_object_mut() {
                         obj.insert("indice_original".into(), json!(orig_idx));
                     }
-                    let _ = tx_w.send((orig_idx, val));
+                    let extra = BatchTrackExtra {
+                        bundle: out.bundle,
+                        spectrogram: out.spectrogram,
+                    };
+                    let _ = tx_w.send((orig_idx, out.result, extra));
                 });
             }
             drop(tx);
 
-            for (orig_idx, val) in rx {
+            for (orig_idx, val, extra) in rx {
                 if !is_cancelled() {
                     if is_deferred(&val) {
                         deferred_indices.push(orig_idx);
+                        extras_slot[orig_idx] = Some(extra);
                     } else {
                         on_result(&val);
+                        on_extra(orig_idx, extra);
                     }
                 }
                 results_slot[orig_idx] = Some(val);
@@ -458,6 +724,7 @@ where
     deferred_indices.sort_unstable();
     for orig_idx in deferred_indices {
         on_result(&batch[orig_idx]);
+        on_extra(orig_idx, extras_slot[orig_idx].take().unwrap_or_default());
     }
 
     BatchSummary {
@@ -482,10 +749,24 @@ pub fn analyze_files_parallel(
         return Vec::new();
     }
     let workers = resolve_workers(requested_workers, total);
+    let max_budget = if requested_workers > 0 {
+        requested_workers
+    } else {
+        thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(MAX_WORKERS)
+    };
     if workers <= 1 {
+        let opts = FileAnalysisOptions {
+            capture_spectrogram: None,
+            capture_header_bundle: false,
+            capture_picture: false,
+            parallel_finalize: max_budget >= 2,
+        };
         return files
             .iter()
-            .map(|p| analyze_file_full(p, mode, seconds))
+            .map(|p| analyze_file_full_with_options(p, mode, seconds, None, &opts).result)
             .collect();
     }
 
@@ -503,12 +784,14 @@ pub fn analyze_files_parallel(
 
     let mut slots: Vec<Option<Value>> = vec![None; total];
     let next_idx = AtomicUsize::new(0);
+    let active_tracks = AtomicUsize::new(0);
     let (tx, rx) = mpsc::channel::<(usize, Value)>();
 
     thread::scope(|scope| {
         for _ in 0..workers {
             let tx_w = tx.clone();
             let next_ref = &next_idx;
+            let active_ref = &active_tracks;
             let order_ref = &order;
             scope.spawn(move || loop {
                 let pos = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -516,7 +799,19 @@ pub fn analyze_files_parallel(
                     break;
                 }
                 let orig_idx = order_ref[pos].0;
-                let res = analyze_file_full(&files[orig_idx], mode, seconds);
+                let prev_active = active_ref.fetch_add(1, Ordering::AcqRel);
+                let remaining_after = order_ref.len().saturating_sub(pos + 1);
+                let can_par_fin = remaining_after == 0 && (prev_active + 1) < max_budget;
+                let opts = FileAnalysisOptions {
+                    capture_spectrogram: None,
+                    capture_header_bundle: false,
+                    capture_picture: false,
+                    parallel_finalize: can_par_fin,
+                };
+                let res =
+                    analyze_file_full_with_options(&files[orig_idx], mode, seconds, None, &opts)
+                        .result;
+                active_ref.fetch_sub(1, Ordering::AcqRel);
                 let _ = tx_w.send((orig_idx, res));
             });
         }
@@ -535,11 +830,195 @@ pub fn analyze_files_parallel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::CACHE_ENV_VAR;
+    use md5::{Digest, Md5};
+    use std::f64::consts::PI;
+
+    fn test_crc8(data: &[u8]) -> u8 {
+        let mut crc = 0u8;
+        for &b in data {
+            crc ^= b;
+            for _ in 0..8 {
+                crc = if (crc & 0x80) != 0 { (crc << 1) ^ 0x07 } else { crc << 1 };
+            }
+        }
+        crc
+    }
+
+    fn test_crc16(data: &[u8]) -> u16 {
+        let mut crc = 0u16;
+        for &b in data {
+            crc ^= (b as u16) << 8;
+            for _ in 0..8 {
+                crc = if (crc & 0x8000) != 0 { (crc << 1) ^ 0x8005 } else { crc << 1 };
+            }
+        }
+        crc
+    }
+
+    fn make_verbatim_flac(n_frames: usize, album_tag: &str, freq_hz: f64) -> Vec<u8> {
+        let sr = 44100u32;
+        let channels = 2u32;
+        let bps = 16u32;
+        let mut pcm = Vec::with_capacity(n_frames * 2);
+        for i in 0..n_frames {
+            let t = (i as f64) / (sr as f64);
+            let v = (14000.0 * (2.0 * PI * freq_hz * t).sin()).round() as i32;
+            pcm.push(v);
+            pcm.push(-v);
+        }
+        let mut hasher = Md5::new();
+        for &s in &pcm {
+            hasher.update(&s.to_le_bytes()[..2]);
+        }
+        let md5_bytes: [u8; 16] = hasher.finalize().into();
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"fLaC");
+        out.push(0x00);
+        out.extend_from_slice(&34u32.to_be_bytes()[1..4]);
+        let bs = (n_frames as u16).to_be_bytes();
+        out.extend_from_slice(&bs);
+        out.extend_from_slice(&bs);
+        out.extend_from_slice(&[0u8; 6]);
+        let packed = ((sr as u64) << 44)
+            | (((channels as u64) - 1) << 41)
+            | (((bps as u64) - 1) << 36)
+            | (n_frames as u64);
+        out.extend_from_slice(&packed.to_be_bytes());
+        out.extend_from_slice(&md5_bytes);
+
+        let vendor = b"fv_batch_test";
+        let entry = format!("ALBUM={album_tag}");
+        let vc_len = 4 + vendor.len() + 4 + 4 + entry.len();
+        out.push(0x84);
+        out.extend_from_slice(&(vc_len as u32).to_be_bytes()[1..4]);
+        out.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        out.extend_from_slice(vendor);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        out.extend_from_slice(entry.as_bytes());
+
+        let mut frame = vec![0xFF, 0xF8, (7u8 << 4) | 9u8, (1u8 << 4) | (4u8 << 1), 0x00];
+        frame.extend_from_slice(&((n_frames - 1) as u16).to_be_bytes());
+        frame.push(test_crc8(&frame));
+        for ch in 0..2usize {
+            frame.push(0x02); // zero pad(1) + verbatim(6=000001) + wasted=0(1) -> 0b0_000001_0 = 0x02
+            for i in 0..n_frames {
+                let b = (pcm[i * 2 + ch] as i16).to_be_bytes();
+                frame.extend_from_slice(&b);
+            }
+        }
+        let crc16 = test_crc16(&frame);
+        frame.extend_from_slice(&crc16.to_be_bytes());
+        out.extend_from_slice(&frame);
+        out
+    }
 
     #[test]
     fn natural_sort_orders_track_numbers_numerically() {
         let mut names = vec!["10_end.flac", "2_two.flac", "1_one.flac", "20_last.flac"];
         names.sort_by_cached_key(|n| natural_sort_key(n));
         assert_eq!(names, vec!["1_one.flac", "2_two.flac", "10_end.flac", "20_last.flac"]);
+    }
+
+    #[test]
+    fn batch_with_options_handles_cache_hits_misses_lpt_extra_and_indice_order() {
+        let _guard = crate::cache::TEST_CACHE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("fv_batch_opts_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache")).unwrap();
+        let prev_env = std::env::var_os(CACHE_ENV_VAR);
+        std::env::set_var(CACHE_ENV_VAR, dir.join("cache"));
+
+        // Different frame sizes exercise LPT descending size order.
+        let p0 = dir.join("01_small.flac");
+        let p1 = dir.join("02_large.flac");
+        let p2 = dir.join("03_medium.flac");
+        let p3 = dir.join("04_extra.flac");
+        fs::write(&p0, make_verbatim_flac(8192, "Test Album", 1000.0)).unwrap();
+        fs::write(&p1, make_verbatim_flac(24576, "Test Album", 2000.0)).unwrap();
+        fs::write(&p2, make_verbatim_flac(16384, "Test Album", 3000.0)).unwrap();
+        fs::write(&p3, make_verbatim_flac(12288, "Test Album", 4000.0)).unwrap();
+        let files = vec![p0.clone(), p1.clone(), p2.clone(), p3.clone()];
+
+        let opts = BatchOptions {
+            capture_spectrogram: Some((32, 16)),
+            capture_header_bundle: true,
+            capture_picture: false,
+        };
+
+        // Pass 1: cold cache populate (all misses -> spectrograms + bundles captured).
+        let mut r1 = Vec::new();
+        let mut e1 = Vec::new();
+        let s1 = run_batch_two_phase_with_options(
+            &files,
+            SpectralMode::Full,
+            None,
+            4,
+            true,
+            None,
+            &opts,
+            |total, workers, cache| {
+                assert_eq!(total, 4);
+                assert!(workers >= 2);
+                assert!(cache);
+            },
+            |v| r1.push(v["indice_original"].as_u64().unwrap() as usize),
+            |idx, extra| {
+                assert!(extra.bundle.is_some());
+                assert!(extra.spectrogram.is_some());
+                assert_eq!(extra.bundle.as_ref().unwrap().tags.album, "Test Album");
+                e1.push(idx);
+            },
+        );
+        assert_eq!(s1.from_cache, 0);
+        assert_eq!(s1.results.len(), 4);
+        for (i, res) in s1.results.iter().enumerate() {
+            assert_eq!(res["indice_original"].as_u64().unwrap() as usize, i);
+        }
+        assert_eq!(r1.len(), 4);
+        assert_eq!(e1.len(), 4);
+
+        // Mutate p2 on disk so Pass 2 has 3 cache hits and 1 cache miss.
+        fs::write(&p2, make_verbatim_flac(20480, "Test Album", 3500.0)).unwrap();
+        let mut r2 = Vec::new();
+        let mut e2_hits = 0usize;
+        let mut e2_misses = 0usize;
+        let s2 = run_batch_two_phase_with_options(
+            &files,
+            SpectralMode::Full,
+            None,
+            4,
+            true,
+            None,
+            &opts,
+            |_, _, _| {},
+            |v| r2.push(v["indice_original"].as_u64().unwrap() as usize),
+            |idx, extra| {
+                assert!(extra.bundle.is_some());
+                if idx == 2 {
+                    assert!(extra.spectrogram.is_some());
+                    e2_misses += 1;
+                } else {
+                    e2_hits += 1;
+                }
+            },
+        );
+        assert_eq!(s2.from_cache, 3);
+        assert_eq!(e2_hits, 3);
+        assert_eq!(e2_misses, 1);
+        for (i, res) in s2.results.iter().enumerate() {
+            assert_eq!(res["indice_original"].as_u64().unwrap() as usize, i);
+        }
+
+        if let Some(prev) = prev_env {
+            std::env::set_var(CACHE_ENV_VAR, prev);
+        } else {
+            std::env::remove_var(CACHE_ENV_VAR);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

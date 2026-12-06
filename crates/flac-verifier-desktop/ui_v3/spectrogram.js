@@ -12,6 +12,8 @@ const MAGMA_STOPS = [
 ];
 
 const MAGMA_LUT = new Uint8Array(256 * 3);
+const MAGMA_LUT_U32 = new Uint32Array(256);
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
 for (let i = 0; i < 256; i++) {
   const v = i / 255;
   let rgb = [252, 238, 176];
@@ -31,6 +33,9 @@ for (let i = 0; i < 256; i++) {
   MAGMA_LUT[i * 3] = rgb[0];
   MAGMA_LUT[i * 3 + 1] = rgb[1];
   MAGMA_LUT[i * 3 + 2] = rgb[2];
+  MAGMA_LUT_U32[i] = IS_LITTLE_ENDIAN
+    ? ((255 << 24) | (rgb[2] << 16) | (rgb[1] << 8) | rgb[0]) >>> 0
+    : ((rgb[0] << 24) | (rgb[1] << 16) | (rgb[2] << 8) | 255) >>> 0;
 }
 
 function decodeBase64Bytes(b64) {
@@ -58,17 +63,13 @@ function buildOffscreenMagmaCanvas(grid, gw, gh) {
   if (!octx) return null;
   const img = octx.createImageData(gw, gh);
   const pixels = img.data;
+  const px32 = new Uint32Array(pixels.buffer, pixels.byteOffset, gw * gh);
   // Flip vertically so high frequencies sit at image y=0 (matching PDF PNG).
   for (let y = 0; y < gh; y++) {
     const srcRow = (gh - 1 - y) * gw;
-    const dstRow = y * gw * 4;
+    const dstRow = y * gw;
     for (let x = 0; x < gw; x++) {
-      const u8 = grid[srcRow + x];
-      const pIdx = dstRow + x * 4;
-      pixels[pIdx] = MAGMA_LUT[u8 * 3];
-      pixels[pIdx + 1] = MAGMA_LUT[u8 * 3 + 1];
-      pixels[pIdx + 2] = MAGMA_LUT[u8 * 3 + 2];
-      pixels[pIdx + 3] = 255;
+      px32[dstRow + x] = MAGMA_LUT_U32[grid[srcRow + x]];
     }
   }
   octx.putImageData(img, 0, 0);
@@ -127,25 +128,26 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
   const srcBottom = Math.min(gh, (1 - minF / nyq) * gh);
   const srcH = Math.max(1, srcBottom - srcY);
 
-  // Pre-render vertical Magma dBFS color legend bar for Lightbox mode.
+  // Pre-render and cache vertical Magma dBFS color legend bar for Lightbox mode.
   let legendImg = null;
   const barW = Math.round(14 * dpr);
   const barX = padL + plotW + Math.round(14 * dpr);
   if (showAxes) {
-    legendImg = ctx.createImageData(barW, plotH);
-    const lp = legendImg.data;
-    for (let y = 0; y < plotH; y++) {
-      const u8 = Math.max(0, Math.min(255, Math.round((1 - y / Math.max(1, plotH - 1)) * 255)));
-      const r = MAGMA_LUT[u8 * 3];
-      const g = MAGMA_LUT[u8 * 3 + 1];
-      const b = MAGMA_LUT[u8 * 3 + 2];
-      for (let x = 0; x < barW; x++) {
-        const idx = (y * barW + x) * 4;
-        lp[idx] = r;
-        lp[idx + 1] = g;
-        lp[idx + 2] = b;
-        lp[idx + 3] = 255;
+    const legendKey = `${barW}x${plotH}`;
+    if (specData._legendCache && specData._legendCache.key === legendKey) {
+      legendImg = specData._legendCache.img;
+    } else {
+      legendImg = ctx.createImageData(barW, plotH);
+      const lp32 = new Uint32Array(legendImg.data.buffer, legendImg.data.byteOffset, barW * plotH);
+      for (let y = 0; y < plotH; y++) {
+        const u8 = Math.max(0, Math.min(255, Math.round((1 - y / Math.max(1, plotH - 1)) * 255)));
+        const col32 = MAGMA_LUT_U32[u8];
+        const rowOff = y * barW;
+        for (let x = 0; x < barW; x++) {
+          lp32[rowOff + x] = col32;
+        }
       }
+      specData._legendCache = { key: legendKey, img: legendImg };
     }
   }
 
@@ -376,6 +378,20 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
 
   drawOverlay();
 
+  let hoverRafId = null;
+  let pendingHover = null;
+  const scheduleHoverDraw = (px, py) => {
+    pendingHover = { px, py };
+    if (hoverRafId != null) return;
+    hoverRafId = requestAnimationFrame(() => {
+      hoverRafId = null;
+      const h = pendingHover;
+      pendingHover = null;
+      if (!h) return;
+      drawOverlay(h.px, h.py);
+    });
+  };
+
   canvas.onmousemove = (e) => {
     const r = canvas.getBoundingClientRect();
     if (!r.width || !r.height) return;
@@ -385,7 +401,7 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
     const py = Math.round(sy - padT);
     if (px < 0 || px >= plotW || py < 0 || py >= plotH) {
       if (readoutEl) readoutEl.textContent = "Hover to inspect Hz / dBFS";
-      drawOverlay();
+      scheduleHoverDraw(null, null);
       return;
     }
     const f = maxF - (py / Math.max(1, plotH - 1)) * (maxF - minF);
@@ -394,13 +410,13 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
     if (readoutEl) {
       readoutEl.textContent = `${(f / 1000).toFixed(2)} kHz · ${db} dBFS · ${formatClock(sec)}`;
     }
-    drawOverlay(px, py);
+    scheduleHoverDraw(px, py);
   };
 
   canvas.onmouseleave = () => {
     if (readoutEl) {
       readoutEl.textContent = "Hover to inspect Hz / dBFS";
     }
-    drawOverlay();
+    scheduleHoverDraw(null, null);
   };
 }
