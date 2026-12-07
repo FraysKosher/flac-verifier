@@ -187,8 +187,8 @@ async function analyze() {
   $('start').hidden = true; $('results').hidden = false; $('inspector').hidden = true;
   if ($('demo-callout')) $('demo-callout').hidden = true;
   setStatus('Loading engine…');
-  const mode = $('mode').value;
-  const seconds = Number($('seconds').value) || 15;
+  const mode = 'full';
+  const seconds = 0;
   scheduler = createScheduler({
     workerFactory: () => new Worker(new URL('./worker.js', import.meta.url), { type: 'module' }),
     poolSize: Number($('workers').value) || 2,
@@ -819,7 +819,6 @@ function wire() {
   try { saved = localStorage.getItem('theme') || 'dark'; } catch { /* storage unavailable */ }
   setTheme(saved);
   $('theme').onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
-  $('mode').onchange = () => { $('seconds-row').hidden = $('mode').value !== 'seconds'; };
   $('analyze').onclick = analyze;
   $('stop').onclick = () => { scheduler?.stop(); flushRenderTable(); setStatus('Stopped'); };
   $('browse-folder').onclick = () => $('folder-input').click();

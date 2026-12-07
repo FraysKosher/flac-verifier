@@ -62,6 +62,11 @@ test('web/index.html places #try-demo inside #dropzone with zero U+2014 em dashe
     true,
     '#dropzone should include the 1-click demo subtitle',
   );
+  assert.equal(
+    html.includes('id="mode"') || html.includes('value="center"') || html.includes('value="seconds"'),
+    false,
+    'web/index.html must not expose legacy center/seconds mode selectors (full-track only)',
+  );
 });
 
 test('web/app.js renders Verdict Hero Card and Spectrogram before Forensic Evidence and Telemetry', () => {

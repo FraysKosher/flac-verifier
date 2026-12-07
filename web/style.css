@@ -393,8 +393,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
   cursor: pointer;
 }
 .row.check:active { transform: scale(0.985) translateX(1px); }
-#seconds { width: 68px; font-family: var(--font-mono); }
-#mode, #workers { min-width: 96px; }
+#workers { min-width: 96px; }
 
 .rail-specs {
   list-style: none;
