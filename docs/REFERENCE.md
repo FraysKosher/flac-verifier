@@ -36,13 +36,13 @@ The engine writes **one JSON line per event** to `stdout` and always ends with
 | `resultado` | Once per file | See below |
 | `informe` | Only with `--pdf`, when the PDF was generated successfully | `ruta`, `paginas`, `total`, `desde_cache` |
 | `aviso` | Only with `--pdf`, if the PDF could not be generated | `mensaje` |
-| `fin` | Once, when finished | — |
+| `fin` | Once, when finished | - |
 | `error` | Only if the path is not valid or there are no `.flac` files | `mensaje` |
 
 No file can abort the batch: an unreadable file produces its own `resultado`
 with `error` and the process continues until it emits `fin`.
 
-### `resultado` — successful analysis
+### `resultado` - successful analysis
 
 ```json
 {
@@ -164,7 +164,7 @@ with `error` and the process continues until it emits `fin`.
 | `esp.clipping_mastering_limitador` | `true` for 4+ sample plateaus with content up to Nyquist (observation, not a defect) |
 | `esp.espectrograma` | Path of the PNG, or `null` |
 
-### `resultado` — rejected file
+### `resultado` - rejected file
 
 The same identification fields plus `error`, and **without** `veredicto` or
 `score`. A verdict is never emitted for a file that could not be analysed
@@ -355,7 +355,7 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm \
 
 - **Single native desktop executable:** `crates/flac-verifier-desktop` builds a
   single Tauri v2 binary (`FLAC_Verifier.exe`, ~15 MB on Windows) linking
-  `flac-verifier-core` directly in-process — eliminating the PyInstaller
+  `flac-verifier-core` directly in-process, eliminating the PyInstaller
   `_internal/` runtime folder, `flac_motor.exe` subprocess, and
   `FLAC_Verifier.exe.config`.
 - **Data directory & portable mode:** `paths.rs` resolves the data folder to
@@ -374,9 +374,12 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm \
   upgrade while preserving `%APPDATA%\FLAC Verifier\library.db`. Automatic
   updates use native Windows WinHTTP + strict GitHub Releases allowlist +
   constant-time SHA-256 verification against `latest.json`. macOS Universal
-  (`.dmg`) and Linux (`.AppImage`, `.deb`) desktop builds are CI-built,
-  unsigned, and community-tested; Linux also ships standalone `x86_64-unknown-linux-gnu`
-  and fully static `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` CLI
-  tarballs (for Docker Debian/Alpine, NAS, and Raspberry Pi). Updates on
-  macOS/Linux link to GitHub Releases.
+  (`.dmg`) and Linux (`FLAC_Verifier_4.2.2-x86_64.AppImage`,
+  `FLAC_Verifier_4.2.2-x86_64-linux.deb`, plus Arch Linux AUR `yay -S flac-verifier-bin`)
+  desktop builds are CI-built, unsigned, and community-tested; Linux also ships
+  standalone `flac-verifier-cli-4.2.2-x86_64-unknown-linux-gnu.tar.gz` and fully
+  static `flac-verifier-cli-4.2.2-x86_64-unknown-linux-musl.tar.gz` /
+  `flac-verifier-cli-4.2.2-aarch64-unknown-linux-musl.tar.gz` CLI tarballs (for
+  Docker Debian/Alpine, NAS, and Raspberry Pi). Updates on macOS/Linux link to
+  GitHub Releases (or update via an AUR helper such as `yay -Syu` on Arch Linux).
 

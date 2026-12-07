@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101113">
+<link rel="icon" type="image/svg+xml" href="../favicon.svg">
+<link rel="icon" href="../favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="192x192" href="../favicon.png">
+<link rel="apple-touch-icon" sizes="180x180" href="../apple-touch-icon.png">
+<title>Cómo saber si un FLAC es falso o viene de un MP3 | FLAC Verifier</title>
+<meta name="description" content="Aprende a comprobar si un archivo FLAC es lossless real o una transcodificación desde MP3 320, AAC, Opus o escalado con IA. Diferencia entre MD5, espectrograma y procedencia.">
+<link rel="canonical" href="https://frayskosher.github.io/flac-verifier/guides/como-saber-si-un-flac-viene-de-un-mp3.html">
+<link rel="alternate" hreflang="en" href="https://frayskosher.github.io/flac-verifier/guides/how-to-tell-if-a-flac-is-fake.html">
+<link rel="alternate" hreflang="es" href="https://frayskosher.github.io/flac-verifier/guides/como-saber-si-un-flac-viene-de-un-mp3.html">
+<link rel="alternate" hreflang="x-default" href="https://frayskosher.github.io/flac-verifier/guides/how-to-tell-if-a-flac-is-fake.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="FLAC Verifier">
+<meta property="og:locale" content="es_ES">
+<meta property="og:title" content="Cómo saber si un FLAC es falso o viene de un MP3">
+<meta property="og:description" content="Por qué el MD5 STREAMINFO y mirar un corte en el espectrograma no bastan, y cómo verificar tus FLAC 100% en local desde el navegador o la app de escritorio.">
+<meta property="og:url" content="https://frayskosher.github.io/flac-verifier/guides/como-saber-si-un-flac-viene-de-un-mp3.html">
+<meta property="og:image" content="https://frayskosher.github.io/flac-verifier/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Cómo saber si un FLAC es falso o viene de un MP3">
+<meta name="twitter:description" content="Entiende la diferencia entre integridad MD5, mitos del corte en espectrograma, transcodificaciones MP3 320 / Opus / IA y análisis de procedencia lossless.">
+<meta name="twitter:image" content="https://frayskosher.github.io/flac-verifier/social-preview.png">
+<link rel="stylesheet" href="../style.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Article",
+      "headline": "Cómo saber si un FLAC es falso o viene de un MP3",
+      "description": "Guía forense práctica que explica la diferencia entre integridad STREAMINFO MD5, cortes de frecuencia y procedencia lossless al verificar archivos FLAC.",
+      "inLanguage": "es",
+      "datePublished": "2026-12-07",
+      "dateModified": "2026-12-07",
+      "mainEntityOfPage": "https://frayskosher.github.io/flac-verifier/guides/como-saber-si-un-flac-viene-de-un-mp3.html",
+      "image": "https://frayskosher.github.io/flac-verifier/social-preview.png",
+      "author": {
+        "@type": "Organization",
+        "name": "FLAC VERIFIER Contributors",
+        "url": "https://github.com/FraysKosher/flac-verifier"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "FLAC VERIFIER",
+        "url": "https://frayskosher.github.io/flac-verifier/"
+      }
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "¿Un MD5 STREAMINFO válido demuestra que el FLAC es lossless auténtico?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. STREAMINFO MD5 solo demuestra que el flujo FLAC se decodifica sin corrupción de bits respecto al audio que recibió el codificador FLAC. Si alguien convierte un MP3 de 128 o 320 kbps a FLAC, el codificador calcula un MD5 válido para esa onda lossy ya decodificada."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "¿Por qué no basta con buscar un corte en 16 kHz o 20 kHz en un espectrograma?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Un MP3 320 fullband (--lowpass -1), AAC de alto bitrate, Opus o un escalador por IA conservan o sintetizan energía hasta los 20-22 kHz ocultando el escalón típico. Al revés, grabaciones acústicas cálidas, piano solo o cintas vintage caen de forma natural por encima de 14-18 kHz sin haber pasado nunca por un códec con pérdida."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "¿Distingue FLAC Verifier un máster 44.1/48 kHz reescalado a 96 kHz de un MP3?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Sí. Engine 17.6 evalúa la cuantización en rejillas de transformada (PQMF-576, MDCT-1024, MDCT-2048, CELT-960) por separado respecto a la presencia ultrasónica Hi-Res, de modo que un máster de estudio 44.1 o 48 kHz reescalado limpiamente a 96 kHz se atribuye como reescalado Hi-Res y no se etiqueta erróneamente como MP3."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "¿'Sin evidencia lossy detectada' garantiza al 100% un origen lossless?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Ninguna herramienta puede dar una prueba matemática absoluta frente a cualquier máster lossy transparente. WavPack híbrido, Vorbis -q10 sin restricciones (~500 kbps), transcodificaciones pasadas por bucle analógico y vocoders neuronales iSTFT puros de pista completa pueden no dejar una firma de rejilla o plegado espectral recuperable."
+          }
+        }
+      ]
+    }
+  ]
+}
+</script>
+</head>
+<body class="guide-page">
+<header id="topbar">
+  <a class="brand guide-brand-link" href="../">
+    <svg class="brand-logo falcon-mark" viewBox="0 0 512 512" fill="none" aria-label="FLAC Verifier">
+      <circle class="falcon-ring" cx="256" cy="256" r="234" stroke-width="22"/>
+      <g transform="translate(4.53, -18.51) scale(0.490193)">
+        <path class="falcon-body" d="m864.6 382.1c17.49 33.28 16.85 70.61 0.8533 96-30.93-25.39-79.36-37.33-132.9-37.33-119 0-223.8 69.97-260.3 131l-57.81-52.05c34.99-49.28 118.6-91.52 164.1-104.7-75.09-30.72-170.9-32.85-245.3-16.21 39.68-22.19 100.3-34.56 152.1-34.56 53.97 0 108.6 14.08 148.5 27.95 30.93 10.88 61.44 19.2 88.53 19.2 49.28 0.8533 94.29-24.11 118-56.75-59.09-94.08-173.7-143.4-297-143.4-105.6 0-200.5 42.45-244.5 82.35 56.75-20.48 125.4-30.08 182.2-21.33-116.1 6.827-217.6 57.17-272.2 108.8 12.59-3.413 25.17-6.4 36.69-7.253-81.49 53.55-138.5 137.2-138.5 228.7 0 146.3 130.3 248.7 226.1 248.7h454.2c-30.72-41.17-67.84-77.87-102-106.5-52.27-44.16-87.47-80.64-87.47-129.5 0-23.89 8.107-43.95 19.2-54.61-1.92 25.6 3.413 47.15 17.28 69.76 18.77 30.72 44.8 64 62.08 83.84h0.64c-22.61-37.76-38.83-77.01-38.83-112.4 0-71.68 66.13-120.7 134.6-120.7 48 0 98.77 20.69 97.07 62.72 15.57-20.05 23.68-42.45 23.68-67.2 0-39.68-23.04-76.37-49.07-94.51z"/>
+        <path class="falcon-body" d="m825.6 383.1c-4.053 3.627-0.2133 15.79 8.96 16 6.4 0.2133 11.31 2.56 14.51 5.973-0.4267-17.07-13.87-24.32-23.47-21.97z"/>
+        <path class="falcon-accent" d="m730.9 347.1c-4.48 7.253-12.59 12.16-22.19 12.16-16.64 0-27.52-15.15-23.25-31.15l-60.59-21.97 24.11 20.05c-5.76 29.01 22.61 60.16 55.68 60.16 19.41 0 36.69-9.813 44.8-23.25l12.8-1.067-31.36-14.93z"/>
+        <g class="falcon-accent">
+          <path d="m205.2 549.8c-7.893 0-14.08 5.973-14.08 13.44v48.43c0 7.467 6.4 13.87 14.08 13.87s14.29-5.973 14.29-13.87v-48.43c0-7.467-6.4-13.44-14.29-13.44z"/>
+          <path d="m256.6 506.7c-7.893 0-13.87 5.973-13.87 13.44v135.3c0 7.467 6.187 13.87 13.87 13.87 7.893 0 14.51-5.973 14.51-13.87v-135.3c0-7.467-6.613-13.44-14.51-13.44z"/>
+          <path d="m308.1 454.8c-7.893 0-13.65 6.187-13.65 13.44v237.4c0 7.68 5.973 14.08 13.65 14.08 7.893 0 14.72-5.973 14.72-14.08v-237.4c0-7.253-6.827-13.44-14.72-13.44z"/>
+          <path d="m359.7 506.9c-7.893 0-13.87 5.973-13.87 13.44v134.8c0 7.467 6.187 13.87 13.87 13.87 7.68 0 14.29-5.973 14.29-13.87v-134.8c0-7.467-6.4-13.44-14.29-13.44z"/>
+          <path d="m411.3 550c-7.893 0-14.08 5.973-14.08 13.44v48c0 7.253 6.187 13.44 14.08 13.44 7.68 0 13.65-5.76 13.65-13.44v-48c0-7.467-6.187-13.44-13.65-13.44z"/>
+        </g>
+      </g>
+    </svg>
+    <span class="guide-brand-title">FLAC <span class="brand-name-sub">VERIFIER</span></span>
+    <span class="brand-ver">v4.2.2 · Engine 17.6</span>
+  </a>
+  <span class="grow"></span>
+  <a class="guide-lang-link" href="how-to-tell-if-a-flac-is-fake.html" hreflang="en" lang="en">English</a>
+  <a class="topbar-link guide-demo-link" href="../">Probar demo web</a>
+  <button id="theme" type="button" aria-label="Cambiar tema"><span id="theme-icon" class="icon"></span></button>
+</header>
+
+<main>
+  <article class="guide-shell">
+    <nav class="guide-breadcrumb" aria-label="Ruta de navegación">
+      <a href="../">FLAC Verifier Web App</a>
+      <span aria-hidden="true">/</span>
+      <span>Guía: Cómo saber si un FLAC es falso</span>
+    </nav>
+
+    <section class="guide-hero">
+      <span class="guide-kicker">Guía de audio forense · Engine 17.6</span>
+      <h1>Cómo saber si un archivo FLAC es falso o viene de un MP3</h1>
+      <p class="guide-lead">
+        <strong>Sí, es posible detectar la mayoría de los FLAC falsos</strong> (incluidos MP3 320, AAC, Opus, WMA, escalados con IA y falsos 24 bits con relleno 16-en-24), porque los códecs con pérdida cuantizan la señal en bloques de transformada fijos que sobreviven al reempaquetado en FLAC. Sin embargo, ni el checksum <code>STREAMINFO MD5</code> ni un vistazo rápido al corte de frecuencia en el espectrograma bastan por sí solos.
+      </p>
+      <div class="guide-cta-bar">
+        <a class="guide-btn-primary" href="../">Probar Demo Web en 1 clic</a>
+        <a class="guide-btn-secondary" href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">Descargar Desktop y CLI v4.2.2</a>
+        <a class="guide-btn-secondary" href="how-to-tell-if-a-flac-is-fake.html" hreflang="en" lang="en">Read in English</a>
+      </div>
+      <span class="guide-cta-note">Análisis 100% local en tu navegador con Rust/WASM SIMD128: cero subidas a servidores, código abierto AGPLv3+.</span>
+    </section>
+
+    <section class="guide-card">
+      <h2>Tres conceptos distintos que suelen confundirse al revisar un FLAC</h2>
+      <p>
+        Casi todos los falsos positivos y transcodificaciones no detectadas ocurren cuando se mezclan tres mediciones independientes bajo una única etiqueta de "bueno o malo": <strong>Integridad del flujo (MD5)</strong>, <strong>Cortes de frecuencia</strong> y <strong>Procedencia lossless</strong>.
+      </p>
+      <div class="guide-grid">
+        <div class="guide-pillar">
+          <span class="guide-pillar-badge is-ok">Eje 1: Contenedor</span>
+          <h3>1. Integridad STREAMINFO MD5</h3>
+          <p>
+            Demuestra únicamente que el FLAC se decodifica sin corrupción respecto al resumen MD5 guardado al codificar el FLAC. Un MP3 de 128 kbps pasado a FLAC obtiene un <strong>MD5 match</strong> perfectamente válido.
+          </p>
+        </div>
+        <div class="guide-pillar">
+          <span class="guide-pillar-badge is-warn">Solo pista visual</span>
+          <h3>2. Cortes de frecuencia y espectrogramas</h3>
+          <p>
+            Sirve para ver cortes bruscos en 16-19 kHz, pero falla ante MP3 320 fullband (<code>--lowpass -1</code>), AAC/Opus o escalados con IA, y acusa injustamente a grabaciones acústicas cálidas o cintas vintage.
+          </p>
+        </div>
+        <div class="guide-pillar">
+          <span class="guide-pillar-badge is-bad">Eje 2: Análisis de origen</span>
+          <h3>3. Procedencia lossless</h3>
+          <p>
+            Inspecciona rejillas ortogonales de transformada (<code>PQMF-576</code>, <code>MDCT-1024</code>, <code>CELT-960</code>), costuras QMF SBR, LSBs en 24 bits, huellas de vocoder neuronal y continuidad ultrasónica Hi-Res.
+          </p>
+        </div>
+      </div>
+
+      <div class="guide-table-wrap">
+        <table class="guide-table">
+          <thead>
+            <tr>
+              <th>Escenario</th>
+              <th>STREAMINFO MD5</th>
+              <th>Espectrograma a simple vista</th>
+              <th>Análisis de origen Engine 17.6</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Transcodificación MP3 320 -> FLAC</strong></td>
+              <td>Verified (MD5 match)</td>
+              <td>Suele cortar en 20 kHz, o llegar a fullband con <code>--lowpass -1</code></td>
+              <td><code>PROBABLE UPSCALE</code> por rejilla <code>PQMF-576 (MP3)</code> y evidencia de corte</td>
+            </tr>
+            <tr>
+              <td><strong>AAC / Opus / WMA / BWE IA -> FLAC</strong></td>
+              <td>Verified (MD5 match)</td>
+              <td>La energía puede llegar a 20-22 kHz sin escalón obvio</td>
+              <td>Detecta <code>MDCT-1024</code>, <code>CELT-960</code>, <code>MDCT-2048</code>, SBR o plegado espectral</td>
+            </tr>
+            <tr>
+              <td><strong>Acústico cálido / piano solo / cinta vintage</strong></td>
+              <td>Verified (MD5 match)</td>
+              <td>Caída natural en 12-17 kHz que engaña al ojo humano</td>
+              <td><code>GENUINE</code> o <code>PROBABLY LOSSLESS</code> gracias al modelado continuo y exenciones</td>
+            </tr>
+            <tr>
+              <td><strong>Máster 44.1/48 kHz reescalado a 96 kHz</strong></td>
+              <td>Verified (MD5 match)</td>
+              <td>Techo plano hacia 22 kHz dentro de un lienzo Nyquist de 48 kHz</td>
+              <td>Atribución <code>HIRES_UPSCALE_CUTOFF</code> (sin etiquetarlo erróneamente como MP3)</td>
+            </tr>
+            <tr>
+              <td><strong>Audio de 16 bits empaquetado en FLAC de 24 bits</strong></td>
+              <td>Verified (MD5 match)</td>
+              <td>Idéntico a un 24 bits nativo en un espectrograma normal</td>
+              <td>Auditoría algebraica LSB / dither que señala relleno de ceros o 16-en-24</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="guide-card">
+      <h2>Cómo verificar tus archivos FLAC en 4 pasos</h2>
+      <ol class="guide-steps">
+        <li>
+          <span class="guide-step-num">1</span>
+          <div class="guide-step-body">
+            <strong>Prueba la Demo Web CC0 en 1 clic</strong>
+            <p>
+              Abre la <a href="../">aplicación web de FLAC Verifier</a> y pulsa <strong>Try an example</strong> dentro del recuadro Quick Drop. Analiza en local dos pistas CC0 de 12 segundos (<code>demo_lossless_reference.flac</code> frente a <code>demo_mp3_320_transcode.flac</code>) para comprobar cómo ambas superan la integridad MD5 mientras solo la transcodificada activa <code>PQMF-576 (MP3)</code> y un corte en 20 kHz.
+            </p>
+          </div>
+        </li>
+        <li>
+          <span class="guide-step-num">2</span>
+          <div class="guide-step-body">
+            <strong>Arrastra tu propio archivo o carpeta de álbum</strong>
+            <p>
+              Suelta una carpeta de álbum completa o archivos <code>.flac</code> sueltos en el navegador. Los workers WebAssembly SIMD128 ejecutan Engine <code>17.6</code> sobre toda la pista en tu dispositivo, incluida la coherencia entre pistas del álbum, sin subir ningún dato.
+            </p>
+          </div>
+        </li>
+        <li>
+          <span class="guide-step-num">3</span>
+          <div class="guide-step-body">
+            <strong>Usa Desktop Studio v4.2.2 para bibliotecas completas e informes PDF</strong>
+            <p>
+              Para colecciones de cientos de álbumes, instala <a href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">Desktop Studio v4.2.2</a> (instalador/portable Windows, DMG universal macOS, AppImage/DEB/AUR Linux). Añade biblioteca persistente SQLite, carátulas offline, espectrogramas interactivos en Lightbox e informes PDF por álbum generados en Rust puro.
+            </p>
+          </div>
+        </li>
+        <li>
+          <span class="guide-step-num">4</span>
+          <div class="guide-step-body">
+            <strong>Automatiza auditorías en NAS o Docker con la CLI estática</strong>
+            <p>
+              Para servidores sin interfaz gráfica y flujos automatizados, ejecuta el binario independiente <code>flac-verifier-rs</code> (incluidas compilaciones estáticas <code>musl</code> para <code>x86_64</code> y <code>aarch64</code>) en modo lote de solo lectura con salida NDJSON.
+            </p>
+          </div>
+        </li>
+      </ol>
+    </section>
+
+    <section class="guide-card">
+      <h2>Límites físicos honestos y métricas verificadas</h2>
+      <div class="guide-callout is-warn">
+        <strong>Regla crítica de confianza:</strong> <code>STREAMINFO MD5</code> demuestra almacenamiento y decodificación sin corrupción, nunca procedencia lossless. Del mismo modo, un veredicto de <strong>"Sin evidencia lossy detectada"</strong> nunca equivale a una prueba matemática absoluta contra todo máster lossy transparente.
+      </div>
+      <ul class="guide-list">
+        <li>
+          <strong>Codificadores transparentes de alto bitrate e híbridos:</strong> WavPack híbrido (sin archivo de corrección o en modo transparente), Vorbis <code>-q10</code> sin restricciones (~500 kbps), regrabaciones a través de bucle analógico DAC-a-ADC y vocoders neuronales <code>iSTFT</code> puros de pista completa sin convoluciones transpuestas pueden no dejar una firma de rejilla ni plegado espectral recuperable.
+        </li>
+        <li>
+          <strong>Reescalado Hi-Res de estudio frente a transcodificaciones lossy:</strong> Muchas ediciones comerciales legítimas en 24 bits / 96 kHz parten de un máster a 44.1 o 48 kHz reescalado limpiamente para distribución. FLAC Verifier separa la ausencia de energía ultrasónica (<code>HIRES_NO_ULTRASONIC</code> / <code>HIRES_UPSCALE_CUTOFF</code>) de las huellas de códecs con pérdida para que no descartes másteres de estudio limpios como si fueran "MP3 falsos".
+        </li>
+        <li>
+          <strong>Procedencia exacta de los benchmarks publicados:</strong> Engine <code>17.5</code> (<code>v4.1.2</code>) obtuvo un <strong>98.83% de Balanced Accuracy</strong> sobre <code>10,885</code> archivos FLAC únicos congelados. El rendimiento paralelo en <code>v4.2.1</code> (<code>Engine 17.6</code>) completó <code>11,508</code> pistas en <strong>11.87 min</strong> (<strong>16.15 pistas/s</strong>) en GCP <code>n2-highcpu-32</code> Debian 12 (<code>1,991 MiB</code> de pico RSS con 30 workers). La versión <code>v4.2.2</code> conserva <code>Engine 17.6</code> sin cambios.
+        </li>
+      </ul>
+    </section>
+
+    <section class="guide-card">
+      <h2>Preguntas frecuentes</h2>
+      <div class="guide-faq">
+        <details open>
+          <summary>¿Un MD5 STREAMINFO válido demuestra que el FLAC es lossless auténtico?</summary>
+          <p>No. <code>STREAMINFO MD5</code> solo demuestra que el flujo FLAC se decodifica sin corrupción de bits respecto al audio que recibió el codificador FLAC. Si alguien convierte un MP3 de 128 o 320 kbps a FLAC, el codificador calcula un MD5 válido para esa onda lossy ya decodificada.</p>
+        </details>
+        <details>
+          <summary>¿Por qué no basta con buscar un corte en 16 kHz o 20 kHz en un espectrograma?</summary>
+          <p>Un MP3 320 fullband (<code>--lowpass -1</code>), AAC de alto bitrate, Opus o un escalador por IA conservan o sintetizan energía hasta los 20-22 kHz ocultando el escalón típico. Al revés, grabaciones acústicas cálidas, piano solo o cintas vintage caen de forma natural por encima de 14-18 kHz sin haber pasado nunca por un códec con pérdida.</p>
+        </details>
+        <details>
+          <summary>¿Distingue FLAC Verifier un máster 44.1/48 kHz reescalado a 96 kHz de un MP3?</summary>
+          <p>Sí. Engine <code>17.6</code> evalúa la cuantización en rejillas de transformada (<code>PQMF-576</code>, <code>MDCT-1024</code>, <code>MDCT-2048</code>, <code>CELT-960</code>) por separado respecto a la presencia ultrasónica Hi-Res, de modo que un máster de estudio 44.1 o 48 kHz reescalado limpiamente a 96 kHz se atribuye como reescalado Hi-Res y no se etiqueta erróneamente como MP3.</p>
+        </details>
+        <details>
+          <summary>¿"Sin evidencia lossy detectada" garantiza al 100% un origen lossless?</summary>
+          <p>Ninguna herramienta puede dar una prueba matemática absoluta frente a cualquier máster lossy transparente. WavPack híbrido, Vorbis <code>-q10</code> sin restricciones (~500 kbps), transcodificaciones pasadas por bucle analógico y vocoders neuronales <code>iSTFT</code> puros de pista completa pueden no dejar una firma de rejilla o plegado espectral recuperable.</p>
+        </details>
+      </div>
+    </section>
+
+    <footer class="guide-footer">
+      <span>FLAC VERIFIER v4.2.2 · Rust Puro Engine 17.6 · AGPLv3+</span>
+      <div class="guide-footer-links">
+        <a href="../">App Web y Demo en vivo</a>
+        <a href="how-to-tell-if-a-flac-is-fake.html" hreflang="en" lang="en">English Guide</a>
+        <a href="https://github.com/FraysKosher/flac-verifier" target="_blank" rel="noopener">Repositorio en GitHub</a>
+        <a href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">Últimas versiones</a>
+      </div>
+    </footer>
+  </article>
+</main>
+
+<script>
+(() => {
+  const icon = document.getElementById('theme-icon');
+  const btn = document.getElementById('theme');
+  const setTheme = (theme) => {
+    const next = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    if (icon) {
+      icon.style.setProperty('--src', `url(../icons/${next === 'dark' ? 'sun' : 'moon'}.png)`);
+    }
+    try { localStorage.setItem('theme', next); } catch {}
+  };
+  let saved = 'dark';
+  try { saved = localStorage.getItem('theme') || 'dark'; } catch {}
+  setTheme(saved);
+  if (btn) {
+    btn.addEventListener('click', () => {
+      setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+    });
+  }
+})();
+</script>
+</body>
+</html>
