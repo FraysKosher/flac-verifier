@@ -815,6 +815,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 }
 .btn-secondary:hover:not(:disabled) { background: var(--bg-elevated); border-color: var(--border-strong); }
 .btn-secondary:active:not(:disabled) { transform: scale(0.985); }
+.btn-secondary:disabled { opacity: 0.5; pointer-events: none; }
 .btn-secondary svg { width: 13.5px; height: 13.5px; opacity: 0.8; }
 
 .btn-ghost {
