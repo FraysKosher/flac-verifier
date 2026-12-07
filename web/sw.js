@@ -8,7 +8,7 @@
 // Bump BRAND_REV whenever static brand/CSS/icon assets (including favicon.svg)
 // change so returning visitors immediately evict older cached styles & icons.
 const WASM_REV = '__WASM_HASH__';
-const BRAND_REV = 'v6';
+const BRAND_REV = 'v7';
 const CACHE = `fv-wasm-${BRAND_REV}-${WASM_REV}`;
 const PREFIX = 'fv-wasm-';
 const LEGACY_PREFIX = 'fv-engine-';

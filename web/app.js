@@ -10,7 +10,7 @@ import {
   FILTERS, isSilenceError, verdictDisplay, rowTone,
   scoreText, issueCountText, matchesFilter, fmtDepth, fmtRate,
   channelsText, ceilingText, cutoffText, lsbText, clippingText,
-  md5Detail, coherenceText, inspectorEmptyState,
+  coherenceText, inspectorEmptyState,
   integrityAxisLabel, originAxisLabel, integrityOriginCaveat,
 } from './display.js';
 
@@ -575,40 +575,103 @@ function renderInspector() {
   panel.hidden = false; panel.replaceChildren();
   const vd = verdictDisplay(e);
   const tone = vd.tone;
+  const meta = e.meta || {};
+  const md5State = String(e?.md5?.estado || '');
+
+  // 1. Verdict Hero Card
+  const hero = document.createElement('div');
+  hero.className = 'verdict-card';
+
   const axisKicker = document.createElement('div');
   axisKicker.className = 'axis-kicker';
   axisKicker.textContent = 'Origin Analysis';
-  const head = document.createElement('div'); head.className = 'head';
+
+  const head = document.createElement('div');
+  head.className = 'head';
   head.append(chip(tone, vd.label));
-  const score = document.createElement('span'); score.className = 'score';
-  score.textContent = scoreText(e);
+  const score = document.createElement('span');
+  score.className = 'score';
+  const rawScore = scoreText(e);
+  score.textContent = /^\d+$/.test(rawScore) ? rawScore : '-';
   head.append(score);
+
   const originSub = document.createElement('div');
   originSub.className = 'origin-sub';
   originSub.dataset.tone = tone;
   originSub.textContent = originAxisLabel(e);
-  const title = document.createElement('h2'); title.textContent = rowFile(r);
-  const meta = e.meta || {};
-  const dl = document.createElement('dl');
-  const add = (k, v) => {
-    const dt = document.createElement('dt'); dt.textContent = k;
-    const dd = document.createElement('dd'); dd.textContent = v; dl.append(dt, dd);
+
+  const title = document.createElement('h2');
+  title.className = 'track-filename';
+  title.textContent = rowFile(r);
+
+  const specsStrip = document.createElement('div');
+  specsStrip.className = 'specs-strip';
+  const addSpec = (label, val) => {
+    const cell = document.createElement('div');
+    cell.className = 'spec-cell';
+    const k = document.createElement('span');
+    k.className = 'spec-k';
+    k.textContent = label;
+    const v = document.createElement('span');
+    v.className = 'spec-v';
+    v.textContent = val;
+    cell.append(k, v);
+    specsStrip.append(cell);
   };
-  add('Depth', fmtDepth(meta.bits_per_sample)); add('Rate', fmtRate(meta.sample_rate));
-  add('Channels', channelsText(meta));
-  add('DR', typeof e.dr === 'number' ? String(e.dr) : '—');
-  add('Stream Integrity (MD5)', integrityAxisLabel(e));
-  add('Origin Analysis', originAxisLabel(e));
-  add('Ceiling', ceilingText(e));
-  add('Cut-off', cutoffText(e)); add('LSB', lsbText(e));
-  add('Clipping', clippingText(e)); add('Coherence', coherenceText(e));
-  add('MD5 detail', md5Detail(e));
-  const caveat = document.createElement('div');
-  caveat.className = 'axis-callout';
-  if (e?.md5?.estado === 'match' && (tone === 'bad' || tone === 'warn')) {
-    caveat.classList.add('is-contrast');
+  addSpec('Depth', typeof meta.bits_per_sample === 'number' && meta.bits_per_sample ? fmtDepth(meta.bits_per_sample) : '-');
+  addSpec('Rate', typeof meta.sample_rate === 'number' && meta.sample_rate > 0 ? fmtRate(meta.sample_rate) : '-');
+  addSpec('Channels', typeof meta.canales === 'number' && meta.canales > 0 ? channelsText(meta) : '-');
+  addSpec('DR', typeof e.dr === 'number' ? String(e.dr) : '-');
+
+  const integrityRow = document.createElement('div');
+  integrityRow.className = 'integrity-row';
+  const integrityK = document.createElement('span');
+  integrityK.className = 'spec-k';
+  integrityK.textContent = 'Stream Integrity (MD5)';
+  const integrityVal = document.createElement('div');
+  integrityVal.className = 'integrity-val';
+  const integrityStatus = document.createElement('span');
+  integrityStatus.className = 'integrity-status';
+  integrityStatus.dataset.md5 = md5State;
+  integrityStatus.textContent = integrityAxisLabel(e);
+  integrityVal.append(integrityStatus);
+  if (e?.md5?.calculado) {
+    const hashSpan = document.createElement('span');
+    hashSpan.className = 'md5-hash';
+    hashSpan.textContent = String(e.md5.calculado).slice(0, 8);
+    integrityVal.append(hashSpan);
   }
-  caveat.textContent = integrityOriginCaveat(e);
+  integrityRow.append(integrityK, integrityVal);
+
+  hero.append(axisKicker, head, originSub, title, specsStrip, integrityRow);
+  panel.append(hero);
+
+  // 2. Magma Spectrogram directly below the Verdict Hero Card
+  const specSection = document.createElement('div');
+  specSection.className = 'spec-section';
+  if (r.spec && r.spec.gridBytes) {
+    specSection.append(renderSpectrogramCanvas(r.spec));
+    const cap = document.createElement('div');
+    cap.className = 'spec-caption';
+    const nyq = (r.spec.nyquistHz / 1000).toFixed(1);
+    const dur = Number.isFinite(r.spec.durationS) ? `${r.spec.durationS.toFixed(1)} s` : '';
+    cap.innerHTML = `<span>0-${nyq} kHz · ${r.spec.minDb} to ${r.spec.maxDb} dBFS</span><span>${dur}</span>`;
+    specSection.append(cap);
+  } else if (r.url) {
+    const img = document.createElement('img'); img.src = r.url; img.alt = 'Spectrogram'; specSection.append(img);
+  } else {
+    const n = document.createElement('div'); n.className = 'none'; n.textContent = 'No spectrogram'; specSection.append(n);
+  }
+  panel.append(specSection);
+
+  // 3. Forensic Evidence bullet list
+  const evHead = document.createElement('div');
+  evHead.className = 'insp-section-head';
+  const evTitle = document.createElement('span');
+  evTitle.className = 'insp-section-title';
+  evTitle.textContent = 'Forensic Evidence';
+  evHead.append(evTitle);
+
   const list = document.createElement('ul'); list.className = 'problems';
   const items = e.error ? [[String(e.error), isSilenceError(e) ? 'unknown' : 'danger']] : [
     ...(e.problemas || []).map((p) => [String(p), tone === 'bad' || tone === 'danger' ? 'bad' : 'warn']),
@@ -623,20 +686,39 @@ function renderInspector() {
     const li = document.createElement('li'); li.textContent = text;
     li.style.setProperty('--dot', `var(--${t})`); list.append(li);
   }
-  panel.append(axisKicker, head, originSub, title, dl, caveat, list);
-  if (r.spec && r.spec.gridBytes) {
-    panel.append(renderSpectrogramCanvas(r.spec));
-    const cap = document.createElement('div');
-    cap.className = 'spec-caption';
-    const nyq = (r.spec.nyquistHz / 1000).toFixed(1);
-    const dur = Number.isFinite(r.spec.durationS) ? `${r.spec.durationS.toFixed(1)} s` : '';
-    cap.innerHTML = `<span>0–${nyq} kHz · ${r.spec.minDb} to ${r.spec.maxDb} dBFS</span><span>${dur}</span>`;
-    panel.append(cap);
-  } else if (r.url) {
-    const img = document.createElement('img'); img.src = r.url; img.alt = 'Spectrogram'; panel.append(img);
-  } else {
-    const n = document.createElement('div'); n.className = 'none'; n.textContent = 'No spectrogram'; panel.append(n);
+  panel.append(evHead, list);
+
+  // 4. Clean Telemetry section
+  const telHead = document.createElement('div');
+  telHead.className = 'insp-section-head';
+  const telTitle = document.createElement('span');
+  telTitle.className = 'insp-section-title';
+  telTitle.textContent = 'Telemetry';
+  telHead.append(telTitle);
+
+  const dl = document.createElement('dl');
+  dl.className = 'telemetry-dl';
+  const add = (k, v) => {
+    const dt = document.createElement('dt'); dt.textContent = k;
+    const dd = document.createElement('dd'); dd.textContent = v; dl.append(dt, dd);
+  };
+  add('Ceiling', ceilingText(e));
+  add('Cut-off', cutoffText(e));
+  add('LSB', lsbText(e));
+  add('Clipping', clippingText(e));
+  add('Coherence', coherenceText(e));
+  panel.append(telHead, dl);
+
+  // 5. Concise 2-axis caveat note at the bottom
+  const caveat = document.createElement('div');
+  caveat.className = 'axis-callout';
+  if (md5State === 'match' && (tone === 'bad' || tone === 'warn')) {
+    caveat.classList.add('is-contrast');
   }
+  caveat.textContent = integrityOriginCaveat(e);
+  panel.append(caveat);
+
+  // 6. Action buttons
   const actions = document.createElement('div');
   actions.className = 'diag-actions';
   const btnCopy = document.createElement('button');
@@ -788,11 +870,11 @@ function wire() {
     const pick = ev.target.closest('[data-pick]')?.dataset.pick;
     if (pick === 'files') { $('files-input').click(); return; }
     if (pick === 'folder') { $('folder-input').click(); return; }
-    if (ev.target.closest('button, a, #try-demo')) return;
+    if (ev.target.closest('button, a, #try-demo, .drop-demo')) return;
     $('folder-input').click();
   });
   $('dropzone').addEventListener('keydown', (ev) => {
-    if (ev.target.closest('button, a, #try-demo')) return;
+    if (ev.target.closest('button, a, #try-demo, .drop-demo')) return;
     if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); $('folder-input').click(); }
   });
   const fromInput = (ev) => {

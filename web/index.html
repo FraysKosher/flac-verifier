@@ -9,18 +9,18 @@
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="icon" type="image/png" sizes="192x192" href="favicon.png">
 <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
-<title>FLAC Verifier — Free Online Fake FLAC Detector &amp; Lossless Audio Checker</title>
+<title>FLAC Verifier - Free Online Fake FLAC Detector &amp; Lossless Audio Checker</title>
 <meta name="description" content="Free, open-source fake FLAC detector running 100% locally in your browser. Check if FLAC files are genuine lossless or MP3/AAC/Opus/WMA/AI transcodes, upscaled Hi-Res, or fake 24-bit with MD5 and spectrograms.">
 <link rel="canonical" href="https://frayskosher.github.io/flac-verifier/">
 <meta property="og:type" content="website">
-<meta property="og:title" content="FLAC Verifier — Free Online Fake FLAC Detector &amp; Lossless Checker">
+<meta property="og:title" content="FLAC Verifier - Free Online Fake FLAC Detector &amp; Lossless Checker">
 <meta property="og:description" content="Check if FLAC files are genuinely lossless or lossy transcodes (MP3 320, AAC, Vorbis, Opus, WMA), AI upscales, upsampled 96/192 kHz Hi-Res, or fake 24-bit. Runs 100% locally in your browser with zero uploads.">
 <meta property="og:url" content="https://frayskosher.github.io/flac-verifier/">
 <meta property="og:image" content="https://frayskosher.github.io/flac-verifier/social-preview.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="FLAC Verifier — Free Online Fake FLAC Detector">
+<meta name="twitter:title" content="FLAC Verifier - Free Online Fake FLAC Detector">
 <meta name="twitter:description" content="Open-source forensic FLAC authenticity verifier (Engine 17.6). Catches MP3/AAC/Opus/WMA transcodes, AI upscales, upscaled Hi-Res, and fake 24-bit locally in your browser.">
 <meta name="twitter:image" content="https://frayskosher.github.io/flac-verifier/social-preview.png">
 <link rel="stylesheet" href="style.css">
@@ -181,19 +181,19 @@
           <button type="button" class="primary" data-pick="folder">Choose folder</button>
           <button type="button" data-pick="files">Choose FLAC files</button>
         </div>
-      </div>
-      <div class="demo-cta-bar">
-        <button type="button" id="try-demo" class="demo-btn">Try an example</button>
-        <span class="demo-cta-sub">1-click Lossless vs MP3 320k transcode comparison (12s CC0 audio, runs locally in WASM)</span>
+        <div class="drop-demo">
+          <button type="button" id="try-demo" class="demo-btn">Try an example</button>
+          <span class="demo-cta-sub">1-click Lossless vs MP3 320k comparison · 12s CC0 audio · runs locally in WASM</span>
+        </div>
       </div>
       <p id="start-error" class="error" hidden></p>
       <div class="seo-card">
         <h2>Free Online Fake FLAC Detector &amp; Lossless Audio Verifier</h2>
-        <p>Check whether your FLAC files are <strong>genuinely lossless</strong> or lossy transcodes (MP3 128–320k fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural upscales, upsampled 96/192&nbsp;kHz Hi-Res, or fake 16-in-24/32-bit containers. Runs <strong>Engine 17.6</strong> 100% locally in your browser via WebAssembly — nothing is uploaded.</p>
+        <p>Check whether your FLAC files are <strong>genuinely lossless</strong> or lossy transcodes (MP3 128–320k fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural upscales, upsampled 96/192&nbsp;kHz Hi-Res, or fake 16-in-24/32-bit containers. Runs <strong>Engine 17.6</strong> 100% locally in your browser via WebAssembly - nothing is uploaded.</p>
         <div class="seo-faq">
           <details>
             <summary>How does it catch fullband MP3 320, Opus, AAC, or AI upscales?</summary>
-            <p>Beyond frequency cut-offs, FLAC Verifier runs orthogonal lapped-transform lattice inversion (<code>PQMF-576</code>, <code>MDCT-1024</code>, <code>MDCT-2048</code>, <code>CELT-960</code>, <code>MDCT-512</code>, <code>PQMF-32</code>), seamless QMF SBR, 24-bit algebraic LSB/dither checks, and neural vocoder / 2D spectral-folding detectors — plus album-level coherence and <code>STREAMINFO MD5</code> integrity.</p>
+            <p>Beyond frequency cut-offs, FLAC Verifier runs orthogonal lapped-transform lattice inversion (<code>PQMF-576</code>, <code>MDCT-1024</code>, <code>MDCT-2048</code>, <code>CELT-960</code>, <code>MDCT-512</code>, <code>PQMF-32</code>), seamless QMF SBR, 24-bit algebraic LSB/dither checks, and neural vocoder / 2D spectral-folding detectors - plus album-level coherence and <code>STREAMINFO MD5</code> integrity.</p>
           </details>
           <details>
             <summary>How does it handle acoustic recordings, vinyl rips, and Hi-Res 96/192 kHz?</summary>
