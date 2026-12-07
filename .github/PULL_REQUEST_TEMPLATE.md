@@ -20,7 +20,10 @@ Say exactly what you ran. For anything touching the analysis, the useful evidenc
 a comparison against the fixtures: verdict, score, issues and MD5, before and after.
 -->
 
-- [ ] `python -m unittest discover -s tests` passes (354 tests)
+- [ ] `cargo test --workspace --release` passes (175 tests on Windows / 174 on Unix)
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings` exits 0
+- [ ] `RUSTFLAGS="-C target-feature=+simd128 -D warnings" cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release` exits 0 (if `crates/` or WASM bindings changed)
+- [ ] `npm --prefix web test` passes (43 tests + 1 skipped optional corpus parity) if `web/` or `flac-verifier-wasm` changed
 - [ ] The change is covered by a test, or the reason it cannot be is written above
 - [ ] Any measurement quoted above was produced on this branch, not recalled
 
@@ -28,15 +31,15 @@ a comparison against the fixtures: verdict, score, issues and MD5, before and af
 
 These four have caused real bugs. Please confirm each one that applies:
 
-- [ ] **`multiprocessing.freeze_support()` is still the first statement** of `main.py`'s `__main__` block. If it moves, every worker of the parallel analysis relaunches the whole application — a new window per worker in the packaged build. `tests/test_empaquetado.py` checks it.
-- [ ] **If the analysis changed at all, `ENGINE_VERSION` in `motor_flac.py` was bumped.** The cache stores finished results keyed by that version; without the bump, stale verdicts survive an upgrade. If your change only affects presentation, no bump is needed.
-- [ ] **Nothing the user sees is in Spanish**, and the JSON protocol values match in the engine, the GUI and the PDF. `tests/test_idioma.py` is the guard for both.
-- [ ] **The presentation layers stay thin.** `motor_flac.py` owns every analysis decision; `verificar_flac.py`, `gui.py` and `informe_pdf.py` format and display. No scoring logic may be duplicated in them.
+- [ ] **Bounded-memory single-pass streaming stays intact.** `crates/flac-verifier-core` decodes frames with `MAX_FLAC_FRAME_BYTES = 16 MiB` guarding frame memory and never materializes a whole PCM track in RAM.
+- [ ] **If any forensic calculation, detector, or threshold changed, `ENGINE_VERSION` in `crates/flac-verifier-core/src/lib.rs` was bumped.** The `cache_rs` per-track cache and SQLite `library.db` prompt re-verification using that version; if your change only affects docs or presentation, no bump is needed.
+- [ ] **English-only production sources and JSON protocol stability.** `crates/flac-verifier-core/tests/architecture_and_hygiene.rs` passes; public NDJSON keys (`tipo`, `veredicto`, `archivo`, `coherencia_album`, `esp`, `bdi`) are preserved unchanged, and zero U+2014 em dashes appear in new docs or UI copy.
+- [ ] **Analysis logic lives strictly in `crates/flac-verifier-core`.** `crates/flac-verifier-desktop/ui_v3/`, `web/`, and the desktop/CLI shells format and display without duplicating scoring or thresholds.
 
-## Packaging, only if the executable is affected
+## Packaging, only if deliverables are affected
 
-- [ ] `python build.py` completes and both executables respond to `--version`
-- [ ] `python comprobar_ejecutable.py --album "<a small album>"` reports all 12 checks passed
+- [ ] `cargo build --release -p flac-verifier-desktop` and `cargo build --release -p flac-verifier-cli` succeed and `flac-verifier-rs --version` prints the expected version
+- [ ] `bash web/tools/assemble.sh` assembles `web/_site/` cleanly (including `web/_site/guides/`) when `web/` is modified
 
 ## Anything else
 

@@ -31,6 +31,8 @@ jobs:
           test -f web/_site/robots.txt
           test -f web/_site/sitemap.xml
           test -f web/_site/LICENSE
+          test -f web/_site/guides/how-to-tell-if-a-flac-is-fake.html
+          test -f web/_site/guides/como-saber-si-un-flac-viene-de-un-mp3.html
 
       - uses: actions/upload-pages-artifact@v5
         with:
