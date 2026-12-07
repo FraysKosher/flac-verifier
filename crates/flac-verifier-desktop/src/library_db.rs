@@ -1454,6 +1454,128 @@ impl LibraryDb {
         }
     }
 
+    pub fn set_tracks_reviewed(&self, track_ids: &[i64], reviewed: bool, note: Option<&str>) -> Value {
+        let mut clean_ids: Vec<i64> = Vec::with_capacity(track_ids.len());
+        let mut seen_ids: HashSet<i64> = HashSet::with_capacity(track_ids.len());
+        for &id in track_ids {
+            if id > 0 && seen_ids.insert(id) {
+                clean_ids.push(id);
+            }
+        }
+        if clean_ids.is_empty() {
+            return json!({
+                "ok": true,
+                "updated": 0,
+                "tracks": [],
+                "counts": self.get_sidebar_counts(),
+            });
+        }
+
+        let now = if reviewed { Some(utc_now_iso()) } else { None };
+        let rev_flag = if reviewed { 1i64 } else { 0i64 };
+        let trimmed_note = note.map(str::trim);
+
+        let tx_outcome: Result<(usize, Vec<Value>), String> = {
+            let Ok(conn) = self.conn.lock() else {
+                return json!({ "ok": false, "error": "DB lock poisoned" });
+            };
+            if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE") {
+                return json!({ "ok": false, "error": e.to_string() });
+            }
+            let res = (|| -> Result<(usize, Vec<Value>), rusqlite::Error> {
+                let mut affected_albums: Vec<i64> = Vec::new();
+                let mut seen_albums: HashSet<i64> = HashSet::new();
+                let mut updated_ids: Vec<i64> = Vec::with_capacity(clean_ids.len());
+                let mut updated = 0usize;
+
+                let mut aid_stmt =
+                    conn.prepare_cached("SELECT album_id FROM tracks WHERE id = ?1")?;
+
+                for &tid in &clean_ids {
+                    let aid: Option<i64> = aid_stmt.query_row(params![tid], |r| r.get(0)).ok();
+                    let Some(album_id) = aid else {
+                        continue;
+                    };
+                    if seen_albums.insert(album_id) {
+                        affected_albums.push(album_id);
+                    }
+                    let changed = if let Some(n) = trimmed_note {
+                        conn.prepare_cached(
+                            "UPDATE tracks SET reviewed = ?1, reviewed_note = ?2, reviewed_at = ?3 WHERE id = ?4",
+                        )?
+                        .execute(params![rev_flag, n, now, tid])?
+                    } else {
+                        conn.prepare_cached(
+                            "UPDATE tracks SET reviewed = ?1, reviewed_at = ?2 WHERE id = ?3",
+                        )?
+                        .execute(params![rev_flag, now, tid])?
+                    };
+                    if changed > 0 {
+                        updated += changed;
+                        updated_ids.push(tid);
+                    }
+                }
+
+                for aid in affected_albums {
+                    let _ = recompute_album_aggregates_locked(&conn, aid)?;
+                }
+
+                let mut track_stmt = conn.prepare_cached(
+                    "SELECT
+                        t.id, t.album_id, t.file_path, t.file_key, t.filename,
+                        t.track_number, t.disc_number, t.title, t.artist,
+                        t.file_size, t.file_mtime, t.engine_version, t.verdict,
+                        t.verdict_class, t.score, t.bit_depth, t.sample_rate, t.dr,
+                        t.ceiling_hz, t.md5_status, t.accuraterip_json,
+                        t.primary_finding, t.finding_codes_json, t.smart_tags_json,
+                        t.evidence_json, t.spec_cache_path, t.reviewed,
+                        t.reviewed_note, t.reviewed_at, t.updated_at,
+                        a.title, a.artist, a.year, a.cover_hash, a.coherence_summary,
+                        NULL
+                     FROM tracks t
+                     JOIN albums a ON a.id = t.album_id
+                     WHERE t.id = ?1",
+                )?;
+                let mut tracks = Vec::with_capacity(updated_ids.len());
+                for tid in updated_ids {
+                    if let Ok(tr) =
+                        track_stmt.query_row(params![tid], |r| row_to_track_json(r, false))
+                    {
+                        tracks.push(tr);
+                    }
+                }
+                Ok((updated, tracks))
+            })();
+
+            match res {
+                Ok((updated, tracks)) => match conn.execute_batch("COMMIT") {
+                    Ok(()) => Ok((updated, tracks)),
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(e.to_string())
+                    }
+                },
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(e.to_string())
+                }
+            }
+        };
+
+        match tx_outcome {
+            Ok((updated, tracks)) => json!({
+                "ok": true,
+                "updated": updated,
+                "tracks": tracks,
+                "counts": self.get_sidebar_counts(),
+            }),
+            Err(err) => json!({
+                "ok": false,
+                "error": err,
+            }),
+        }
+    }
+
     // ── Engine version coherence ─────────────────────────────────────────────
 
     pub fn count_outdated_albums(&self, current_engine_version: &str) -> Value {

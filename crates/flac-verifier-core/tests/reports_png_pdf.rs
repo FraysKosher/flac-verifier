@@ -355,6 +355,16 @@ fn pdf_14_strict_spec_xref_flate_streams_escaping_unicode_and_pagination() {
 
     assert!(flate_streams_verified >= 60);
     assert!(page_streams_verified >= 59);
+    assert!(pdf_contains_text(&bytes, "ORIGIN ANALYSIS - VERDICT"));
+    assert!(pdf_contains_text(&bytes, "STREAM INTEGRITY (MD5)"));
+    assert!(pdf_contains_text(&bytes, "ORIGIN EVIDENCE"));
+    assert!(pdf_contains_text(&bytes, "lossless provenance"));
+    assert!(pdf_contains_text(&bytes, "Verified (MD5 match)"));
+    assert!(pdf_contains_text(&bytes, "Lossy or upscale evidence detected"));
+    assert!(pdf_contains_text(
+        &bytes,
+        "Stream Integrity (MD5) verified uncorrupted container storage"
+    ));
 
     // 3. report_path sanitization strips forbidden Windows filename characters
     let weird = dir.path().join("A<B>:C|D");
@@ -636,6 +646,13 @@ fn pdf_and_png_forensic_coherence_for_indeterminate_error_and_exempted_flags() {
     assert!(pdf_contains_text(&bytes, "not evaluated"));
     assert!(pdf_contains_text(&bytes, "indeterminate (insufficient signal)"));
     assert!(!pdf_contains_text(&bytes, "?/24"));
+    // R3: Two-axis clarity labels and provenance caveat
+    assert!(pdf_contains_text(&bytes, "ORIGIN ANALYSIS - VERDICT"));
+    assert!(pdf_contains_text(&bytes, "STREAM INTEGRITY (MD5)"));
+    assert!(pdf_contains_text(&bytes, "ORIGIN EVIDENCE"));
+    assert!(pdf_contains_text(&bytes, "lossless provenance"));
+    assert!(pdf_contains_text(&bytes, "Verified (MD5 match)"));
+    assert!(pdf_contains_text(&bytes, "Inconclusive"));
 
     // A-02: Clean track with exempted sub-ceiling acoustic folding and a separate clean track
     // with an uncorroborated 20 kHz shelf must NOT draw false red/orange markers onto PNGs.
@@ -683,4 +700,114 @@ fn pdf_and_png_forensic_coherence_for_indeterminate_error_and_exempted_flags() {
         render_spectrogram_rgb(&grid, Some(&uncorroborated_20k_res)).rgb,
         "uncorroborated 20 kHz shelf on GENUINE LOSSLESS must not paint false red markers"
     );
+}
+
+fn extract_decompressed_page_streams(pdf_bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut streams = Vec::new();
+    let mut pos = 0usize;
+    while let Some(st_rel) = pdf_bytes[pos..].windows(7).position(|w| w == b"stream\n") {
+        let stream_start = pos + st_rel + 7;
+        let Some(en_rel) = pdf_bytes[stream_start..]
+            .windows(10)
+            .position(|w| w == b"\nendstream")
+        else {
+            break;
+        };
+        let stream_end = stream_start + en_rel;
+        let header_slice = &pdf_bytes[pos..stream_start];
+        if !header_slice.windows(15).any(|w| w == b"/Subtype /Image") {
+            let mut decompressed = Vec::new();
+            if ZlibDecoder::new(&pdf_bytes[stream_start..stream_end])
+                .read_to_end(&mut decompressed)
+                .is_ok()
+            {
+                streams.push(decompressed);
+            }
+        }
+        pos = stream_end + 10;
+    }
+    streams
+}
+
+#[test]
+fn pdf_report_polish_audit_conclusion_headers_and_zero_em_dash() {
+    let dir = TempTestDir::new("pdf_polish");
+    let album_dir = dir.path().join("Clean Lossless Album");
+    fs::create_dir_all(&album_dir).unwrap();
+
+    let single_track = vec![json!({
+        "indice_original": 0,
+        "archivo": "01 - Clean Opening.flac",
+        "veredicto": "GENUINE LOSSLESS",
+        "score": 0.99,
+        "meta": {"sample_rate": 44100, "bits_per_sample": 16, "canales": 2, "duracion": 210.0},
+        "md5": {"estado": "match", "calculado": "f8faaac81234567890abcdef12345678"},
+        "dr": 12.0,
+        "esp": {"techo_hz": 22050.0, "clase_corte": "no_cutoff"},
+        "problemas": [],
+        "notes": ["Clean acoustic decay verified."]
+    })];
+
+    let out_single = dir.path().join("single");
+    let res_single = generate_pdf_report(&album_dir, &single_track, Some(&out_single), |_| None);
+    assert!(res_single.ok, "single PDF failed: {:?}", res_single.error);
+    let single_bytes = fs::read(res_single.ruta.unwrap()).unwrap();
+
+    assert!(
+        pdf_contains_text(
+            &single_bytes,
+            "The submitted track passes bit-exact stream integrity and spectral origin checks with zero lossy codec artifacts detected."
+        ),
+        "missing updated single-track AUDIT CONCLUSION wording"
+    );
+    assert!(
+        pdf_contains_text(&single_bytes, "TRACK 01 - FORENSIC TELEMETRY"),
+        "missing hyphenated per-track running header"
+    );
+    let single_streams = extract_decompressed_page_streams(&single_bytes);
+    assert!(!single_streams.is_empty());
+    for (idx, stream) in single_streams.iter().enumerate() {
+        assert!(
+            !stream.windows(4).any(|w| w == b"\\227"),
+            "single-track PDF stream #{idx} unexpectedly contains WinAnsi em dash \\227"
+        );
+    }
+
+    let multi_tracks = vec![
+        single_track[0].clone(),
+        json!({
+            "indice_original": 1,
+            "archivo": "02 - Clean Finale.flac",
+            "veredicto": "GENUINE LOSSLESS",
+            "score": 0.98,
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16, "canales": 2, "duracion": 195.0},
+            "md5": {"estado": "match"},
+            "esp": {"techo_hz": 22050.0, "clase_corte": "no_cutoff"},
+            "problemas": [],
+            "notes": []
+        }),
+    ];
+
+    let out_multi = dir.path().join("multi");
+    let res_multi = generate_pdf_report(&album_dir, &multi_tracks, Some(&out_multi), |_| None);
+    assert!(res_multi.ok, "multi PDF failed: {:?}", res_multi.error);
+    let multi_bytes = fs::read(res_multi.ruta.unwrap()).unwrap();
+
+    assert!(
+        pdf_contains_text(
+            &multi_bytes,
+            "All 2 submitted tracks pass bit-exact stream integrity and spectral origin checks with zero lossy codec artifacts detected."
+        ),
+        "missing updated multi-track AUDIT CONCLUSION wording"
+    );
+    assert!(pdf_contains_text(&multi_bytes, "TRACK 01 - FORENSIC TELEMETRY"));
+    assert!(pdf_contains_text(&multi_bytes, "TRACK 02 - FORENSIC TELEMETRY"));
+    let multi_streams = extract_decompressed_page_streams(&multi_bytes);
+    assert!(!multi_streams.is_empty());
+    for (idx, stream) in multi_streams.iter().enumerate() {
+        assert!(
+            !stream.windows(4).any(|w| w == b"\\227"),
+            "multi-track PDF stream #{idx} unexpectedly contains WinAnsi em dash \\227"
+        );
+    }
 }

@@ -28,7 +28,7 @@
         </g>
       </svg>
       <span class="brand-name">FLAC <span class="brand-name-sub">VERIFIER</span></span>
-      <span class="brand-ver" id="brand-ver">4.2.1</span>
+      <span class="brand-ver" id="brand-ver">4.2.2</span>
     </div>
 
     <div class="sidebar-scroll">
@@ -244,6 +244,20 @@
         <button type="button" class="btn-secondary" id="btn-sel-albums-reverify" disabled>Re-verify selected</button>
         <button type="button" class="btn-danger" id="btn-sel-albums-remove" disabled>Remove from library…</button>
         <button type="button" class="btn-ghost" id="btn-sel-albums-done">Done</button>
+      </div>
+    </div>
+
+    <!-- Multi-select tracks action bar -->
+    <div class="albums-select-bar" id="tracks-select-bar" hidden>
+      <div class="select-bar-left">
+        <span class="select-count-pill" id="sel-tracks-count">0 selected</span>
+        <button type="button" class="btn-ghost" id="btn-sel-tracks-all">Select all</button>
+        <button type="button" class="btn-ghost" id="btn-sel-tracks-none">Clear</button>
+      </div>
+      <div class="select-bar-actions">
+        <button type="button" class="btn-secondary" id="btn-sel-tracks-review">Mark reviewed</button>
+        <button type="button" class="btn-secondary" id="btn-sel-tracks-unreview">Restore flag</button>
+        <button type="button" class="btn-ghost" id="btn-sel-tracks-done">Done</button>
       </div>
     </div>
 
@@ -637,6 +651,9 @@
 
 <!-- Album context menu (Grid / List right-click & overflow button) -->
 <div class="popover-menu ctx-menu" id="album-ctx-menu" role="menu" hidden></div>
+
+<!-- Track context menu (Track list right-click) -->
+<div class="popover-menu ctx-menu" id="track-ctx-menu" role="menu" hidden></div>
 
 <div class="toast" id="toast"></div>
 <div class="tooltip-float" id="tooltip-float" hidden></div>

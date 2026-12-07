@@ -9,18 +9,18 @@
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="icon" type="image/png" sizes="192x192" href="favicon.png">
 <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
-<title>FLAC Verifier — Free Online Fake FLAC Detector &amp; Lossless Audio Checker</title>
+<title>FLAC Verifier - Free Online Fake FLAC Detector &amp; Lossless Audio Checker</title>
 <meta name="description" content="Free, open-source fake FLAC detector running 100% locally in your browser. Check if FLAC files are genuine lossless or MP3/AAC/Opus/WMA/AI transcodes, upscaled Hi-Res, or fake 24-bit with MD5 and spectrograms.">
 <link rel="canonical" href="https://frayskosher.github.io/flac-verifier/">
 <meta property="og:type" content="website">
-<meta property="og:title" content="FLAC Verifier — Free Online Fake FLAC Detector &amp; Lossless Checker">
+<meta property="og:title" content="FLAC Verifier - Free Online Fake FLAC Detector &amp; Lossless Checker">
 <meta property="og:description" content="Check if FLAC files are genuinely lossless or lossy transcodes (MP3 320, AAC, Vorbis, Opus, WMA), AI upscales, upsampled 96/192 kHz Hi-Res, or fake 24-bit. Runs 100% locally in your browser with zero uploads.">
 <meta property="og:url" content="https://frayskosher.github.io/flac-verifier/">
 <meta property="og:image" content="https://frayskosher.github.io/flac-verifier/social-preview.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="FLAC Verifier — Free Online Fake FLAC Detector">
+<meta name="twitter:title" content="FLAC Verifier - Free Online Fake FLAC Detector">
 <meta name="twitter:description" content="Open-source forensic FLAC authenticity verifier (Engine 17.6). Catches MP3/AAC/Opus/WMA transcodes, AI upscales, upscaled Hi-Res, and fake 24-bit locally in your browser.">
 <meta name="twitter:image" content="https://frayskosher.github.io/flac-verifier/social-preview.png">
 <link rel="stylesheet" href="style.css">
@@ -33,7 +33,7 @@
       "name": "FLAC Verifier",
       "applicationCategory": "MultimediaApplication",
       "operatingSystem": "Web, Windows, macOS, Linux",
-      "softwareVersion": "4.2.1",
+      "softwareVersion": "4.2.2",
       "license": "https://www.gnu.org/licenses/agpl-3.0.en.html",
       "url": "https://frayskosher.github.io/flac-verifier/",
       "downloadUrl": "https://github.com/FraysKosher/flac-verifier/releases/latest",
@@ -74,7 +74,7 @@
           "name": "Is there a desktop app for large FLAC libraries and PDF reports?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes. FLAC Verifier v4.2.1 is available free and open-source (AGPLv3+) on GitHub with native Desktop apps for Windows, macOS Universal, and Linux (Tauri v2 + pure Rust Engine 17.6), featuring a persistent SQLite library, offline album cover cache, interactive Magma Canvas spectrograms, per-album pure-Rust PDF reports, and SHA-256 verified Windows updates."
+            "text": "Yes. FLAC Verifier v4.2.2 is available free and open-source (AGPLv3+) on GitHub with native Desktop apps for Windows, macOS Universal, and Linux (Tauri v2 + pure Rust Engine 17.6), featuring a persistent SQLite library, offline album cover cache, interactive Magma Canvas spectrograms, per-album pure-Rust PDF reports, and SHA-256 verified Windows updates."
           }
         }
       ]
@@ -102,7 +102,7 @@
       </g>
     </svg>
     <h1>FLAC <span class="brand-name-sub">VERIFIER</span></h1>
-    <span class="brand-ver">v4.2.1 · Engine 17.6 · Rust/WASM</span>
+    <span class="brand-ver">v4.2.2 · Engine 17.6 · Rust/WASM</span>
   </div>
   <span class="topbar-sep" aria-hidden="true"></span>
   <span id="state" role="status">Idle</span>
@@ -114,19 +114,13 @@
   <input id="files-input" type="file" accept=".flac" multiple hidden>
   <button id="analyze" class="primary" disabled>Analyze</button>
   <button id="stop" disabled>Stop</button>
-  <a class="topbar-link" href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener" title="Download FLAC Verifier v4.2.1 Desktop App (Windows, macOS, Linux)">Desktop v4.2.1</a>
+  <a class="topbar-link" href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener" title="Download FLAC Verifier v4.2.2 Desktop App (Windows, macOS, Linux)">Desktop v4.2.2</a>
   <button id="theme" aria-label="Toggle theme"><span id="theme-icon" class="icon"></span></button>
 </header>
 <div id="layout">
   <aside id="rail">
     <div class="rail-section">
       <div class="rail-kicker">Analysis</div>
-      <label class="row">Mode
-        <select id="mode"><option value="full">Full</option><option value="center">Center</option><option value="seconds">Seconds</option></select>
-      </label>
-      <label class="row" id="seconds-row" hidden>Seconds
-        <input id="seconds" type="number" min="1" value="15">
-      </label>
       <label class="row">Workers <select id="workers"></select></label>
       <label class="row check"><input id="ignore-cache" type="checkbox"> Ignore cache</label>
     </div>
@@ -142,7 +136,7 @@
     </div>
     <div class="rail-footer">
       <a class="desktop-card" href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">
-        <span class="desktop-card-title">Desktop Studio v4.2.1</span>
+        <span class="desktop-card-title">Desktop Studio v4.2.2</span>
         <span class="desktop-card-sub">Windows, macOS &amp; Linux · SQLite library, PDF reports &amp; interactive Canvas spectrograms.</span>
       </a>
       <div class="rail-links">
@@ -176,28 +170,36 @@
           </svg>
         </div>
         <div class="drop-title">Drop a FLAC folder or audio files here</div>
-        <div class="drop-sub">Runs v4.2.1 · Engine 17.6 locally via Rust/WASM SIMD128 · Nothing is uploaded</div>
+        <div class="drop-sub">Runs v4.2.2 · Engine 17.6 locally via Rust/WASM SIMD128 · Nothing is uploaded</div>
         <div class="drop-actions">
           <button type="button" class="primary" data-pick="folder">Choose folder</button>
           <button type="button" data-pick="files">Choose FLAC files</button>
+        </div>
+        <div class="drop-demo">
+          <button type="button" id="try-demo" class="demo-btn">Try an example</button>
+          <span class="demo-cta-sub">1-click Lossless vs MP3 320k comparison · 12s CC0 audio · runs locally in WASM</span>
         </div>
       </div>
       <p id="start-error" class="error" hidden></p>
       <div class="seo-card">
         <h2>Free Online Fake FLAC Detector &amp; Lossless Audio Verifier</h2>
-        <p>Check whether your FLAC files are <strong>genuinely lossless</strong> or lossy transcodes (MP3 128–320k fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural upscales, upsampled 96/192&nbsp;kHz Hi-Res, or fake 16-in-24/32-bit containers. Runs <strong>Engine 17.6</strong> 100% locally in your browser via WebAssembly — nothing is uploaded.</p>
+        <p>Check whether your FLAC files are <strong>genuinely lossless</strong> or lossy transcodes (MP3 128–320k fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural upscales, upsampled 96/192&nbsp;kHz Hi-Res, or fake 16-in-24/32-bit containers. Runs <strong>Engine 17.6</strong> 100% locally in your browser via WebAssembly - nothing is uploaded.</p>
         <div class="seo-faq">
           <details>
             <summary>How does it catch fullband MP3 320, Opus, AAC, or AI upscales?</summary>
-            <p>Beyond frequency cut-offs, FLAC Verifier runs orthogonal lapped-transform lattice inversion (<code>PQMF-576</code>, <code>MDCT-1024</code>, <code>MDCT-2048</code>, <code>CELT-960</code>, <code>MDCT-512</code>, <code>PQMF-32</code>), seamless QMF SBR, 24-bit algebraic LSB/dither checks, and neural vocoder / 2D spectral-folding detectors — plus album-level coherence and <code>STREAMINFO MD5</code> integrity.</p>
+            <p>Beyond frequency cut-offs, FLAC Verifier runs orthogonal lapped-transform lattice inversion (<code>PQMF-576</code>, <code>MDCT-1024</code>, <code>MDCT-2048</code>, <code>CELT-960</code>, <code>MDCT-512</code>, <code>PQMF-32</code>), seamless QMF SBR, 24-bit algebraic LSB/dither checks, and neural vocoder / 2D spectral-folding detectors - plus album-level coherence and <code>STREAMINFO MD5</code> integrity.</p>
           </details>
           <details>
             <summary>How does it handle acoustic recordings, vinyl rips, and Hi-Res 96/192 kHz?</summary>
             <p>Acoustic, classical, vintage tape, and genuine analogue/DSD Hi-Res masters have dedicated exemptions and continuous roll-off modeling so warm mixes are not confused with lossy codecs, while lossless 44.1/48&nbsp;kHz masters upscaled into 96&nbsp;kHz are attributed honestly without false MP3 labels.</p>
           </details>
           <details>
+            <summary>What is the difference between Stream Integrity (MD5) and Origin Analysis?</summary>
+            <p><code>STREAMINFO MD5</code> checks whether the decoded audio matches the checksum stored when the FLAC file was encoded: a match proves the FLAC container is uncorrupted, even if the source audio came from an MP3 or lossy transcode. Origin Analysis inspects spectral and transform-lattice evidence to detect lossy or upscaled masters; a valid MD5 proves stream integrity rather than lossless provenance, and no detected artifacts is not absolute proof against every transparent lossy master.</p>
+          </details>
+          <details>
             <summary>Scanning a large library or need PDF reports?</summary>
-            <p>Download the free, open-source <a href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">FLAC Verifier v4.2.1 Desktop App</a> for Windows, macOS Universal, and Linux (plus multi-OS CLI) with a persistent SQLite library, offline covers, interactive Lightbox spectrograms, and per-album pure-Rust PDF reports.</p>
+            <p>Download the free, open-source <a href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">FLAC Verifier v4.2.2 Desktop App</a> for Windows, macOS Universal, and Linux (plus multi-OS CLI) with a persistent SQLite library, offline covers, interactive Lightbox spectrograms, and per-album pure-Rust PDF reports.</p>
           </details>
         </div>
       </div>
@@ -211,6 +213,13 @@
         </div>
       </div>
       <div id="warnings"></div>
+      <section id="demo-callout" class="demo-callout" hidden>
+        <p class="demo-callout-text">Demo comparison: both tracks pass STREAMINFO MD5 integrity (identical lossless container check), while only <code>demo_mp3_320_transcode.flac</code> triggers <strong>PROBABLE UPSCALE</strong> due to PQMF-576 (MP3) lattice quantization and a 20 kHz shelf.</p>
+        <div class="demo-callout-actions">
+          <button type="button" id="demo-cta-own" class="primary">Analyze your own file</button>
+          <a id="demo-cta-desktop" class="demo-cta-link" href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">Download Desktop for full library</a>
+        </div>
+      </section>
       <div id="table-wrap">
         <table id="table"><thead><tr id="head"></tr></thead><tbody id="rows"></tbody></table>
         <p id="empty" class="empty">No results</p>

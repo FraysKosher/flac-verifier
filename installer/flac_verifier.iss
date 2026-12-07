@@ -1,10 +1,10 @@
-; FLAC VERIFIER v4.2.1 — Per-User Windows Installer (Inno Setup 6)
+; FLAC VERIFIER v4.2.2 - Per-User Windows Installer (Inno Setup 6)
 ; Zero administrator privileges required: installs into {localappdata}\Programs\FLAC Verifier
 ; Packages the single native Rust + Tauri v2 executable (FLAC_Verifier.exe) with LZMA2 compression.
 ; Preserves %APPDATA%\FLAC Verifier\library.db across upgrades and silent 1-click auto-updates.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "4.2.1"
+  #define MyAppVersion "4.2.2"
 #endif
 
 #ifndef MyAppBinary

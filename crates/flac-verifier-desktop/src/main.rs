@@ -553,6 +553,18 @@ fn fv_set_track_reviewed(
     }
 }
 
+#[tauri::command]
+fn fv_set_tracks_reviewed(
+    state: State<'_, AppState>,
+    track_ids: Vec<i64>,
+    reviewed: bool,
+    note: Option<String>,
+) -> Result<Value, String> {
+    Ok(state
+        .db
+        .set_tracks_reviewed(&track_ids, reviewed, note.as_deref()))
+}
+
 // ── Native dialogs ───────────────────────────────────────────────────────────
 
 #[tauri::command]
@@ -2278,6 +2290,7 @@ fn main() {
             fv_get_spectrogram_binary,
             fv_prefetch_spectrogram,
             fv_set_track_reviewed,
+            fv_set_tracks_reviewed,
             fv_pick_folder,
             fv_pick_flac_file,
             fv_add_library_folder,

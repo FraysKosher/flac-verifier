@@ -120,6 +120,13 @@
         note: String(note || ""),
       }),
 
+    set_tracks_reviewed: (trackIds, reviewed, note = null) =>
+      invoke("fv_set_tracks_reviewed", {
+        trackIds: (Array.isArray(trackIds) ? trackIds : []).map((x) => Number(x)),
+        reviewed: Boolean(reviewed),
+        note: note == null ? null : String(note),
+      }),
+
     pick_folder: (directory = "") => invoke("fv_pick_folder", { directory: String(directory || "") }),
     pick_flac_file: (directory = "") => invoke("fv_pick_flac_file", { directory: String(directory || "") }),
 

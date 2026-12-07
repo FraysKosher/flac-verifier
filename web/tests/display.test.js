@@ -15,6 +15,9 @@ import {
   channelsText,
   coherenceText,
   inspectorEmptyState,
+  integrityAxisLabel,
+  originAxisLabel,
+  integrityOriginCaveat,
 } from '../display.js';
 
 test('PROBABLY LOSSLESS renders with ok tone and is not confused with warnings', () => {
@@ -85,4 +88,34 @@ test('cutoffText, lsbText, ceilingText, channelsText, and coherenceText reflect 
   assert.equal(channelsText({ canales: 2 }), 'Stereo');
   assert.equal(channelsText({ canales: 6 }), '6 ch');
   assert.equal(coherenceText({ album_coherence_action: 'rescued_lossless' }), 'Verified by album coherence');
+});
+
+test('two-axis Stream Integrity (MD5) and Origin Analysis helpers preserve labels and caveats', () => {
+  assert.equal(integrityAxisLabel({ md5: { estado: 'match' } }), 'Verified (MD5 match)');
+  assert.equal(integrityAxisLabel({ md5: { estado: 'mismatch' } }), 'Corrupt (MD5 mismatch)');
+  assert.equal(integrityAxisLabel({ md5: { estado: 'absent' } }), 'Not embedded (no MD5)');
+  assert.equal(integrityAxisLabel({ md5: { estado: 'unverifiable' } }), 'Not verifiable at bit depth');
+  assert.equal(integrityAxisLabel({}), '-');
+
+  assert.equal(originAxisLabel({ veredicto: 'GENUINE LOSSLESS' }), 'No lossy evidence detected');
+  assert.equal(originAxisLabel({ veredicto: 'PROBABLY LOSSLESS' }), 'No lossy evidence detected');
+  assert.equal(originAxisLabel({ veredicto: 'PROBABLE UPSCALE' }), 'Lossy or upscale evidence detected');
+  assert.equal(originAxisLabel({ veredicto: 'SUSPICIOUS' }), 'Review recommended');
+  assert.equal(originAxisLabel({ veredicto: 'indeterminate' }), 'Inconclusive');
+  assert.equal(originAxisLabel({ error: 'Digital silence: no analyzable audio' }), 'Inconclusive');
+  assert.equal(originAxisLabel({ error: 'Could not decode the audio' }), 'Inconclusive');
+  assert.equal(originAxisLabel({ veredicto: 'GENUINE LOSSLESS', md5: { estado: 'mismatch' } }), 'Inconclusive');
+
+  const cleanCaveat = integrityOriginCaveat({ veredicto: 'GENUINE LOSSLESS', md5: { estado: 'match' } });
+  assert.match(cleanCaveat, /proves stream integrity rather than lossless provenance/);
+  assert.match(cleanCaveat, /transparent lossy master/);
+  assert.doesNotMatch(cleanCaveat, /detected lossy or upscaled evidence inside/);
+
+  const upscaleCaveat = integrityOriginCaveat({ veredicto: 'PROBABLE UPSCALE', md5: { estado: 'match' } });
+  assert.match(upscaleCaveat, /Stream integrity is intact \(MD5 verified\)/);
+  assert.match(upscaleCaveat, /detected lossy or upscaled evidence inside/);
+  assert.match(upscaleCaveat, /transparent lossy master/);
+
+  const suspCaveat = integrityOriginCaveat({ veredicto: 'SUSPICIOUS', md5: { estado: 'match' } });
+  assert.match(suspCaveat, /Stream integrity is intact \(MD5 verified\)/);
 });

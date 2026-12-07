@@ -1115,3 +1115,161 @@ fn recent_quick_drops_remove_and_clear_preserve_disk_files_and_indexed_library()
     assert_eq!(counts["albums"], 1, "indexed library albums must remain untouched");
     assert_eq!(counts["tracks"], 1, "indexed library tracks must remain untouched");
 }
+
+#[test]
+fn batch_set_tracks_reviewed_updates_multiple_albums_atomically_and_preserves_notes() {
+    let dir = TempTestDir::new("libdb_batch_review");
+    let db = LibraryDb::open(Some(&dir.path().join("library.db").to_string_lossy())).unwrap();
+
+    let alb1_dir = dir.path().join("AlbumOne");
+    let alb2_dir = dir.path().join("AlbumTwo");
+    fs::create_dir_all(&alb1_dir).unwrap();
+    fs::create_dir_all(&alb2_dir).unwrap();
+
+    let mk_track = |folder: &std::path::Path, file: &str, verdict: &str| {
+        json!({
+            "archivo": file,
+            "ruta": folder.join(file).to_string_lossy(),
+            "veredicto": verdict,
+            "score": if verdict == "GENUINE LOSSLESS" { 0.96 } else if verdict == "SUSPICIOUS" { 0.55 } else { 0.12 },
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+            "md5": {"estado": "match"},
+            "esp": {"techo_hz": 16000.0},
+            "problemas": if verdict == "GENUINE LOSSLESS" { json!([]) } else { json!(["Flagged test evidence"]) },
+            "notes": [],
+        })
+    };
+
+    let alb1 = db
+        .upsert_album_results(
+            &alb1_dir.to_string_lossy(),
+            &[
+                mk_track(&alb1_dir, "01 - BadA.flac", "PROBABLE UPSCALE"),
+                mk_track(&alb1_dir, "02 - WarnA.flac", "SUSPICIOUS"),
+                mk_track(&alb1_dir, "03 - OkA.flac", "GENUINE LOSSLESS"),
+            ],
+            "17.6",
+            None,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+    let alb2 = db
+        .upsert_album_results(
+            &alb2_dir.to_string_lossy(),
+            &[
+                mk_track(&alb2_dir, "01 - BadB.flac", "PROBABLE UPSCALE"),
+                mk_track(&alb2_dir, "02 - OkB.flac", "GENUINE LOSSLESS"),
+            ],
+            "17.6",
+            None,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+
+    let alb1_id = alb1["id"].as_i64().unwrap();
+    let alb2_id = alb2["id"].as_i64().unwrap();
+
+    let t_a1 = db
+        .query_tracks(&TrackQuery {
+            album_id: Some(alb1_id),
+            sort_by: "num".into(),
+            ..Default::default()
+        });
+    let t_a2 = db
+        .query_tracks(&TrackQuery {
+            album_id: Some(alb2_id),
+            sort_by: "num".into(),
+            ..Default::default()
+        });
+    let id_a_bad = t_a1[0]["id"].as_i64().unwrap();
+    let id_a_warn = t_a1[1]["id"].as_i64().unwrap();
+    let id_b_bad = t_a2[0]["id"].as_i64().unwrap();
+
+    // 1. Empty / invalid / missing IDs return cleanly with updated = 0
+    let noop = db.set_tracks_reviewed(&[], true, None);
+    assert_eq!(noop["ok"], true);
+    assert_eq!(noop["updated"], 0);
+    assert!(noop["tracks"].as_array().unwrap().is_empty());
+
+    let invalid = db.set_tracks_reviewed(&[0, -7, 999_999], true, Some("ignored"));
+    assert_eq!(invalid["ok"], true);
+    assert_eq!(invalid["updated"], 0);
+    assert!(invalid["tracks"].as_array().unwrap().is_empty());
+
+    // 2. Seed distinct per-track notes, then restore flag while keeping note
+    db.set_track_reviewed(id_a_bad, true, "vinyl rip A").unwrap();
+    db.set_track_reviewed(id_a_warn, true, "cassette master W").unwrap();
+    let single_restore = db.set_tracks_reviewed(&[id_a_bad, id_a_warn], false, None);
+    assert_eq!(single_restore["ok"], true);
+    assert_eq!(single_restore["updated"], 2);
+    assert_eq!(single_restore["tracks"][0]["reviewed"], false);
+    assert_eq!(single_restore["tracks"][0]["reviewed_note"], "vinyl rip A");
+    assert!(single_restore["tracks"][0]["reviewed_at"].is_null());
+    assert_eq!(single_restore["tracks"][1]["reviewed_note"], "cassette master W");
+
+    let c0 = db.get_sidebar_counts();
+    assert_eq!(c0["needs_review"], 3);
+    assert_eq!(c0["reviewed"], 0);
+    assert_eq!(c0["flagged"], 2);
+    assert_eq!(c0["suspicious"], 1);
+
+    // 3. Bulk mark across two albums with duplicates + missing ID + note: None -> preserves existing notes
+    let bulk_res = db.set_tracks_reviewed(
+        &[id_a_bad, id_b_bad, id_a_bad, 888_888, id_a_warn],
+        true,
+        None,
+    );
+    assert_eq!(bulk_res["ok"], true);
+    assert_eq!(bulk_res["updated"], 3);
+    let ret_tracks = bulk_res["tracks"].as_array().unwrap();
+    assert_eq!(ret_tracks.len(), 3);
+    assert_eq!(ret_tracks[0]["id"], id_a_bad);
+    assert_eq!(ret_tracks[0]["reviewed"], true);
+    assert_eq!(ret_tracks[0]["reviewed_note"], "vinyl rip A");
+    assert!(!ret_tracks[0]["reviewed_at"].is_null());
+    assert_eq!(ret_tracks[1]["id"], id_b_bad);
+    assert_eq!(ret_tracks[1]["reviewed"], true);
+    assert_eq!(ret_tracks[1]["reviewed_note"], "");
+    assert_eq!(ret_tracks[2]["id"], id_a_warn);
+    assert_eq!(ret_tracks[2]["reviewed"], true);
+    assert_eq!(ret_tracks[2]["reviewed_note"], "cassette master W");
+
+    let c1 = &bulk_res["counts"];
+    assert_eq!(c1["needs_review"], 0);
+    assert_eq!(c1["reviewed"], 3);
+    assert_eq!(c1["flagged"], 0);
+    assert_eq!(c1["suspicious"], 0);
+    assert_eq!(*c1, db.get_sidebar_counts());
+
+    let alb1_after = db.get_album(alb1_id).unwrap();
+    let alb2_after = db.get_album(alb2_id).unwrap();
+    assert_eq!(alb1_after["flagged_count"], 0);
+    assert_eq!(alb1_after["suspicious_count"], 0);
+    assert_eq!(alb1_after["reviewed_count"], 2);
+    assert_eq!(alb2_after["flagged_count"], 0);
+    assert_eq!(alb2_after["reviewed_count"], 1);
+
+    // 4. Bulk restore with note: Some("  batch restored  ") updates reviewed_note and clears reviewed_at
+    let restore_res = db.set_tracks_reviewed(&[id_a_bad, id_b_bad], false, Some("  batch restored  "));
+    assert_eq!(restore_res["ok"], true);
+    assert_eq!(restore_res["updated"], 2);
+    assert_eq!(restore_res["tracks"][0]["reviewed"], false);
+    assert_eq!(restore_res["tracks"][0]["reviewed_note"], "batch restored");
+    assert!(restore_res["tracks"][0]["reviewed_at"].is_null());
+    assert_eq!(restore_res["tracks"][1]["reviewed"], false);
+    assert_eq!(restore_res["tracks"][1]["reviewed_note"], "batch restored");
+
+    let c2 = db.get_sidebar_counts();
+    assert_eq!(c2["needs_review"], 2);
+    assert_eq!(c2["reviewed"], 1);
+    assert_eq!(c2["flagged"], 2);
+    assert_eq!(c2["suspicious"], 0);
+    assert_eq!(db.get_album(alb1_id).unwrap()["flagged_count"], 1);
+    assert_eq!(db.get_album(alb1_id).unwrap()["reviewed_count"], 1);
+    assert_eq!(db.get_album(alb2_id).unwrap()["flagged_count"], 1);
+    assert_eq!(db.get_album(alb2_id).unwrap()["reviewed_count"], 0);
+}

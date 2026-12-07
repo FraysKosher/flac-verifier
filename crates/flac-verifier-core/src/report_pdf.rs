@@ -4,7 +4,7 @@
 //!
 //! Produces crisp A4 reports using direct PDF 1.4 objects, standard Type1
 //! Base-14 fonts (`Helvetica`, `Helvetica-Bold` with WinAnsi
-//! encoding — zero embedded font bloat), `/FlateDecode` page content streams,
+//! encoding - zero embedded font bloat), `/FlateDecode` page content streams,
 //! and `/FlateDecode` RGB `/Image` XObjects for Magma spectrograms.
 //!
 //! Structure matches `informe_pdf.py`:
@@ -1261,7 +1261,7 @@ fn fmt_spaced_int(n: i64) -> String {
 
 fn fmt_num(val: Option<&Value>, unit: &str, decimals: usize) -> String {
     let Some(v) = val else {
-        return "—".to_string();
+        return "-".to_string();
     };
     if let Some(i) = v.as_i64() {
         if decimals == 0 {
@@ -1271,20 +1271,20 @@ fn fmt_num(val: Option<&Value>, unit: &str, decimals: usize) -> String {
     }
     if let Some(f) = v.as_f64() {
         if !f.is_finite() {
-            return "—".to_string();
+            return "-".to_string();
         }
         if decimals == 0 {
             return format!("{}{unit}", fmt_spaced_int(f.round() as i64));
         }
         return format!("{f:.prec$}{unit}", prec = decimals);
     }
-    "—".to_string()
+    "-".to_string()
 }
 
 fn fmt_pct(val: Option<&Value>) -> String {
     match val.and_then(|v| v.as_f64()) {
         Some(f) if f.is_finite() => format!("{:.0} %", f * 100.0),
-        _ => "—".to_string(),
+        _ => "-".to_string(),
     }
 }
 
@@ -1369,7 +1369,7 @@ fn sort_results_by_original_index(results: &[Value]) -> Vec<Value> {
 
 fn fmt_track_format_compact(meta: Option<&Value>) -> String {
     let Some(m) = meta.filter(|v| v.is_object()) else {
-        return "—".to_string();
+        return "-".to_string();
     };
     let bits = m
         .get("bits_per_sample")
@@ -1597,9 +1597,9 @@ fn build_cover_page(
     let mut ry = y;
     let lead_para = if errors == 0 && bad_n == 0 && warn_n == 0 && pass_n == total && total > 0 {
         if total == 1 {
-            "The submitted track passes complete bit-exact and spectral provenance verification with zero lossy codec artifacts detected.".to_string()
+            "The submitted track passes bit-exact stream integrity and spectral origin checks with zero lossy codec artifacts detected.".to_string()
         } else {
-            format!("All {total} submitted tracks pass complete bit-exact and spectral provenance verification with zero lossy codec artifacts detected.")
+            format!("All {total} submitted tracks pass bit-exact stream integrity and spectral origin checks with zero lossy codec artifacts detected.")
         }
     } else if unk_n == total && total > 0 {
         "Submitted audio does not contain sufficient active signal to issue a definitive lossless or lossy provenance verdict.".to_string()
@@ -1678,7 +1678,16 @@ fn build_cover_page(
         }
     }
 
-    y = m_bottom + 14.0;
+    y = m_bottom + 8.0;
+    let axes_note = "Two verification axes: Stream Integrity (MD5) proves uncorrupted FLAC storage rather than lossless provenance; Origin Analysis checks spectral/codec evidence (no detected artifacts does not rule out every transparent lossy master).";
+    for line in wrap_text(axes_note, Font::Regular, 7.6, CONTENT_W) {
+        if y + 10.4 > footer_limit {
+            break;
+        }
+        page.text(MARGIN_L, y, Font::Regular, 7.6, INK_MUTED_2, &line);
+        y += 10.4;
+    }
+    y += 8.0;
 
     // 6. Plain-Language Verdict Guide on Cover (zero track-count confusion for any album size).
     let min_guide_h = 96.0;
@@ -1865,7 +1874,7 @@ fn build_track_pages(
 
     // 1. Minimal Running Header matching Juice Sheet 02.
     let mut y = page.draw_running_header(
-        &format!("FLAC VERIFIER  ·  TRACK {index:02} — FORENSIC TELEMETRY"),
+        &format!("FLAC VERIFIER  ·  TRACK {index:02} - FORENSIC TELEMETRY"),
         &format!("ENGINE {ENGINE_VERSION}  ·  {date_utc}"),
     );
 
@@ -1887,7 +1896,15 @@ fn build_track_pages(
         INK_MUTED_3,
         &format!("TRACK {index:02} OF {total_tracks:02}"),
     );
-    page.text_right_tracked(right_x, y, Font::Regular, 7.0, 0.7, INK_MUTED_3, "VERDICT");
+    page.text_right_tracked(
+        right_x,
+        y,
+        Font::Regular,
+        7.0,
+        0.7,
+        INK_MUTED_3,
+        "ORIGIN ANALYSIS - VERDICT",
+    );
     y += 13.0;
 
     let title_disp = truncate_to_width(track_title, Font::Bold, 16.5, CONTENT_W - 145.0);
@@ -1912,7 +1929,7 @@ fn build_track_pages(
         let score_lbl = format!("FORENSIC SCORE {}", fmt_pct(res.get("score")));
         page.text_right_tracked(right_x, y + 0.5, Font::Regular, 7.0, 0.5, INK_MUTED_2, &score_lbl);
     } else if is_indeterminate_verdict(res) {
-        page.text_right_tracked(right_x, y + 0.5, Font::Regular, 7.0, 0.5, INK_MUTED_2, "SCORE —");
+        page.text_right_tracked(right_x, y + 0.5, Font::Regular, 7.0, 0.5, INK_MUTED_2, "SCORE -");
     }
     y += 16.0;
     page.line(MARGIN_L, y, right_x, y, 0.5, RULE_SOFT);
@@ -1994,7 +2011,7 @@ fn build_track_pages(
             m.get("canales").and_then(|v| v.as_i64()).map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
         )
     } else {
-        "—".to_string()
+        "-".to_string()
     };
     pairs.push(("FORMAT", fmt_str));
     pairs.push(("DURATION", fmt_num(meta.and_then(|m| m.get("duracion")), " s", 1)));
@@ -2004,17 +2021,30 @@ fn build_track_pages(
         .and_then(|v| v.as_str())
         .and_then(|p| fs::metadata(normalize_path_fs(Path::new(p))).ok())
         .map(|m| format!("{:.1} MB", (m.len() as f64) / (1024.0 * 1024.0)))
-        .unwrap_or_else(|| "—".to_string());
+        .unwrap_or_else(|| "-".to_string());
     pairs.push(("SIZE", size_str));
 
     let md5_str = match md5_state {
-        Some("match") => "verified (match)",
-        Some("mismatch") => "MISMATCH — file corrupt",
-        Some("absent") => "no MD5 recorded",
-        Some("unverifiable") => "not verifiable at bit depth",
-        _ => "—",
+        Some("match") => "Verified (MD5 match)",
+        Some("mismatch") => "Corrupt (MD5 mismatch)",
+        Some("absent") => "Not embedded (no MD5)",
+        Some("unverifiable") => "Not verifiable at bit depth",
+        _ => "-",
     };
-    pairs.push(("MD5 INTEGRITY", md5_str.to_string()));
+    pairs.push(("STREAM INTEGRITY (MD5)", md5_str.to_string()));
+
+    let verdict_raw = res.get("veredicto").and_then(|v| v.as_str()).unwrap_or("");
+    let origin_evidence_str = if has_error_message(res) {
+        "Inconclusive"
+    } else {
+        match verdict_raw {
+            "GENUINE LOSSLESS" | "PROBABLY LOSSLESS" => "No lossy evidence detected",
+            "PROBABLE UPSCALE" => "Lossy or upscale evidence detected",
+            "SUSPICIOUS" => "Review recommended",
+            _ => "Inconclusive",
+        }
+    };
+    pairs.push(("ORIGIN EVIDENCE", origin_evidence_str.to_string()));
 
     let clip_str = if let Some(c) = clip.filter(|v| v.is_object()) {
         if c.get("hay_clipping").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -2024,7 +2054,7 @@ fn build_track_pages(
             "no clipping".to_string()
         }
     } else {
-        "—".to_string()
+        "-".to_string()
     };
     pairs.push(("CLIPPING", clip_str));
     pairs.push(("DYNAMIC RANGE", fmt_num(res.get("dr"), " dB (est.)", 1)));
@@ -2040,7 +2070,7 @@ fn build_track_pages(
                 Some("active") => "active",
                 Some("partial") => "partially inactive",
                 Some("empty") => "empty (bit-depth upscale)",
-                _ => "—",
+                _ => "-",
             };
             let eff = bdi
                 .and_then(|b| b.get("resolucion_efectiva_bits"))
@@ -2109,9 +2139,9 @@ fn build_track_pages(
             let k_w = approx_text_width(k, Font::Regular, 6.8)
                 + (k.chars().count().saturating_sub(1) as f64) * 0.4;
             let max_vw = (col_w - k_w - 10.0).max(40.0);
-            let v_col = if k == "MD5 INTEGRITY" && md5_state == Some("match") {
+            let v_col = if k == "STREAM INTEGRITY (MD5)" && md5_state == Some("match") {
                 TONE_OK.text
-            } else if k == "MD5 INTEGRITY" && md5_state == Some("mismatch") {
+            } else if k == "STREAM INTEGRITY (MD5)" && md5_state == Some("mismatch") {
                 TONE_WARN.text
             } else {
                 INK
@@ -2140,7 +2170,7 @@ fn build_track_pages(
                 .collect()
         })
         .unwrap_or_default();
-    let notes: Vec<String> = res
+    let mut notes: Vec<String> = res
         .get("notes")
         .and_then(|v| v.as_array())
         .filter(|a| !a.is_empty())
@@ -2151,12 +2181,21 @@ fn build_track_pages(
                 .collect()
         })
         .unwrap_or_default();
+    if !has_error_message(res)
+        && md5_state == Some("match")
+        && matches!(verdict_raw, "PROBABLE UPSCALE" | "SUSPICIOUS")
+    {
+        let axis_note = "Stream Integrity (MD5) verified uncorrupted container storage, while Origin Analysis detected lossy or upscaled evidence.".to_string();
+        if !notes.contains(&axis_note) {
+            notes.push(axis_note);
+        }
+    }
 
     let start_continuation = |pages: &mut Vec<PageBuilder>, page: &mut PageBuilder, y: &mut f64| {
         let finished = std::mem::replace(page, PageBuilder::new());
         pages.push(finished);
         *y = page.draw_running_header(
-            &format!("FLAC VERIFIER  ·  TRACK {index:02} — CONTINUED"),
+            &format!("FLAC VERIFIER  ·  TRACK {index:02} - CONTINUED"),
             &format!("ENGINE {ENGINE_VERSION}  ·  {date_utc}"),
         );
         page.text(MARGIN_L, *y, Font::Bold, 9.5, INK_MUTED_1, &cont_heading);
@@ -2231,7 +2270,7 @@ fn build_track_pages(
                     ny = *y;
                 }
                 if li == 0 && items.len() > 1 {
-                    page.text(notes_body_x, ny, Font::Regular, 8.6, INK_MUTED_3, "—");
+                    page.text(notes_body_x, ny, Font::Regular, 8.6, INK_MUTED_3, "-");
                     page.text(notes_body_x + 13.0, ny, Font::Regular, 8.6, color, line);
                 } else if items.len() > 1 {
                     page.text(notes_body_x + 13.0, ny, Font::Regular, 8.6, color, line);
@@ -2338,12 +2377,12 @@ fn build_final_summary_pages(results: &[Value]) -> Vec<PageBuilder> {
             let fname = res.get("archivo").and_then(|v| v.as_str()).unwrap_or("?");
             let display_title = clean_track_display_title(fname);
             let score = if has_error_message(res) || is_indeterminate_verdict(res) {
-                "—".to_string()
+                "-".to_string()
             } else {
                 fmt_pct(res.get("score"))
             };
             let issues = if has_error_message(res) {
-                "—".to_string()
+                "-".to_string()
             } else {
                 res.get("problemas")
                     .and_then(|v| v.as_array())
@@ -2366,7 +2405,7 @@ fn build_final_summary_pages(results: &[Value]) -> Vec<PageBuilder> {
                 y + 4.5,
                 Font::Regular,
                 8.0,
-                if issues != "0" && issues != "—" { TONE_WARN.text } else { INK_MUTED_1 },
+                if issues != "0" && issues != "-" { TONE_WARN.text } else { INK_MUTED_1 },
                 &issues,
             );
             page.draw_pill_right(right_x, y + 1.8, tone.label, tone);

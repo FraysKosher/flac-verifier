@@ -67,6 +67,7 @@ ROADMAP.local.md
 
 # ─── Audio Files (never commit private audio) ────────────────────────────────
 *.flac
+!web/samples/*.flac
 *.wav
 *.mp3
 *.m4a
