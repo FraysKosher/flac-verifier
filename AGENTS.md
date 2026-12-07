@@ -20,7 +20,7 @@ The legacy Python `v3.0.2` codebase is archived untouched on the `v3-python-lega
 |---|---|
 | `crates/flac-verifier-core` | Pure-Rust Engine `17.6` library (zero C/DSP deps, native 8/16/24/32-bit planar RFC 9639 FLAC streaming, runtime AVX2 / ARM64 NEON / WASM SIMD128 FFT/STFT/DCT4, filterbank/SBR/neural/Hi-Res/DSD detectors, scoring, album coherence, LPT work-stealing parallel pool, `cache_rs` per-track cache, pure-Rust PDF 1.4 & Magma PNG generators) |
 | `crates/flac-verifier-cli` | Multi-OS standalone CLI (`flac-verifier-rs`, ~2.7 MB) implementing the `motor_flac.py`-compatible NDJSON protocol (`--path`, `--analyze`, `--batch`, `--pdf`, `--png`, `--version`) |
-| `crates/flac-verifier-wasm` | `wasm32-unknown-unknown` SIMD128 engine binding (~378 KB gzip) over in-memory byte slices for `web/` |
+| `crates/flac-verifier-wasm` | `wasm32-unknown-unknown` SIMD128 engine binding (~391 KB gzip) over in-memory byte slices for `web/` |
 | `crates/flac-verifier-desktop` | Tri-OS Tauri v2 desktop studio (`ui_v3/` presentation, SQLite WAL `library_db.rs`, `.jpg`/`.webp` `covers.rs`, `scan_manager.rs`, `spectrogram_bridge.rs`, strict WinHTTP + SHA-256 `updater.rs`) |
 | `web/` | 100% static GitHub Pages frontend hosting `flac_verifier_wasm.wasm` (SIMD128), Web Workers, Canvas Magma spectrograms, and SEO metadata |
 | `installer/` | Inno Setup 6 per-user Windows installer (`flac_verifier.iss`) packaging the single `FLAC_Verifier.exe` binary |

@@ -20,7 +20,7 @@ dependencies, native **RFC 9639 32-bit FLAC** decoding without `ffmpeg`, runtime
 **AVX2**, **ARM64 NEON**, and **WebAssembly SIMD128** acceleration). It ships as a **Tri-OS
 Tauri v2 Desktop Studio** (Windows, macOS Universal, Linux — ~15 MB single
 executable vs ~32.5 MB in v3), a **~2.7 MB Multi-OS CLI** (including static `musl`
-and Arch AUR), and a **~378 KB gzip WebAssembly SIMD128 [browser web app](https://frayskosher.github.io/flac-verifier/)**
+and Arch AUR), and a **~391 KB gzip WebAssembly SIMD128 [browser web app](https://frayskosher.github.io/flac-verifier/)**
 (down from ~33 MB Pyodide).
 
 It verifies whether a FLAC file is **genuinely lossless** or a fake: a lossy
@@ -120,7 +120,7 @@ bit-depth/sample-rate container (16-in-24/32 zero-padding, dithered/gain-scaled
 | **Windows x64** | `FLAC_Verifier_Setup_4.2.2-win64.exe` (~6 MB installer / ~15 MB single binary, per-user Inno Setup 6), `FLAC_Verifier_4.2.2-win64-portable.zip`, `flac-verifier-cli-4.2.2-x86_64-pc-windows-msvc.zip` | **Primary tested platform.** Built-in 1-click **automatic WinHTTP + SHA-256 updates** against `latest.json` (with *Offline mode* toggle). |
 | **macOS Universal** (Apple Silicon + Intel) | `FLAC_Verifier_4.2.2-macos-universal.dmg`, `flac-verifier-cli-4.2.2-{aarch64,x86_64}-apple-darwin.tar.gz` | **CI-built, unsigned, community-tested.** Manual updates via GitHub Releases (no automatic Windows updater). |
 | **Linux (`x86_64` & `aarch64`)** | `FLAC_Verifier_4.2.2-x86_64.AppImage`, `FLAC_Verifier_4.2.2-x86_64-linux.deb`, `flac-verifier-cli-4.2.2-x86_64-unknown-linux-gnu.tar.gz`, static `flac-verifier-cli-<ver>-{x86_64,aarch64}-unknown-linux-musl.tar.gz` | **CI-built, unsigned, community-tested.** Desktop is `x86_64`; static `musl` CLIs run on `x86_64` and `aarch64` (Docker Debian/Alpine, NAS, Raspberry Pi). Manual updates via GitHub Releases, or AUR updates with [`flac-verifier-bin`](https://aur.archlinux.org/packages/flac-verifier-bin) on Arch Linux. |
-| **Web (Browser)** | [frayskosher.github.io/flac-verifier/](https://frayskosher.github.io/flac-verifier/) (`FLAC_Verifier_4.2.2-web-wasm.tar.gz`) | **100% local Rust/WASM SIMD128** (~378 KB gzip, zero uploads). Modern Chrome, Edge, Firefox, or Safari with SIMD128. |
+| **Web (Browser)** | [frayskosher.github.io/flac-verifier/](https://frayskosher.github.io/flac-verifier/) (`FLAC_Verifier_4.2.2-web-wasm.tar.gz`) | **100% local Rust/WASM SIMD128** (~391 KB gzip, zero uploads). Modern Chrome, Edge, Firefox, or Safari with SIMD128. |
 
 ### Windows (Installer or Portable ZIP)
 
@@ -196,7 +196,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing       # Linux
 
 Open [frayskosher.github.io/flac-verifier/](https://frayskosher.github.io/flac-verifier/)
 and drop a FLAC folder or track. Everything runs 100% locally in Web Workers via
-**Rust/WASM SIMD128** (~378 KB gzip vs ~33 MB Pyodide in v3), with native
+**Rust/WASM SIMD128** (~391 KB gzip vs ~33 MB Pyodide in v3), with native
 single-pass 16/24/32-bit RFC 9639 decoding, album coherence, and Magma Canvas
 spectrograms. Nothing is uploaded.
 
@@ -425,7 +425,7 @@ cargo build --release -p flac-verifier-cli
 
 | Tool | License & cost | Fullband 320k MP3 / AAC / Opus / WMA | AI / neural upscales | Fake 24-bit (dither / gain-comb) | Hi-Res / DSD & album coherence | Desktop, CLI & Browser |
 |---|---|---|---|---|---|---|
-| **FLAC VERIFIER (`v4.2.2`)** | Open-source (`AGPLv3+`), free | **Yes** (`PQMF-576`, `MDCT-1024/2048/512`, `CELT-960`, `PQMF-32`, `SBR`; `99.91%` R3) | **Yes** (`97.60%` blind `n=1,000`) | **Yes** (`100%` zero-pad, comb, micro-dither, noise-shaped) | **Yes** (analogue/DSD + album coherence + MD5/AccurateRip) | **Yes** (Tri-OS Tauri v2 ~15 MB, ~2.7 MB CLI, ~378 KB gzip WASM) |
+| **FLAC VERIFIER (`v4.2.2`)** | Open-source (`AGPLv3+`), free | **Yes** (`PQMF-576`, `MDCT-1024/2048/512`, `CELT-960`, `PQMF-32`, `SBR`; `99.91%` R3) | **Yes** (`97.60%` blind `n=1,000`) | **Yes** (`100%` zero-pad, comb, micro-dither, noise-shaped) | **Yes** (analogue/DSD + album coherence + MD5/AccurateRip) | **Yes** (Tri-OS Tauri v2 ~15 MB, ~2.7 MB CLI, ~391 KB gzip WASM) |
 | **Spek** | Open-source (`GPLv3`), free | Manual visual reading only | Manual only | No | Manual only | Single-track viewer |
 | **Fakin' The Funk** | Closed-source, paid | Partial (`65.0%` strict in `n=174` sample; `0/5` AAC 320 FB) | Partial (`62.5%` in `n=174`) | No (`0/16` in `n=174`) | Limited (`33.3%` 96k) | Desktop batch (GUI only) |
 | **Lossless Audio Checker (LAC)** | Closed-source, free | Cutoff / legacy heuristics (`30.8%` Classic Lossy) | Partial (`32.7%`, high acoustic FPR) | Zero-pad only (`100%` 0-pad, `0%` comb/dither) | Limited (`52.5%` 96k) | Desktop / CLI |
