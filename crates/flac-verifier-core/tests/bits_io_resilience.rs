@@ -930,3 +930,144 @@ fn corrupt_and_truncated_flac_streams_classify_clearly_across_file_bytes_and_bat
         .unwrap()
         .contains("truncated FLAC stream"));
 }
+
+fn assert_no_nested_parens(msg: &str) {
+    assert!(
+        !msg.contains("((") && !msg.contains("))"),
+        "error message must not contain double parentheses: {msg:?}"
+    );
+    let mut depth = 0i32;
+    for ch in msg.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                assert!(
+                    depth <= 1,
+                    "parenthesis nesting depth exceeded 1 ({depth}) in: {msg:?}"
+                );
+            }
+            ')' => {
+                depth -= 1;
+                assert!(
+                    depth >= 0,
+                    "unmatched closing parenthesis in: {msg:?}"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(depth, 0, "unclosed parenthesis in: {msg:?}");
+}
+
+#[test]
+fn decode_and_metadata_error_messages_never_nest_parentheses() {
+    // 1. Direct classify_flac_io_error formatting, including inner messages that
+    //    already contain single-level parentheses (e.g. `lost FLAC frame sync (got 0x1234)`).
+    let cases = [
+        (
+            FlacIoError::Decode("lost FLAC frame sync (got 0x1234)".into()),
+            "corrupt FLAC bitstream: ",
+        ),
+        (
+            FlacIoError::Decode("unexpected EOF in FLAC bitstream (frame 3)".into()),
+            "truncated FLAC stream: ",
+        ),
+        (
+            FlacIoError::TruncatedStream {
+                decoded: 4096,
+                declared: 8192,
+            },
+            "truncated FLAC stream: ",
+        ),
+        (
+            FlacIoError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected eof (partial read)",
+            )),
+            "truncated FLAC stream: ",
+        ),
+        (
+            FlacIoError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream failure (os error 22)",
+            )),
+            "I/O error: ",
+        ),
+    ];
+
+    for (err, expected_prefix) in cases {
+        let formatted = classify_flac_io_error(&err);
+        assert!(
+            formatted.starts_with(expected_prefix),
+            "expected prefix {expected_prefix:?}, got: {formatted:?}"
+        );
+        assert_no_nested_parens(&formatted);
+    }
+
+    // 2. End-to-end decode, metadata, and spectrogram errors from hostile FLAC inputs.
+    let dir = TempTestDir::new("no_nested_parens");
+    let clean = gen_clean_stereo_program(44100, 1.5, 1301);
+    let flac_ok = encode_flac_f64(&clean, &FlacEncodeOptions::new(44100, 2, 16));
+    let corrupt_bytes = corrupt_flac_mid_frame(flac_ok.clone());
+    let trunc_bytes = flac_ok[..flac_ok.len() - 500].to_vec();
+    let bad_meta = b"fLaC\x80\x00\x00\x22";
+
+    let p_corrupt = dir.write_file("corrupt.flac", &corrupt_bytes);
+    let p_trunc = dir.write_file("trunc.flac", &trunc_bytes);
+    let p_bad_meta = dir.write_file("bad_meta.flac", bad_meta);
+    let p_empty = dir.write_file("empty.flac", b"");
+
+    let mut observed_errors = Vec::new();
+    for (bytes, name) in [
+        (&corrupt_bytes[..], "corrupt.flac"),
+        (&trunc_bytes[..], "trunc.flac"),
+        (&bad_meta[..], "bad_meta.flac"),
+        (&b""[..], "empty.flac"),
+    ] {
+        let res = analyze_flac_bytes(bytes, name, SpectralMode::Full, None);
+        if let Some(msg) = res["error"].as_str() {
+            observed_errors.push(msg.to_string());
+        }
+        if let Err(msg) = compute_spectrogram_grid_bytes(bytes, 64, 32) {
+            observed_errors.push(msg);
+        }
+    }
+
+    for path in [&p_corrupt, &p_trunc, &p_bad_meta, &p_empty] {
+        if let Some(msg) = analyze_file_phase1(path).error {
+            observed_errors.push(msg);
+        }
+        if let Some(msg) = analyze_file_phase3a(path, SpectralMode::Full, None)["error"].as_str() {
+            observed_errors.push(msg.to_string());
+        }
+        if let Some(msg) = analyze_file_full(path, SpectralMode::Full, None)["error"].as_str() {
+            observed_errors.push(msg.to_string());
+        }
+        if let Err(msg) = compute_spectrogram_grid_file(path, 64, 32, None) {
+            observed_errors.push(msg);
+        }
+    }
+
+    assert!(
+        observed_errors
+            .iter()
+            .any(|m| m.starts_with("Could not decode the audio: ") && m.contains("corrupt FLAC bitstream: ")),
+        "expected decode error with corrupt FLAC bitstream classification in {observed_errors:?}"
+    );
+    assert!(
+        observed_errors
+            .iter()
+            .any(|m| m.starts_with("Could not decode the audio: ") && m.contains("truncated FLAC stream: ")),
+        "expected decode error with truncated FLAC stream classification in {observed_errors:?}"
+    );
+    assert!(
+        observed_errors
+            .iter()
+            .any(|m| m.starts_with("Could not read FLAC metadata: ")),
+        "expected metadata error in {observed_errors:?}"
+    );
+
+    for msg in &observed_errors {
+        assert_no_nested_parens(msg);
+    }
+}

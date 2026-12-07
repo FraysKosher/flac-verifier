@@ -351,7 +351,7 @@ fn analyze_stream_metrics<R: Read + Seek>(
                     "ruta": path_str,
                     "meta": meta,
                     "error": format!(
-                        "Could not decode the audio ({})",
+                        "Could not decode the audio: {}",
                         classify_flac_io_error(&io_err)
                     ),
                 }),
@@ -464,7 +464,7 @@ fn analyze_stream_metrics<R: Read + Seek>(
                 "archivo": filename,
                 "ruta": path_str,
                 "meta": meta,
-                "error": format!("Could not decode the audio ({})", classify_flac_io_error(&err)),
+                "error": format!("Could not decode the audio: {}", classify_flac_io_error(&err)),
             }),
             None,
         );
@@ -647,7 +647,7 @@ pub fn analyze_file_phase3a_cancellable(
         return json!({
             "archivo": filename,
             "ruta": path_str,
-            "error": format!("Could not read FLAC metadata (I/O error: {err})"),
+            "error": format!("Could not read FLAC metadata: I/O error: {err}"),
         });
     }
     let header = match parse_flac_header_reader(&mut reader) {
@@ -656,7 +656,7 @@ pub fn analyze_file_phase3a_cancellable(
             return json!({
                 "archivo": filename,
                 "ruta": path_str,
-                "error": format!("Could not read FLAC metadata ({msg})"),
+                "error": format!("Could not read FLAC metadata: {msg}"),
             });
         }
     };
@@ -735,7 +735,7 @@ pub fn analyze_file_full_with_options(
             result: json!({
                 "archivo": filename,
                 "ruta": path_str,
-                "error": format!("Could not read FLAC metadata (I/O error: {err})"),
+                "error": format!("Could not read FLAC metadata: I/O error: {err}"),
             }),
             bundle: None,
             spectrogram: None,
@@ -753,7 +753,7 @@ pub fn analyze_file_full_with_options(
                     result: json!({
                         "archivo": filename,
                         "ruta": path_str,
-                        "error": format!("Could not read FLAC metadata ({msg})"),
+                        "error": format!("Could not read FLAC metadata: {msg}"),
                     }),
                     bundle: None,
                     spectrogram: None,
@@ -768,7 +768,7 @@ pub fn analyze_file_full_with_options(
                     result: json!({
                         "archivo": filename,
                         "ruta": path_str,
-                        "error": format!("Could not read FLAC metadata ({msg})"),
+                        "error": format!("Could not read FLAC metadata: {msg}"),
                     }),
                     bundle: None,
                     spectrogram: None,
@@ -882,7 +882,7 @@ pub fn analyze_flac_bytes(
             return json!({
                 "archivo": filename,
                 "ruta": filename,
-                "error": format!("Could not read FLAC metadata ({msg})"),
+                "error": format!("Could not read FLAC metadata: {msg}"),
             });
         }
     };
@@ -937,7 +937,7 @@ pub fn analyze_flac_bytes_with_spectrogram(
                 json!({
                     "archivo": filename,
                     "ruta": filename,
-                    "error": format!("Could not read FLAC metadata ({msg})"),
+                    "error": format!("Could not read FLAC metadata: {msg}"),
                 }),
                 None,
             );

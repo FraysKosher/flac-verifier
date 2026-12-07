@@ -364,7 +364,7 @@ pub fn classify_flac_io_error(err: &FlacIoError) -> String {
     match err {
         FlacIoError::Cancelled => "Analysis cancelled".to_string(),
         FlacIoError::TruncatedStream { .. } => {
-            format!("truncated FLAC stream ({err}); file ended before completing declared audio frames")
+            format!("truncated FLAC stream: {err}; file ended before completing declared audio frames")
         }
         FlacIoError::Io(e) => {
             let msg = e.to_string();
@@ -374,7 +374,7 @@ pub fn classify_flac_io_error(err: &FlacIoError) -> String {
                 || low.contains("unexpected eof")
             {
                 format!(
-                    "truncated FLAC stream ({msg}); file ended before completing declared audio frames"
+                    "truncated FLAC stream: {msg}; file ended before completing declared audio frames"
                 )
             } else {
                 format!("I/O error: {msg}")
@@ -389,11 +389,11 @@ pub fn classify_flac_io_error(err: &FlacIoError) -> String {
                 || low.contains("unexpected eof")
             {
                 format!(
-                    "truncated FLAC stream ({msg}); file ended before completing declared audio frames"
+                    "truncated FLAC stream: {msg}; file ended before completing declared audio frames"
                 )
             } else {
                 format!(
-                    "corrupt FLAC bitstream ({msg}); audio stream contains damaged frames or CRC mismatches (tolerant media players may skip damaged audio)"
+                    "corrupt FLAC bitstream: {msg}; audio stream contains damaged frames or CRC mismatches; tolerant media players may skip damaged audio"
                 )
             }
         }

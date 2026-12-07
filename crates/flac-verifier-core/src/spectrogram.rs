@@ -1475,7 +1475,7 @@ pub fn compute_spectrogram_grid_bytes(
         header.total_samples,
     );
     stream_planar_into_spectrogram_acc(Cursor::new(bytes), &header, None, &mut acc)
-        .map_err(|e| format!("Could not decode the audio ({})", classify_flac_io_error(&e)))?;
+        .map_err(|e| format!("Could not decode the audio: {}", classify_flac_io_error(&e)))?;
     Ok(acc.finalize())
 }
 
@@ -1559,7 +1559,7 @@ pub fn compute_spectrogram_grid_file(
             if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 return Ok(None);
             }
-            Err(format!("Could not decode the audio ({})", classify_flac_io_error(&err)))
+            Err(format!("Could not decode the audio: {}", classify_flac_io_error(&err)))
         }
     }
 }

@@ -832,7 +832,7 @@ pub fn get_interactive_spectrogram(
         Err(err) => SpectrogramResult {
             meta: json!({
                 "ok": false,
-                "error": format!("Could not render spectrogram ({err})"),
+                "error": format!("Could not render spectrogram: {err}"),
             }),
             grid_bytes: None,
         },
