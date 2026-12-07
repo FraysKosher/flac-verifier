@@ -52,7 +52,7 @@ No Python runtime, `ffmpeg`, or external C DSP libraries are required to build o
 ## Running tests & linters
 
 ```bash
-# 1. Full native Rust test suite (168 tests on Windows / 167 on Unix)
+# 1. Full native Rust test suite (175 tests on Windows / 174 on Unix)
 cargo test --workspace --release
 
 # 2. Strict Clippy across all workspace targets (must exit 0)
@@ -62,7 +62,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 RUSTFLAGS="-C target-feature=+simd128 -D warnings" \
   cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
 
-# 4. Run Web Node & WASM integration tests (30 tests)
+# 4. Run Web Node & WASM integration tests (43 tests + 1 skipped optional corpus parity)
 npm --prefix web test
 ```
 
@@ -119,7 +119,7 @@ RUSTFLAGS="-C target-feature=+crt-static" \
 RUSTFLAGS="-C target-feature=+crt-static" \
   cargo build --release --locked -p flac-verifier-cli --target aarch64-unknown-linux-musl
 
-# WebAssembly SIMD128 release binary (~378 KB gzip)
+# WebAssembly SIMD128 release binary (~391 KB gzip)
 RUSTFLAGS="-C target-feature=+simd128" \
   cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
 ```

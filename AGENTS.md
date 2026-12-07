@@ -4,8 +4,8 @@ Orientation for coding agents working in this repository. `README.md` and
 `CONTRIBUTING.md` are the authoritative documentation; this file is the short version of
 what an agent gets wrong when it starts cold.
 
-Chat language is the user's (Spanish is fine). Every text that lands in the repository —
-code, comments, docstrings, docs, workflows, commit messages — is **English**.
+Chat language is the user's (Spanish is fine). Every text that lands in the repository -
+code, comments, docstrings, docs, workflows, commit messages - is **English**.
 
 ## Project
 
@@ -28,11 +28,11 @@ The legacy Python `v3.0.2` codebase is archived untouched on the `v3-python-lega
 ## Commands
 
 ```bash
-cargo test --workspace --release                          # 173 native Rust tests on Windows / 172 on Unix (run first)
+cargo test --workspace --release                          # 175 native Rust tests on Windows / 174 on Unix (run first)
 cargo clippy --workspace --all-targets -- -D warnings     # strict zero-warning lint gate
 RUSTFLAGS="-C target-feature=+simd128" cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
 RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
-npm --prefix web test                                     # 33 Node & WASM integration tests (plus 1 optional corpus parity test)
+npm --prefix web test                                     # 43 Node & WASM integration tests (plus 1 optional corpus parity test)
 ```
 
 Native Rust tests need no external audio files or `ffmpeg`; synthetic FLAC fixtures are
@@ -70,7 +70,7 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
   contract and must not be renamed. `architecture_and_hygiene.rs` enforces English-only
   production Rust sources.
 - Honest wording over marketing: document limitations and clean-control trade-offs plainly.
-- **Never use em dashes (`—`)** in new prose, docs, release notes, GitHub comments, commit messages, UI copy, or chat drafts. Use normal hyphens (` - `), colons (`:`), parentheses, or separate sentences instead so writing stays natural, human, and direct.
+- **Never use em dashes (U+2014)** in new prose, docs, release notes, GitHub comments, commit messages, UI copy, or chat drafts. Use normal hyphens (` - `), colons (`:`), parentheses, or separate sentences instead so writing stays natural, human, and direct.
 
 ## Git
 
@@ -92,5 +92,5 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 ## Known state
 
 - App version is **`4.2.2`**, `ENGINE_VERSION = "17.6"`, native Rust test suite is
-  **173 tests** on Windows / **172 tests** on Unix (`cargo test --workspace --release`),
-  and the Web test suite is **33 passing Node/WASM tests** (`npm --prefix web test`, plus 1 optional skipped corpus parity test).
+  **175 tests** on Windows / **174 tests** on Unix (`cargo test --workspace --release`),
+  and the Web test suite is **43 passing Node/WASM tests** (`37` core/WASM/scheduler/UI + `6` guide/SEO, plus `1` optional skipped corpus parity test via `npm --prefix web test`).

@@ -33,9 +33,9 @@ the longitudinal evolution of FLAC VERIFIER itself across 12 releases from `Engi
 
 ## Side by side: FLAC VERIFIER vs FLAC Detective
 
-| Dimension | FLAC Detective (`v2.6.0` / `v2.6.1`) | FLAC VERIFIER (`v4.1.2` accuracy / `v4.2.1` timed & current, Pure Rust) |
+| Dimension | FLAC Detective (`v2.6.0` / `v2.6.1`) | FLAC VERIFIER (`v4.1.2` accuracy / `v4.2.1` timed / `v4.2.2` current, `Engine 17.6` unchanged) |
 |---|---|---|
-| **Primary shape** | Python library + CLI + `beets` plugin + optional PySide6 GUI | Tri-OS Tauri v2 Desktop Studio (Windows, macOS Universal, Linux, ~15 MB single binary), ~2.7 MB standalone CLI (`flac-verifier-rs`, glibc + static `musl`), and ~378 KB gzip local WebAssembly SIMD128 web app |
+| **Primary shape** | Python library + CLI + `beets` plugin + optional PySide6 GUI | Tri-OS Tauri v2 Desktop Studio (Windows, macOS Universal, Linux, ~15 MB single binary), ~2.7 MB standalone CLI (`flac-verifier-rs`, glibc + static `musl`), and ~391 KB gzip local WebAssembly SIMD128 web app |
 | **Installation** | `pip install flac-detective` (`[gui]`, `[ml]`, `[beets]`), Docker (`amd64`/`arm64`), built-in `--update` | Windows per-user Inno Setup installer (~14 MB, SHA-256 verified 1-click updates), Portable Windows ZIP, macOS Universal `.dmg` (CI-built, unsigned), Linux `.AppImage` / `.deb` (CI-built, unsigned), Multi-OS CLI, or local browser app |
 | **Desktop & library UX** | Windows Explorer right-click menu (`--install-context-menu`), optional PySide6 GUI | Multi-root SQLite WAL library (zero-rescan v3.0.x upgrade), incremental rescans, Grid/List views, global forensic filters, `Ctrl+K` Command Palette, native drag-and-drop Quick Drop, offline spectrogram & cover cache, sanitized Diagnostic JSON reporting, live Dark/Light theme |
 | **Input formats** | FLAC (8/16/24/32-bit via `ffmpeg`), WAV, ALAC (`.m4a`), APE (`.ape`), Musepack | FLAC (native 8/16/24/32-bit RFC 9639 without `ffmpeg`, CD and Hi-Res up to 192 kHz) |
@@ -93,15 +93,16 @@ Cloud **`n2-highcpu-32`** (32 vCPUs, Intel Xeon @ 2.80 GHz, 32 GB RAM, Ubuntu
 - **Version parity & `v4.2.1` timed re-run note:** The canonical deduplicated
   `n = 10,885` accuracy tables below keep the frozen Ubuntu 22.04 (`ffmpeg 4.4.2`)
   evaluation from **FLAC VERIFIER `v4.1.2` (`Engine 17.5`, commit `7374109`)** so
-  all 4 CLI engines share identical FFmpeg-generated Round 2 transcodes. Current
-  release **`v4.2.1` (`Engine 17.6`)** preserves `Engine 17.6` bit-for-bit across
+  all 4 CLI engines share identical FFmpeg-generated Round 2 transcodes. Release
+  **`v4.2.1`** (`Engine 17.6`, preserved unchanged in current release **`v4.2.2`**)
+  keeps `Engine 17.6` bit-for-bit across
   `8,407` real local tracks (`0` verdict, score, finding-code, MD5, or AccurateRip
   diffs vs `v4.2.0`) and was timed standalone over the full `11,508`-track archive
   on identical `n2-highcpu-32` Cascade Lake hardware (Debian 12, `pd-ssd`, same
   `24w`/`30w` worker counts), finishing in **`11.87 min` (`712.5 s`, `16.15 trk/s`)**
   with **`1,991 MiB`** Peak RSS (`-35.5%` vs `3,089 MiB` for `v4.0.0` `17.3` on
   the same Debian 12 OS/glibc). *(In that Debian 12 run, `14_WMA_192` scored
-  `621/623` — matching `17.3` on Debian 12 — versus `622/623` on Ubuntu 22.04 due
+  `621/623` (matching `17.3` on Debian 12) versus `622/623` on Ubuntu 22.04 due
   to `ffmpeg 5.1` vs `4.4.2` `wmav2` encoder differences; therefore the canonical
   `n = 10,885` accuracy columns below remain on the unified Ubuntu 22.04 `ffmpeg 4.4.2`
   dataset.)*
@@ -393,7 +394,7 @@ Each tool reflects different engineering priorities and trade-offs:
   128, but missed > 90% of high-bitrate MP3/AAC/Vorbis/Opus transcodes and
   produced high false-positive rates on acoustic/orchestral recordings (`0/140`
   on `MAESTRO v3`).
-- **FLAC VERIFIER (`v4.1.2` accuracy / `v4.2.1` timed & current)**: built for
+- **FLAC VERIFIER (`v4.1.2` accuracy / `v4.2.1` timed / `v4.2.2` current, `Engine 17.6` unchanged)**: built for
   **high-recall pure-Rust forensics across modern fullband codecs, AI/neural
   upscales, and 24-bit/Hi-Res containers with zero ML weights, bounded
   streaming RAM, and bit-exact `STREAMINFO MD5` checks**. Across `10,885` unique
