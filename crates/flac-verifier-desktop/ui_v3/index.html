@@ -33,70 +33,70 @@
 
     <div class="sidebar-scroll">
       <div class="nav-section">
-        <div class="nav-label">Library</div>
-        <button class="add-root-btn" id="btn-add-root-cta" title="Add a root music folder to scan all albums recursively">
+        <div class="nav-label" data-i18n="nav.library">Library</div>
+        <button class="add-root-btn" id="btn-add-root-cta" title="Add a root music folder to scan all albums recursively" data-i18n-title="nav.addLibraryFolderTitle">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14"/></svg>
-          <span>Add Library Folder…</span>
+          <span data-i18n="nav.addLibraryFolder">Add Library Folder…</span>
         </button>
         <button class="nav-item active" data-view="albums">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-          <span>Albums</span>
+          <span data-i18n="nav.albums">Albums</span>
           <span class="nav-count" id="cnt-albums">0</span>
         </button>
         <button class="nav-item" data-view="tracks">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
-          <span>All Tracks</span>
+          <span data-i18n="nav.allTracks">All Tracks</span>
           <span class="nav-count" id="cnt-tracks">0</span>
         </button>
         <button class="nav-item" data-view="needs_review">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18.4A2 2 0 0 0 3.5 21h17a2 2 0 0 0 1.7-2.6L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
-          <span>Needs Review</span>
+          <span data-i18n="nav.needsReview">Needs Review</span>
           <span class="nav-count alert" id="cnt-flagged" style="display:none">0</span>
         </button>
         <button class="nav-item" data-view="drop">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
-          <span>Quick Drop</span>
+          <span data-i18n="nav.quickDrop">Quick Drop</span>
         </button>
       </div>
 
       <div class="nav-section">
-        <div class="nav-label">Forensic Views</div>
+        <div class="nav-label" data-i18n="nav.forensicViews">Forensic Views</div>
         <button class="nav-item" data-smart="lossy">
           <span class="nav-dot" style="background: var(--bad)"></span>
-          <span>Lossy Transcodes</span>
+          <span data-i18n="nav.lossyTranscodes">Lossy Transcodes</span>
           <span class="nav-count" id="cnt-lossy">0</span>
         </button>
         <button class="nav-item" data-smart="hires_upscaled">
           <span class="nav-dot" style="background: var(--warn)"></span>
-          <span>Hi-Res Upscaled</span>
+          <span data-i18n="nav.hiresUpscaled">Hi-Res Upscaled</span>
           <span class="nav-count" id="cnt-hires-up">0</span>
         </button>
         <button class="nav-item" data-smart="fake_24bit">
           <span class="nav-dot" style="background: var(--bad)"></span>
-          <span>Fake 24-bit</span>
+          <span data-i18n="nav.fake24bit">Fake 24-bit</span>
           <span class="nav-count" id="cnt-fake24">0</span>
         </button>
         <button class="nav-item" data-smart="ai_neural">
           <span class="nav-dot" style="background: #b583d8"></span>
-          <span>AI / Neural</span>
+          <span data-i18n="nav.aiNeural">AI / Neural</span>
           <span class="nav-count" id="cnt-ai">0</span>
         </button>
         <button class="nav-item" data-smart="corrupt_md5">
           <span class="nav-dot" style="background: var(--bad)"></span>
-          <span>Corrupt MD5</span>
+          <span data-i18n="nav.corruptMd5">Corrupt MD5</span>
           <span class="nav-count" id="cnt-corrupt">0</span>
         </button>
         <button class="nav-item" data-smart="reviewed">
           <span class="nav-dot" style="background: var(--neutral)"></span>
-          <span>Reviewed / Ignored</span>
+          <span data-i18n="nav.reviewedIgnored">Reviewed / Ignored</span>
           <span class="nav-count" id="cnt-reviewed">0</span>
         </button>
       </div>
 
       <div class="nav-section" id="roots-section">
         <div class="nav-label">
-          <span>Library Folders</span>
-          <button class="nav-add-btn" id="btn-add-folder" title="Add root music folder to library">
+          <span data-i18n="nav.libraryFolders">Library Folders</span>
+          <button class="nav-add-btn" id="btn-add-folder" title="Add root music folder to library" data-i18n-title="nav.addRootBtnTitle">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
           </button>
         </div>
@@ -105,18 +105,18 @@
     </div>
 
     <div class="sidebar-footer">
-      <div class="indexer-card" id="btn-scan-activity" role="button" tabindex="0" title="Click to inspect live scan activity & queue">
+      <div class="indexer-card" id="btn-scan-activity" role="button" tabindex="0" title="Click to inspect live scan activity & queue" data-i18n-title="footer.scanActivityTitle">
         <div class="indexer-top">
           <span class="pulse-dot" id="idx-dot"></span>
-          <span class="idx-album-line" id="idx-album">Library up to date</span>
+          <span class="idx-album-line" id="idx-album" data-i18n="footer.libraryUpToDate">Library up to date</span>
           <span class="idx-pct mono" id="idx-pct" hidden></span>
         </div>
         <div class="idx-track-line" id="idx-track" hidden></div>
         <div class="indexer-subrow">
-          <span class="idx-detail-line" id="idx-detail">Ready</span>
+          <span class="idx-detail-line" id="idx-detail" data-i18n="footer.ready">Ready</span>
           <div class="indexer-actions">
-            <button class="indexer-btn" id="idx-btn" type="button">Rescan</button>
-            <button class="indexer-btn" id="idx-cancel" type="button" hidden title="Cancel active scan">Stop</button>
+            <button class="indexer-btn" id="idx-btn" type="button" data-i18n="footer.rescan">Rescan</button>
+            <button class="indexer-btn" id="idx-cancel" type="button" hidden title="Cancel active scan" data-i18n="footer.stop" data-i18n-title="footer.stopTitle">Stop</button>
           </div>
         </div>
         <div class="progress-track" id="idx-progress-track" hidden><div class="progress-fill" id="idx-bar"></div></div>
@@ -127,7 +127,7 @@
       </div>
       <button class="update-pill" id="btn-update-pill" hidden>
         <span class="pulse-dot" style="background:var(--accent)"></span>
-        <span id="update-pill-text">Update available</span>
+        <span id="update-pill-text" data-i18n="footer.updateAvailable">Update available</span>
       </button>
     </div>
   </aside>
@@ -136,10 +136,10 @@
   <main class="main">
     <header class="topbar">
       <div class="crumb">
-        <button class="crumb-back" id="btn-back" hidden title="Back to Albums">
+        <button class="crumb-back" id="btn-back" hidden title="Back to Albums" data-i18n-title="topbar.backTitle">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m15 18-6-6 6-6"/></svg>
         </button>
-        <span class="crumb-title" id="view-title">Albums</span>
+        <span class="crumb-title" id="view-title" data-i18n="view.albums">Albums</span>
         <span class="crumb-meta" id="view-meta"></span>
       </div>
 
@@ -147,36 +147,36 @@
 
       <div class="search-box">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-        <input id="search-input" type="text" placeholder="Search library…">
+        <input id="search-input" type="text" placeholder="Search library…" data-i18n-placeholder="topbar.searchPlaceholder">
         <span class="kbd">Ctrl K</span>
       </div>
 
       <div class="export-menu-wrap" id="export-menu-wrap">
-        <button class="btn-secondary" id="btn-export" title="Export library audit results to CSV or JSON" aria-haspopup="menu" aria-expanded="false">
+        <button class="btn-secondary" id="btn-export" title="Export library audit results to CSV or JSON" data-i18n-title="topbar.exportTitle" aria-haspopup="menu" aria-expanded="false">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 19h16"/></svg>
-          <span>Export</span>
+          <span data-i18n="topbar.export">Export</span>
           <svg class="btn-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
         </button>
         <div class="popover-menu export-popover" id="export-popover" role="menu" hidden>
-          <div class="popover-head">Export current audit view</div>
+          <div class="popover-head" data-i18n="topbar.exportHead">Export current audit view</div>
           <button type="button" class="popover-item" role="menuitem" data-export-fmt="csv">
-            <span class="popover-item-title">CSV spreadsheet (.csv)</span>
-            <span class="popover-item-sub">Verdicts, scores, MD5 &amp; forensic telemetry</span>
+            <span class="popover-item-title" data-i18n="topbar.exportCsvTitle">CSV spreadsheet (.csv)</span>
+            <span class="popover-item-sub" data-i18n="topbar.exportCsvSub">Verdicts, scores, MD5 &amp; forensic telemetry</span>
           </button>
           <button type="button" class="popover-item" role="menuitem" data-export-fmt="json">
-            <span class="popover-item-title">JSON report (.json)</span>
-            <span class="popover-item-sub">Structured verdicts, scores, MD5 &amp; full telemetry</span>
+            <span class="popover-item-title" data-i18n="topbar.exportJsonTitle">JSON report (.json)</span>
+            <span class="popover-item-sub" data-i18n="topbar.exportJsonSub">Structured verdicts, scores, MD5 &amp; full telemetry</span>
           </button>
         </div>
       </div>
 
-      <button class="icon-btn" id="btn-settings" title="Settings & Updates">
+      <button class="icon-btn" id="btn-settings" title="Settings & Updates" data-i18n-title="topbar.settingsTitle">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
           <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
         </svg>
       </button>
 
-      <button class="icon-btn" id="btn-theme" title="Switch Dark / Light theme">
+      <button class="icon-btn" id="btn-theme" title="Switch Dark / Light theme" data-i18n-title="topbar.themeTitle">
         <svg id="theme-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
           <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4"/>
         </svg>
@@ -187,9 +187,9 @@
     <div class="engine-banner" id="engine-banner" hidden>
       <div class="engine-banner-text" id="engine-banner-text"></div>
       <div class="engine-banner-actions">
-        <button class="btn-ghost" id="btn-reverify-flagged">Re-verify flagged</button>
-        <button class="btn-secondary" id="btn-reverify-all">Re-verify all</button>
-        <button class="icon-btn" id="btn-dismiss-banner" title="Dismiss for this session">
+        <button class="btn-ghost" id="btn-reverify-flagged" data-i18n="banner.reverifyFlagged">Re-verify flagged</button>
+        <button class="btn-secondary" id="btn-reverify-all" data-i18n="banner.reverifyAll">Re-verify all</button>
+        <button class="icon-btn" id="btn-dismiss-banner" title="Dismiss for this session" data-i18n-title="banner.dismissTitle">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
@@ -197,39 +197,39 @@
 
     <div class="subbar" id="subbar">
       <div class="segmented" id="filter-pills">
-        <button class="seg-btn active" data-pill="all">All <span class="seg-n" id="pill-all">0</span></button>
-        <button class="seg-btn" data-pill="ok">Genuine <span class="seg-n" id="pill-ok">0</span></button>
-        <button class="seg-btn" data-pill="warn">Suspicious <span class="seg-n" id="pill-warn">0</span></button>
-        <button class="seg-btn" data-pill="bad">Upscale / Fake <span class="seg-n" id="pill-bad">0</span></button>
+        <button class="seg-btn active" data-pill="all"><span data-i18n="subbar.all">All</span> <span class="seg-n" id="pill-all">0</span></button>
+        <button class="seg-btn" data-pill="ok"><span data-i18n="subbar.genuine">Genuine</span> <span class="seg-n" id="pill-ok">0</span></button>
+        <button class="seg-btn" data-pill="warn"><span data-i18n="subbar.suspicious">Suspicious</span> <span class="seg-n" id="pill-warn">0</span></button>
+        <button class="seg-btn" data-pill="bad"><span data-i18n="subbar.upscaleFake">Upscale / Fake</span> <span class="seg-n" id="pill-bad">0</span></button>
       </div>
 
-      <div class="segmented view-toggle" id="albums-view-toggle" hidden role="group" aria-label="Albums view mode">
-        <button class="seg-btn view-btn active" data-albums-view="grid" title="Grid view">
+      <div class="segmented view-toggle" id="albums-view-toggle" hidden role="group" aria-label="Albums view mode" data-i18n-aria="subbar.albumsViewAria">
+        <button class="seg-btn view-btn active" data-albums-view="grid" title="Grid view" data-i18n-title="subbar.gridTitle">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-          <span>Grid</span>
+          <span data-i18n="subbar.grid">Grid</span>
         </button>
-        <button class="seg-btn view-btn" data-albums-view="list" title="Compact list view">
+        <button class="seg-btn view-btn" data-albums-view="list" title="Compact list view" data-i18n-title="subbar.listTitle">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
-          <span>List</span>
+          <span data-i18n="subbar.list">List</span>
         </button>
       </div>
 
       <div class="albums-sort-wrap" id="albums-sort-wrap" hidden>
-        <select class="sort-select" id="sel-albums-sort" title="Sort albums">
-          <option value="artist">Artist (A–Z)</option>
-          <option value="title">Album title</option>
-          <option value="flagged">Flagged first</option>
-          <option value="year">Year</option>
-          <option value="format">Format</option>
-          <option value="recent">Recently scanned</option>
+        <select class="sort-select" id="sel-albums-sort" title="Sort albums" data-i18n-title="subbar.sortTitle">
+          <option value="artist" data-i18n="subbar.sortArtist">Artist (A-Z)</option>
+          <option value="title" data-i18n="subbar.sortTitleOpt">Album title</option>
+          <option value="flagged" data-i18n="subbar.sortFlagged">Flagged first</option>
+          <option value="year" data-i18n="subbar.sortYear">Year</option>
+          <option value="format" data-i18n="subbar.sortFormat">Format</option>
+          <option value="recent" data-i18n="subbar.sortRecent">Recently scanned</option>
         </select>
-        <button class="icon-btn sort-dir-btn" id="btn-albums-sort-dir" title="Toggle sort direction">↑</button>
+        <button class="icon-btn sort-dir-btn" id="btn-albums-sort-dir" title="Toggle sort direction" data-i18n-title="subbar.sortDirTitle">↑</button>
       </div>
 
       <div class="stat-strip" id="stat-strip">
-        <span class="stat-pair"><i class="stat-dot" style="background:var(--ok)"></i>Genuine <b id="st-ok">0</b></span>
-        <span class="stat-pair"><i class="stat-dot" style="background:var(--bad)"></i>Flagged <b id="st-bad">0</b></span>
-        <span class="stat-pair">Engine <b id="st-engine">17.6</b></span>
+        <span class="stat-pair"><i class="stat-dot" style="background:var(--ok)"></i><span data-i18n="subbar.statGenuine">Genuine</span> <b id="st-ok">0</b></span>
+        <span class="stat-pair"><i class="stat-dot" style="background:var(--bad)"></i><span data-i18n="subbar.statFlagged">Flagged</span> <b id="st-bad">0</b></span>
+        <span class="stat-pair"><span data-i18n="subbar.statEngine">Engine</span> <b id="st-engine">17.6</b></span>
       </div>
     </div>
 
@@ -237,13 +237,13 @@
     <div class="albums-select-bar" id="albums-select-bar" hidden>
       <div class="select-bar-left">
         <span class="select-count-pill" id="sel-albums-count">0 selected</span>
-        <button type="button" class="btn-ghost" id="btn-sel-albums-all">Select all</button>
-        <button type="button" class="btn-ghost" id="btn-sel-albums-none">Clear</button>
+        <button type="button" class="btn-ghost" id="btn-sel-albums-all" data-i18n="select.all">Select all</button>
+        <button type="button" class="btn-ghost" id="btn-sel-albums-none" data-i18n="select.clear">Clear</button>
       </div>
       <div class="select-bar-actions">
-        <button type="button" class="btn-secondary" id="btn-sel-albums-reverify" disabled>Re-verify selected</button>
-        <button type="button" class="btn-danger" id="btn-sel-albums-remove" disabled>Remove from library…</button>
-        <button type="button" class="btn-ghost" id="btn-sel-albums-done">Done</button>
+        <button type="button" class="btn-secondary" id="btn-sel-albums-reverify" disabled data-i18n="select.reverifySelected">Re-verify selected</button>
+        <button type="button" class="btn-danger" id="btn-sel-albums-remove" disabled data-i18n="select.removeFromLibrary">Remove from library…</button>
+        <button type="button" class="btn-ghost" id="btn-sel-albums-done" data-i18n="select.done">Done</button>
       </div>
     </div>
 
@@ -251,13 +251,13 @@
     <div class="albums-select-bar" id="tracks-select-bar" hidden>
       <div class="select-bar-left">
         <span class="select-count-pill" id="sel-tracks-count">0 selected</span>
-        <button type="button" class="btn-ghost" id="btn-sel-tracks-all">Select all</button>
-        <button type="button" class="btn-ghost" id="btn-sel-tracks-none">Clear</button>
+        <button type="button" class="btn-ghost" id="btn-sel-tracks-all" data-i18n="select.all">Select all</button>
+        <button type="button" class="btn-ghost" id="btn-sel-tracks-none" data-i18n="select.clear">Clear</button>
       </div>
       <div class="select-bar-actions">
-        <button type="button" class="btn-secondary" id="btn-sel-tracks-review">Mark reviewed</button>
-        <button type="button" class="btn-secondary" id="btn-sel-tracks-unreview">Restore flag</button>
-        <button type="button" class="btn-ghost" id="btn-sel-tracks-done">Done</button>
+        <button type="button" class="btn-secondary" id="btn-sel-tracks-review" data-i18n="select.markReviewed">Mark reviewed</button>
+        <button type="button" class="btn-secondary" id="btn-sel-tracks-unreview" data-i18n="select.restoreFlag">Restore flag</button>
+        <button type="button" class="btn-ghost" id="btn-sel-tracks-done" data-i18n="select.done">Done</button>
       </div>
     </div>
 
@@ -267,8 +267,8 @@
   <!-- ======================= FORENSIC INSPECTOR ======================= -->
   <aside class="inspector closed" id="inspector">
     <div class="insp-top">
-      <span class="insp-top-label">Forensic Inspector</span>
-      <button class="icon-btn" id="btn-close-insp" title="Close inspector (Esc)">
+      <span class="insp-top-label" data-i18n="insp.header">Forensic Inspector</span>
+      <button class="icon-btn" id="btn-close-insp" title="Close inspector (Esc)" data-i18n-title="insp.closeTitle">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
@@ -276,26 +276,26 @@
     <div class="insp-body" id="insp-body"></div>
 
     <div class="insp-diag-row">
-      <button class="btn-ghost" id="btn-copy-diag" title="Copy sanitized forensic diagnostic JSON to clipboard">
+      <button class="btn-ghost" id="btn-copy-diag" title="Copy sanitized forensic diagnostic JSON to clipboard" data-i18n-title="insp.copyDiagTitle">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-        <span>Copy Diagnostic JSON</span>
+        <span data-i18n="insp.copyDiag">Copy Diagnostic JSON</span>
       </button>
-      <button class="btn-ghost" id="btn-report-verdict" title="Open guided GitHub Verdict Issue reporting modal">
+      <button class="btn-ghost" id="btn-report-verdict" title="Open guided GitHub Verdict Issue reporting modal" data-i18n-title="insp.reportIssueTitle">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg>
-        <span>Report Verdict Issue...</span>
+        <span data-i18n="insp.reportIssue">Report Verdict Issue...</span>
       </button>
     </div>
 
     <div class="insp-footer">
       <button class="btn-secondary" id="btn-mark-reviewed">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M20 6 9 17l-5-5"/></svg>
-        <span id="lbl-reviewed">Mark reviewed</span>
+        <span id="lbl-reviewed" data-i18n="select.markReviewed">Mark reviewed</span>
       </button>
       <button class="btn-secondary" id="btn-pdf">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>
-        <span id="lbl-insp-pdf">PDF</span>
+        <span id="lbl-insp-pdf" data-i18n="insp.pdf">PDF</span>
       </button>
-      <button class="icon-btn" id="btn-reveal" title="Reveal in File Explorer">
+      <button class="icon-btn" id="btn-reveal" title="Reveal in File Explorer" data-i18n-title="insp.revealTitle">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
       </button>
     </div>
@@ -307,7 +307,7 @@
   <div class="cmd-box">
     <div class="cmd-input-row">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      <input id="cmd-input" type="text" placeholder="Jump to album, track, filter, or command…">
+      <input id="cmd-input" type="text" placeholder="Jump to album, track, filter, or command…" data-i18n-placeholder="cmd.placeholder">
       <span class="kbd">Esc</span>
     </div>
     <div class="cmd-results" id="cmd-results"></div>
@@ -318,24 +318,24 @@
 <div class="modal-backdrop modal-center" id="add-root-modal">
   <div class="cmd-box add-root-box">
     <div class="settings-head">
-      <span>Add Library Folder</span>
-      <button class="icon-btn" id="btn-close-add-root" title="Close (Esc)">
+      <span data-i18n="addRoot.title">Add Library Folder</span>
+      <button class="icon-btn" id="btn-close-add-root" title="Close (Esc)" data-i18n-title="settings.closeTitle">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
     <div class="settings-body">
       <div class="add-root-field">
-        <div class="drop-pdf-kicker">Selected root folder</div>
+        <div class="drop-pdf-kicker" data-i18n="addRoot.selectedLabel">Selected root folder</div>
         <div class="folder-path-row">
           <div class="folder-path-pill mono" id="add-root-path" title=""></div>
-          <button class="btn-secondary" id="btn-add-root-change">Change…</button>
+          <button class="btn-secondary" id="btn-add-root-change" data-i18n="addRoot.change">Change…</button>
         </div>
       </div>
 
       <div class="settings-row">
         <div>
-          <div class="settings-label">Parallel workers</div>
-          <div class="settings-sub">Use 2–4 workers for laptops or SMB/network drives to avoid saturating Wi-Fi.</div>
+          <div class="settings-label" data-i18n="addRoot.workersLabel">Parallel workers</div>
+          <div class="settings-sub" data-i18n="addRoot.workersSub">Use 2-4 workers for laptops or SMB/network drives to avoid saturating Wi-Fi.</div>
         </div>
         <div class="opt-select" style="margin-left:0">
           <select id="sel-add-root-workers"></select>
@@ -345,40 +345,40 @@
       <div class="settings-row settings-col">
         <div class="settings-row-top">
           <div>
-            <div class="settings-label">Generate PDF report</div>
-            <div class="settings-sub">Creates a per-album forensic PDF report while indexing.</div>
+            <div class="settings-label" data-i18n="addRoot.genPdfLabel">Generate PDF report</div>
+            <div class="settings-sub" data-i18n="addRoot.genPdfSub">Creates a per-album forensic PDF report while indexing.</div>
           </div>
           <label class="opt-check"><input type="checkbox" id="chk-add-root-pdf"></label>
         </div>
 
         <div class="add-root-pdf-card" id="add-root-pdf-card" hidden>
-          <div class="drop-pdf-kicker">PDF destination</div>
+          <div class="drop-pdf-kicker" data-i18n="drop.pdfDest">PDF destination</div>
           <label class="opt-check">
             <input type="radio" name="add-root-pdf-dest" value="album" checked>
-            <span>Save in each album folder <span style="color:var(--text-tertiary);margin-left:4px">(&lt;Album&gt; - FLAC Verifier.pdf)</span></span>
+            <span><span data-i18n="drop.pdfAlbum">Save in each album folder</span> <span style="color:var(--text-tertiary);margin-left:4px" data-i18n="drop.pdfHint">(&lt;Album&gt; - FLAC Verifier.pdf)</span></span>
           </label>
           <label class="opt-check">
             <input type="radio" name="add-root-pdf-dest" value="custom">
-            <span>Save in custom folder… <span style="color:var(--text-tertiary);margin-left:4px">(&lt;Album&gt; - FLAC Verifier.pdf)</span></span>
+            <span><span data-i18n="drop.pdfCustom">Save in custom folder…</span> <span style="color:var(--text-tertiary);margin-left:4px" data-i18n="drop.pdfHint">(&lt;Album&gt; - FLAC Verifier.pdf)</span></span>
           </label>
           <div class="drop-pdf-dir-row" id="add-root-pdf-dir-row" hidden>
-            <input class="text-input" id="inp-add-root-pdf-dir" type="text" placeholder="Choose destination folder…">
-            <button class="btn-secondary" id="btn-add-root-pick-pdf">Browse…</button>
+            <input class="text-input" id="inp-add-root-pdf-dir" type="text" placeholder="Choose destination folder…" data-i18n-placeholder="drop.pdfPlaceholder">
+            <button class="btn-secondary" id="btn-add-root-pick-pdf" data-i18n="drop.browse">Browse…</button>
           </div>
         </div>
       </div>
 
       <div class="settings-row">
         <div>
-          <div class="settings-label">Ignore cache</div>
-          <div class="settings-sub">Force fresh decoding instead of reusing cached track entries.</div>
+          <div class="settings-label" data-i18n="addRoot.ignoreCacheLabel">Ignore cache</div>
+          <div class="settings-sub" data-i18n="addRoot.ignoreCacheSub">Force fresh decoding instead of reusing cached track entries.</div>
         </div>
         <label class="opt-check"><input type="checkbox" id="chk-add-root-nocache"></label>
       </div>
     </div>
     <div class="modal-footer">
-      <button class="btn-secondary" id="btn-cancel-add-root">Cancel</button>
-      <button class="btn-primary" id="btn-confirm-add-root">Add &amp; Scan</button>
+      <button class="btn-secondary" id="btn-cancel-add-root" data-i18n="addRoot.cancel">Cancel</button>
+      <button class="btn-primary" id="btn-confirm-add-root" data-i18n="addRoot.confirm">Add &amp; Scan</button>
     </div>
   </div>
 </div>
@@ -387,29 +387,41 @@
 <div class="modal-backdrop modal-center" id="settings-modal">
   <div class="cmd-box settings-box">
     <div class="settings-head">
-      <span>Settings &amp; Updates</span>
-      <button class="icon-btn" id="btn-close-settings" title="Close (Esc)">
+      <span data-i18n="settings.title">Settings &amp; Updates</span>
+      <button class="icon-btn" id="btn-close-settings" title="Close (Esc)" data-i18n-title="settings.closeTitle">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
     <div class="settings-body">
       <div class="settings-row">
         <div>
-          <div class="settings-label">Startup view</div>
-          <div class="settings-sub">Choose which screen opens when launching FLAC Verifier.</div>
+          <div class="settings-label" data-i18n="settings.languageLabel">Language</div>
+          <div class="settings-sub" data-i18n="settings.languageSub">Choose the interface language for FLAC Verifier.</div>
         </div>
         <div class="opt-select" style="margin-left:0">
-          <select id="sel-settings-startup-view">
-            <option value="auto">Auto (Quick Drop when library is empty)</option>
-            <option value="drop">Quick Drop</option>
-            <option value="albums">Albums</option>
+          <select id="sel-settings-language">
+            <option value="en">English (EN)</option>
+            <option value="es">Español (ES)</option>
           </select>
         </div>
       </div>
       <div class="settings-row">
         <div>
-          <div class="settings-label">Default workers</div>
-          <div class="settings-sub">Applied to Library scans and Quick Drop (2–4 recommended over Wi-Fi/SMB).</div>
+          <div class="settings-label" data-i18n="settings.startupLabel">Startup view</div>
+          <div class="settings-sub" data-i18n="settings.startupSub">Choose which screen opens when launching FLAC Verifier.</div>
+        </div>
+        <div class="opt-select" style="margin-left:0">
+          <select id="sel-settings-startup-view">
+            <option value="auto" data-i18n="settings.startupAuto">Auto (Quick Drop when library is empty)</option>
+            <option value="drop" data-i18n="settings.startupDrop">Quick Drop</option>
+            <option value="albums" data-i18n="settings.startupAlbums">Albums</option>
+          </select>
+        </div>
+      </div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-label" data-i18n="settings.workersLabel">Default workers</div>
+          <div class="settings-sub" data-i18n="settings.workersSub">Applied to Library scans and Quick Drop (2-4 recommended over Wi-Fi/SMB).</div>
         </div>
         <div class="opt-select" style="margin-left:0">
           <select id="sel-settings-workers"></select>
@@ -418,55 +430,55 @@
       <div class="settings-row settings-col">
         <div class="settings-row-top">
           <div>
-            <div class="settings-label">Generate PDF reports on Library scans</div>
-            <div class="settings-sub">Off by default so music folders stay untouched unless opted in.</div>
+            <div class="settings-label" data-i18n="settings.libPdfLabel">Generate PDF reports on Library scans</div>
+            <div class="settings-sub" data-i18n="settings.libPdfSub">Off by default so music folders stay untouched unless opted in.</div>
           </div>
           <label class="opt-check"><input type="checkbox" id="chk-settings-lib-pdf"></label>
         </div>
         <div class="settings-pdf-subrow">
-          <span class="settings-sub" style="margin:0">Default PDF destination</span>
+          <span class="settings-sub" style="margin:0" data-i18n="settings.defaultPdfDest">Default PDF destination</span>
           <div class="opt-select" style="margin-left:auto">
             <select id="sel-settings-pdf-dest">
-              <option value="album">Each album folder</option>
-              <option value="custom">Custom folder…</option>
+              <option value="album" data-i18n="settings.pdfAlbum">Each album folder</option>
+              <option value="custom" data-i18n="settings.pdfCustom">Custom folder…</option>
             </select>
           </div>
         </div>
         <div class="drop-pdf-dir-row" id="settings-pdf-dir-row" hidden>
-          <input class="text-input" id="inp-settings-pdf-dir" type="text" placeholder="Choose custom PDF folder…">
-          <button class="btn-secondary" id="btn-settings-pick-pdf">Browse…</button>
+          <input class="text-input" id="inp-settings-pdf-dir" type="text" placeholder="Choose custom PDF folder…" data-i18n-placeholder="settings.pdfPlaceholder">
+          <button class="btn-secondary" id="btn-settings-pick-pdf" data-i18n="drop.browse">Browse…</button>
         </div>
       </div>
       <div class="settings-row">
         <div>
-          <div class="settings-label">Include drive path in reports &amp; exports</div>
-          <div class="settings-sub">Off by default for privacy — omits local drive letters, mount roots, and usernames from PDF reports and CSV/JSON exports.</div>
+          <div class="settings-label" data-i18n="settings.drivePathLabel">Include drive path in reports &amp; exports</div>
+          <div class="settings-sub" data-i18n="settings.drivePathSub">Off by default for privacy - omits local drive letters, mount roots, and usernames from PDF reports and CSV/JSON exports.</div>
         </div>
         <label class="opt-check"><input type="checkbox" id="chk-settings-report-drive-path"></label>
       </div>
       <div class="settings-row">
         <div>
-          <div class="settings-label">Include folder names in reports &amp; exports</div>
-          <div class="settings-sub">When off, hides album and parent folder names from PDF reports and CSV/JSON exports (shows filenames or album tags only).</div>
+          <div class="settings-label" data-i18n="settings.folderNamesLabel">Include folder names in reports &amp; exports</div>
+          <div class="settings-sub" data-i18n="settings.folderNamesSub">When off, hides album and parent folder names from PDF reports and CSV/JSON exports (shows filenames or album tags only).</div>
         </div>
         <label class="opt-check"><input type="checkbox" id="chk-settings-report-folder-names" checked></label>
       </div>
       <div class="settings-row">
         <div>
-          <div class="settings-label">Offline mode</div>
-          <div class="settings-sub">Disable background update checks against GitHub Releases.</div>
+          <div class="settings-label" data-i18n="settings.offlineLabel">Offline mode</div>
+          <div class="settings-sub" data-i18n="settings.offlineSub">Disable background update checks against GitHub Releases.</div>
         </div>
         <label class="opt-check"><input type="checkbox" id="chk-offline-mode"></label>
       </div>
       <div class="settings-row settings-update-block">
         <div style="min-width:0;flex:1">
-          <div class="settings-label" id="upd-title">Application updates</div>
-          <div class="settings-sub" id="upd-sub">Verified via HTTPS + SHA-256 against official GitHub Releases.</div>
+          <div class="settings-label" id="upd-title" data-i18n="settings.updatesLabel">Application updates</div>
+          <div class="settings-sub" id="upd-sub" data-i18n="settings.updatesSub">Verified via HTTPS + SHA-256 against official GitHub Releases.</div>
           <div class="progress-track" id="upd-progress-wrap" hidden style="margin-top:8px"><div class="progress-fill" id="upd-progress-bar" style="width:0%"></div></div>
         </div>
         <div class="settings-upd-actions">
-          <button class="btn-secondary" id="btn-check-updates">Check now</button>
-          <button class="btn-primary" id="btn-install-update" hidden>Install &amp; Restart</button>
+          <button class="btn-secondary" id="btn-check-updates" data-i18n="settings.checkNow">Check now</button>
+          <button class="btn-primary" id="btn-install-update" hidden data-i18n="settings.installRestart">Install &amp; Restart</button>
         </div>
       </div>
     </div>
@@ -478,25 +490,25 @@
   <div class="cmd-box spec-lightbox-box">
     <div class="settings-head">
       <div class="lb-head-meta">
-        <span class="lb-title" id="lb-spec-title">Spectrogram</span>
+        <span class="lb-title" id="lb-spec-title" data-i18n="lightbox.title">Spectrogram</span>
         <span class="lb-sub" id="lb-spec-sub"></span>
       </div>
       <div class="lb-head-actions">
         <div class="lb-nav-group" id="lb-nav-group" hidden>
-          <button type="button" class="mini-pill icon-pill" id="lb-prev-track" title="Previous track (Left arrow)" aria-label="Previous track">
+          <button type="button" class="mini-pill icon-pill" id="lb-prev-track" title="Previous track (Left arrow)" aria-label="Previous track" data-i18n-title="lightbox.prevTitle" data-i18n-aria="lightbox.prevAria">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6"/></svg>
           </button>
           <span class="lb-nav-pos mono" id="lb-nav-pos">1 / 1</span>
-          <button type="button" class="mini-pill icon-pill" id="lb-next-track" title="Next track (Right arrow)" aria-label="Next track">
+          <button type="button" class="mini-pill icon-pill" id="lb-next-track" title="Next track (Right arrow)" aria-label="Next track" data-i18n-title="lightbox.nextTitle" data-i18n-aria="lightbox.nextAria">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg>
           </button>
         </div>
         <div class="spec-controls">
-          <button class="mini-pill active" id="lb-zoom-full">Full</button>
-          <button class="mini-pill" id="lb-zoom-high">Upper</button>
-          <button class="mini-pill active" id="lb-markers-btn" title="Show/hide forensic markers and CD Nyquist reference">Markers</button>
+          <button class="mini-pill active" id="lb-zoom-full" data-i18n="insp.zoomFull">Full</button>
+          <button class="mini-pill" id="lb-zoom-high" data-i18n="insp.zoomUpper">Upper</button>
+          <button class="mini-pill active" id="lb-markers-btn" title="Show/hide forensic markers and CD Nyquist reference" data-i18n="insp.markers" data-i18n-title="insp.markersTitle">Markers</button>
         </div>
-        <button class="icon-btn" id="btn-close-spec-modal" title="Close (Esc)">
+        <button class="icon-btn" id="btn-close-spec-modal" title="Close (Esc)" data-i18n-title="lightbox.closeTitle">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
@@ -504,12 +516,12 @@
     <div class="lb-body">
       <div class="lb-canvas-wrap" style="position:relative">
         <canvas class="lb-canvas" id="lb-spec-canvas" width="1440" height="620"></canvas>
-        <div class="spec-loading" id="lb-spec-loading" style="inset:0" hidden>Rendering spectrogram…</div>
+        <div class="spec-loading" id="lb-spec-loading" style="inset:0" hidden data-i18n="insp.renderingSpec">Rendering spectrogram…</div>
       </div>
       <div class="spec-readout lb-readout">
-        <span id="lb-spec-cursor">Hover to inspect Hz / dBFS</span>
+        <span id="lb-spec-cursor" data-i18n="insp.hoverPrompt">Hover to inspect Hz / dBFS</span>
         <span id="lb-spec-format" style="color:var(--text-tertiary)"></span>
-        <span id="lb-spec-range">0.0 – 22.1 kHz</span>
+        <span id="lb-spec-range">0.0 - 22.1 kHz</span>
       </div>
     </div>
   </div>
@@ -521,18 +533,18 @@
     <div class="settings-head">
       <div style="display:flex;align-items:center;gap:8px">
         <span class="pulse-dot" id="act-dot"></span>
-        <span>Scan Activity</span>
-        <span class="brand-ver" id="act-state-badge">Idle</span>
+        <span data-i18n="activity.title">Scan Activity</span>
+        <span class="brand-ver" id="act-state-badge" data-i18n="activity.idle">Idle</span>
       </div>
-      <button class="icon-btn" id="btn-close-activity" title="Close (Esc)">
+      <button class="icon-btn" id="btn-close-activity" title="Close (Esc)" data-i18n-title="settings.closeTitle">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
     <div class="settings-body" id="act-body"></div>
     <div class="modal-footer">
-      <button class="btn-secondary" id="act-btn-rescan">Rescan</button>
-      <button class="btn-secondary" id="act-btn-stop" hidden>Stop scan</button>
-      <button class="btn-primary" id="act-btn-close">Done</button>
+      <button class="btn-secondary" id="act-btn-rescan" data-i18n="footer.rescan">Rescan</button>
+      <button class="btn-secondary" id="act-btn-stop" hidden data-i18n="activity.stopScan">Stop scan</button>
+      <button class="btn-primary" id="act-btn-close" data-i18n="activity.done">Done</button>
     </div>
   </div>
 </div>
@@ -541,8 +553,8 @@
 <div class="drop-scrim" id="drop-scrim" hidden>
   <div class="drop-scrim-card">
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
-    <div class="drop-scrim-title" id="drop-scrim-title">Drop to run Quick Forensic Audit</div>
-    <div class="drop-scrim-sub">One-off audit only — does not index your full library · supports .flac files, albums, or folders</div>
+    <div class="drop-scrim-title" id="drop-scrim-title" data-i18n="drop.scrimTitle">Drop to run Quick Forensic Audit</div>
+    <div class="drop-scrim-sub" data-i18n="drop.scrimSub">One-off audit only - does not index your full library · supports .flac files, albums, or folders</div>
   </div>
 </div>
 
@@ -550,8 +562,8 @@
 <div class="modal-backdrop modal-center" id="remove-album-modal">
   <div class="cmd-box confirm-box">
     <div class="settings-head">
-      <span>Remove album from library</span>
-      <button class="icon-btn" id="btn-close-remove-album" title="Close (Esc)">
+      <span data-i18n="removeModal.title">Remove album from library</span>
+      <button class="icon-btn" id="btn-close-remove-album" title="Close (Esc)" data-i18n-title="settings.closeTitle">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
@@ -560,22 +572,22 @@
         <div class="confirm-album-title" id="rem-album-title"></div>
         <div class="confirm-album-artist" id="rem-album-artist"></div>
       </div>
-      <p class="confirm-copy">
+      <p class="confirm-copy" data-i18n="removeModal.copy">
         This only removes the album from the FLAC Verifier library index.
         Your audio files on disk will not be deleted.
       </p>
       <label class="confirm-delete-pdf" id="rem-album-pdf-wrap" hidden>
         <input type="checkbox" id="chk-rem-album-pdf">
         <span class="confirm-delete-pdf-text">
-          <span class="confirm-delete-pdf-title" id="rem-album-pdf-label">Also delete generated PDF report from disk</span>
+          <span class="confirm-delete-pdf-title" id="rem-album-pdf-label" data-i18n="removeModal.pdfSingle">Also delete generated PDF report from disk</span>
           <span class="confirm-delete-pdf-sub" id="rem-album-pdf-sub"></span>
         </span>
       </label>
       <div class="confirm-root-note" id="rem-album-root-note" hidden></div>
     </div>
     <div class="modal-footer">
-      <button class="btn-secondary" id="btn-cancel-remove-album">Cancel</button>
-      <button class="btn-danger" id="btn-confirm-remove-album">Remove from library</button>
+      <button class="btn-secondary" id="btn-cancel-remove-album" data-i18n="removeModal.cancel">Cancel</button>
+      <button class="btn-danger" id="btn-confirm-remove-album" data-i18n="removeModal.confirmSingle">Remove from library</button>
     </div>
   </div>
 </div>
@@ -585,27 +597,27 @@
   <div class="cmd-box report-box">
     <div class="settings-head">
       <div style="min-width:0">
-        <span id="rep-modal-title">Report Verdict Issue</span>
+        <span id="rep-modal-title" data-i18n="report.titleTrack">Report Verdict Issue</span>
         <div class="rep-modal-sub" id="rep-modal-sub"></div>
       </div>
-      <button class="icon-btn" id="btn-close-report-verdict" title="Close (Esc)">
+      <button class="icon-btn" id="btn-close-report-verdict" title="Close (Esc)" data-i18n-title="settings.closeTitle">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
     <div class="settings-body">
       <div class="report-privacy-pill">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        <span>Sanitized forensic telemetry only: no audio files or local drive paths included.</span>
+        <span data-i18n="report.privacy">Sanitized forensic telemetry only: no audio files or local drive paths included.</span>
       </div>
 
       <div class="report-steps">
         <div class="report-step">
           <span class="report-step-num">1</span>
           <div class="report-step-body">
-            <div class="report-step-title" id="rep-step1-title">Copy Track Diagnostic JSON</div>
+            <div class="report-step-title" id="rep-step1-title" data-i18n="report.step1TrackTitle">Copy Track Diagnostic JSON</div>
             <div class="report-step-desc" id="rep-step1-desc">Copy sanitized forensic metrics for this track.</div>
             <div class="report-step-actions">
-              <button type="button" class="btn-secondary" id="btn-rep-step1-action">Copy Diagnostic JSON</button>
+              <button type="button" class="btn-secondary" id="btn-rep-step1-action" data-i18n="report.step1TrackBtn">Copy Diagnostic JSON</button>
               <span class="report-step-status" id="rep-step1-status" hidden></span>
             </div>
           </div>
@@ -614,24 +626,24 @@
         <div class="report-step">
           <span class="report-step-num">2</span>
           <div class="report-step-body">
-            <div class="report-step-title">Optional: attach visual context</div>
-            <div class="report-step-desc">Attaching the generated PDF report or a screenshot of the spectrogram helps verify visual roll-offs and spectral shelves alongside the JSON metrics. Never upload copyrighted .flac files.</div>
+            <div class="report-step-title" data-i18n="report.step2Title">Optional: attach visual context</div>
+            <div class="report-step-desc" data-i18n="report.step2Desc">Attaching the generated PDF report or a screenshot of the spectrogram helps verify visual roll-offs and spectral shelves alongside the JSON metrics. Never upload copyrighted .flac files.</div>
           </div>
         </div>
 
         <div class="report-step">
           <span class="report-step-num">3</span>
           <div class="report-step-body">
-            <div class="report-step-title">Submit on GitHub Issue Form</div>
+            <div class="report-step-title" data-i18n="report.step3Title">Submit on GitHub Issue Form</div>
             <div class="report-step-desc" id="rep-step3-desc">Opens the pre-filled GitHub verdict report form in your browser.</div>
             <div class="report-step-actions" id="rep-online-actions">
-              <button type="button" class="btn-primary" id="btn-rep-open-github">Open GitHub Issue Form</button>
+              <button type="button" class="btn-primary" id="btn-rep-open-github" data-i18n="report.openGithub">Open GitHub Issue Form</button>
             </div>
             <div class="report-offline-box" id="rep-offline-box" hidden>
-              <div class="report-offline-label">Offline mode is enabled. Copy this pre-filled URL to open it manually when online:</div>
+              <div class="report-offline-label" data-i18n="report.offlineLabel">Offline mode is enabled. Copy this pre-filled URL to open it manually when online:</div>
               <div class="report-url-row">
                 <input type="text" class="text-input report-url-input" id="rep-offline-url" readonly>
-                <button type="button" class="btn-secondary" id="btn-rep-copy-url">Copy URL</button>
+                <button type="button" class="btn-secondary" id="btn-rep-copy-url" data-i18n="report.copyUrl">Copy URL</button>
               </div>
             </div>
           </div>
@@ -639,12 +651,12 @@
       </div>
 
       <div class="report-private-foot">
-        <span>No GitHub account or prefer private reporting? Email your diagnostic JSON to <strong id="rep-private-email">flac-verifier@pm.me</strong>.</span>
-        <button type="button" class="btn-ghost" id="btn-rep-copy-email">Copy email</button>
+        <span><span data-i18n="report.privatePrefix">No GitHub account or prefer private reporting? Email your diagnostic JSON to</span> <strong id="rep-private-email">flac-verifier@pm.me</strong>.</span>
+        <button type="button" class="btn-ghost" id="btn-rep-copy-email" data-i18n="report.copyEmail">Copy email</button>
       </div>
     </div>
     <div class="modal-footer">
-      <button type="button" class="btn-secondary" id="btn-rep-done">Done</button>
+      <button type="button" class="btn-secondary" id="btn-rep-done" data-i18n="report.done">Done</button>
     </div>
   </div>
 </div>

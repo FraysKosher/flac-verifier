@@ -186,6 +186,7 @@ html, body {
   text-rendering: optimizeLegibility;
   overflow: hidden;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 button, input, select {
@@ -1018,6 +1019,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   margin: -6px;
   cursor: pointer;
   user-select: none;
+  -webkit-user-select: none;
   transition: background 140ms var(--ease-out);
 }
 .album-card:hover,
@@ -2067,6 +2069,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   color: var(--text-secondary);
   line-height: 1.45;
   user-select: text;
+  -webkit-user-select: text;
 }
 .ev-dot {
   width: 6px;
@@ -2970,6 +2973,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   background: var(--bg-elevated);
   cursor: pointer;
   user-select: none;
+  -webkit-user-select: none;
 }
 .confirm-delete-pdf[hidden] { display: none !important; }
 .confirm-delete-pdf input[type="checkbox"] {
@@ -3011,4 +3015,30 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   text-transform: uppercase;
   color: var(--text-tertiary);
   border-bottom: 1px solid var(--border-hairline);
+}
+
+/* ==========================================================================
+   SELECTION RULES (R1: WebKitGTK / WKWebView Shift+Click & copy hygiene)
+   ========================================================================== */
+.track-table,
+.track-row,
+.track-row td,
+.albums-grid,
+.album-card,
+.albums-list-table,
+.album-list-row,
+.album-list-row td,
+.live-batch-box .recent-row,
+.recent-list,
+.recent-row,
+.confirm-delete-pdf {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+input,
+textarea,
+.modal-backdrop .cmd-box .folder-path-pill {
+  user-select: text;
+  -webkit-user-select: text;
 }

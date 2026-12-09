@@ -2359,16 +2359,21 @@ mod tests {
     fn tauri_context_embeds_ui_v3_and_icons_cleanly() {
         let ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
         assert_eq!(ctx.config().identifier, "com.flacverifier.desktop");
-        let idx = ctx
-            .assets()
-            .get(&"index.html".into())
-            .expect("index.html must be embedded in Tauri context");
-        assert!(!idx.is_empty(), "index.html asset must not be empty");
-        let bridge = ctx
-            .assets()
-            .get(&"tauri-bridge.js".into())
-            .expect("tauri-bridge.js must be embedded in Tauri context");
-        assert!(!bridge.is_empty(), "tauri-bridge.js asset must not be empty");
+        for asset_name in [
+            "index.html",
+            "styles.css",
+            "app.js",
+            "i18n.js",
+            "covers.js",
+            "spectrogram.js",
+            "tauri-bridge.js",
+        ] {
+            let bytes = ctx
+                .assets()
+                .get(&asset_name.into())
+                .unwrap_or_else(|| panic!("{asset_name} must be embedded in Tauri context"));
+            assert!(!bytes.is_empty(), "{asset_name} asset must not be empty");
+        }
         assert_eq!(ctx.config().app.windows.len(), 1);
     }
 

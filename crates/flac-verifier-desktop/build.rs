@@ -12,5 +12,6 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
+    println!("cargo:rerun-if-changed=ui_v3");
     tauri_build::build();
 }
