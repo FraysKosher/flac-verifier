@@ -118,7 +118,20 @@ function createMinimalDomFromHtml(html) {
     get textContent() {
       if (this.children.length === 0) {
         if (this._text) return this._text;
-        return this._html ? this._html.replace(/<[^>]+>/g, '') : '';
+        if (!this._html) return '';
+        let out = '';
+        let inTag = false;
+        for (let i = 0; i < this._html.length; i += 1) {
+          const ch = this._html[i];
+          if (ch === '<') {
+            inTag = true;
+          } else if (ch === '>') {
+            inTag = false;
+          } else if (!inTag) {
+            out += ch;
+          }
+        }
+        return out;
       }
       return this.children
         .map((c) => (typeof c === 'string' ? c : c.textContent))

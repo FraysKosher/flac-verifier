@@ -88,13 +88,15 @@ function createDesktopDom(html) {
     }
   }
 
+  const HTML_ENTITIES = {
+    amp: '&',
+    lt: '<',
+    gt: '>',
+    quot: '"',
+    '#39': "'",
+  };
   function decodeEntities(s) {
-    return String(s)
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'");
+    return String(s).replace(/&(amp|lt|gt|quot|#39);/g, (_, k) => HTML_ENTITIES[k]);
   }
 
   function matchesSimple(el, part) {
