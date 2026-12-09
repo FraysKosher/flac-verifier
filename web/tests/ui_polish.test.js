@@ -42,9 +42,10 @@ function extractElementOuterHtmlById(html, id) {
   throw new Error(`Could not locate closing tag for #${id}`);
 }
 
-test('web/sw.js bumps BRAND_REV to v7', () => {
+test('web/sw.js bumps BRAND_REV to v8 and includes ./i18n.js in SHELL_ASSETS', () => {
   const sw = readText(path.join(webDir, 'sw.js'));
-  assert.match(sw, /const BRAND_REV = 'v7';/);
+  assert.match(sw, /const BRAND_REV = 'v8';/);
+  assert.equal(sw.includes("'./i18n.js'"), true, 'web/sw.js must pre-cache ./i18n.js');
 });
 
 test('web/index.html places #try-demo inside #dropzone with zero U+2014 em dashes', () => {
@@ -79,8 +80,8 @@ test('web/app.js renders Verdict Hero Card and Spectrogram before Forensic Evide
 
   const heroIdx = body.indexOf("hero.className = 'verdict-card'");
   const specIdx = body.indexOf("specSection.className = 'spec-section'");
-  const evidenceIdx = body.indexOf("evTitle.textContent = 'Forensic Evidence'");
-  const telemetryIdx = body.indexOf("telTitle.textContent = 'Telemetry'");
+  const evidenceIdx = body.indexOf("evTitle.textContent = t(state.lang, 'inspector.evidence')");
+  const telemetryIdx = body.indexOf("telTitle.textContent = t(state.lang, 'inspector.telemetry')");
   const caveatIdx = body.indexOf("caveat.className = 'axis-callout'");
 
   assert.ok(heroIdx > 0, 'Verdict Hero Card missing in renderInspector()');
@@ -96,6 +97,7 @@ test('web/style.css has zero U+2014 and desktop ui_v3 includes trackSelectMode U
 
   const uiHtml = readText(path.join(uiV3Dir, 'index.html'));
   const uiAppJs = readText(path.join(uiV3Dir, 'app.js'));
+  const uiI18nJs = readText(path.join(uiV3Dir, 'i18n.js'));
   const uiCss = readText(path.join(uiV3Dir, 'styles.css'));
 
   const tracksSelectBar = extractElementOuterHtmlById(uiHtml, 'tracks-select-bar');
@@ -110,9 +112,9 @@ test('web/style.css has zero U+2014 and desktop ui_v3 includes trackSelectMode U
     'ui_v3/index.html #tracks-select-bar must contain zero U+2014 em dashes',
   );
   assert.equal(
-    uiAppJs.includes('Select multiple tracks'),
+    uiI18nJs.includes('Select multiple tracks') && uiAppJs.includes('ctx.selectMultipleTracks'),
     true,
-    'ui_v3/app.js must include "Select multiple tracks"',
+    'ui_v3/i18n.js must include "Select multiple tracks" and ui_v3/app.js must reference ctx.selectMultipleTracks',
   );
   assert.equal(
     uiAppJs.includes('trackSelectMode'),

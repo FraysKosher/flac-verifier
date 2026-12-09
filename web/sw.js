@@ -8,13 +8,34 @@
 // Bump BRAND_REV whenever static brand/CSS/icon assets (including favicon.svg)
 // change so returning visitors immediately evict older cached styles & icons.
 const WASM_REV = '__WASM_HASH__';
-const BRAND_REV = 'v7';
+const BRAND_REV = 'v8';
 const CACHE = `fv-wasm-${BRAND_REV}-${WASM_REV}`;
 const PREFIX = 'fv-wasm-';
 const LEGACY_PREFIX = 'fv-engine-';
+const SHELL_ASSETS = [
+  './',
+  './index.html',
+  './style.css',
+  './app.js',
+  './display.js',
+  './i18n.js',
+  './intake.js',
+  './scheduler.js',
+  './cache.js',
+  './flac_verifier_wasm.js',
+  './worker.js',
+];
 const inflight = new Map();
 
-self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('install', (event) => {
+  event.waitUntil((async () => {
+    try {
+      const cache = await caches.open(CACHE);
+      await cache.addAll(SHELL_ASSETS);
+    } catch { /* offline or partial pre-cache is non-fatal */ }
+    await self.skipWaiting();
+  })());
+});
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     for (const key of await caches.keys()) {
