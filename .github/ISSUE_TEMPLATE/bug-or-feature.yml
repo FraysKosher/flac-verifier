@@ -17,7 +17,7 @@ body:
     id: app_version
     attributes:
       label: App / CLI version
-      placeholder: "4.2.2"
+      placeholder: "4.2.3"
     validations:
       required: false
 

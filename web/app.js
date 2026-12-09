@@ -7,12 +7,15 @@ import {
   supportsWasmSimd128, SIMD_UNSUPPORTED_MESSAGE, loadFlacVerifierWasm,
 } from './flac_verifier_wasm.js';
 import {
-  FILTERS, isSilenceError, verdictDisplay, rowTone,
+  FILTERS, getFilters, isSilenceError, verdictDisplay, rowTone,
   scoreText, issueCountText, matchesFilter, fmtDepth, fmtRate,
   channelsText, ceilingText, cutoffText, lsbText, clippingText,
   coherenceText, inspectorEmptyState,
   integrityAxisLabel, originAxisLabel, integrityOriginCaveat,
 } from './display.js';
+import {
+  detectInitialLang, normalizeLang, persistLang, t, translateStatus, translateCoreMessage,
+} from './i18n.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -58,7 +61,7 @@ function renderSpectrogramCanvas(spec) {
   canvas.className = 'spec-canvas';
   canvas.width = w;
   canvas.height = h;
-  canvas.setAttribute('aria-label', 'Spectrogram');
+  canvas.setAttribute('aria-label', t(state.lang, 'inspector.spectrogramAria'));
   const ctx = canvas.getContext('2d');
   if (ctx && bytes.length >= w * h) {
     if (!cachedSpecImg || cachedSpecImg.width !== w || cachedSpecImg.height !== h) {
@@ -101,38 +104,71 @@ const DEMO_SAMPLES = [
   { url: 'samples/demo_mp3_320_transcode.flac', name: 'demo_mp3_320_transcode.flac' },
 ];
 
-const state = {
+export const state = {
   albums: [], dropName: 'Files', rows: new Map(), warnings: new Map(),
-  filter: 'all', selected: null, status: 'Idle', done: 0, total: 0, running: false,
-  isDemoRun: false,
+  filter: 'all', selected: null, statusKey: 'idle', status: 'Idle', done: 0, total: 0, running: false,
+  isDemoRun: false, lang: detectInitialLang(),
 };
 let scheduler = null;
 let cache = null;
+let startError = null;
+let activeReport = null;
 
-function setStatus(text) {
-  state.status = text;
+function normalizeStatusKey(raw) {
+  if (raw === 'loading' || raw === 'Loading engine…') return 'loading';
+  if (raw === 'analyzing' || raw === 'Analyzing') return 'analyzing';
+  if (raw === 'stopped' || raw === 'Stopped') return 'stopped';
+  return 'idle';
+}
+
+function isBusy() {
+  return state.statusKey === 'loading' || state.statusKey === 'analyzing';
+}
+
+export function setStatus(statusKey) {
+  const key = normalizeStatusKey(statusKey);
+  state.statusKey = key;
+  state.status = translateStatus(state.lang, key);
   const el = $('state');
-  el.textContent = text;
-  el.dataset.busy = (text === 'Loading engine…' || text === 'Analyzing') ? '1' : '0';
+  if (el) {
+    el.textContent = state.status;
+    el.dataset.busy = (key === 'loading' || key === 'analyzing') ? '1' : '0';
+  }
   renderControls();
 }
 function renderControls() {
-  const busy = state.status === 'Loading engine…' || state.status === 'Analyzing';
-  $('analyze').disabled = !SIMD_SUPPORTED || busy || !state.albums.length;
-  $('stop').disabled = !busy;
-  $('progress').textContent = state.total ? `${state.done} / ${state.total}` : '';
+  const busy = isBusy();
+  if ($('analyze')) $('analyze').disabled = !SIMD_SUPPORTED || busy || !state.albums.length;
+  if ($('stop')) $('stop').disabled = !busy;
+  if ($('progress')) $('progress').textContent = state.total ? `${state.done} / ${state.total}` : '';
 }
 
-function showError(text) {
-  const p = $('start-error'); p.textContent = text; p.hidden = !text || !$('results').hidden;
-  if (text && !$('results').hidden) state.warnings.set('!intake', text);
+function renderStartError() {
+  const p = $('start-error');
+  if (!p) return;
+  const text = startError
+    ? (startError.key ? t(state.lang, startError.key, startError.vars) : translateCoreMessage(state.lang, startError.raw))
+    : '';
+  p.textContent = text;
+  p.hidden = !text || ($('results') && !$('results').hidden);
+}
+
+function showError(text, key = null, vars = null) {
+  startError = text || key ? (key ? { key, vars } : { raw: text }) : null;
+  renderStartError();
+  const hasErr = Boolean(startError);
+  if (hasErr && $('results') && !$('results').hidden) state.warnings.set('!intake', startError);
   else state.warnings.delete('!intake');
   renderWarnings();
 }
 
+function showErrorKey(key, vars = null) {
+  showError(t(state.lang, key, vars), key, vars);
+}
+
 function loadEntries(entries, dropName, opts = {}) {
   const albums = buildAlbums(entries, dropName);
-  if (!albums.length) { showError('No FLAC files found. Choose a folder or .flac files.'); return; }
+  if (!albums.length) { showErrorKey('error.noFlacFiles'); return; }
   showError('');
   state.isDemoRun = Boolean(opts.isDemo);
   if (!state.isDemoRun && $('demo-callout')) $('demo-callout').hidden = true;
@@ -149,7 +185,7 @@ function rootName(entries) {
 // Register the cache worker; resolves once it controls the page (or gives up),
 // so engine workers start behind it.
 const swControlled = (async () => {
-  if (!('serviceWorker' in navigator)) return;
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
   const control = (async () => {
     await navigator.serviceWorker.register('./sw.js', { type: 'module' });
     await navigator.serviceWorker.ready;
@@ -164,17 +200,31 @@ const swControlled = (async () => {
     .catch(() => {}); // caching is optional
 })();
 
+function updateWorkersLabels(lang = state.lang) {
+  const sel = $('workers');
+  if (!sel || !sel.options) return;
+  for (const opt of sel.options) {
+    const n = Number(opt.value);
+    if (n > 0) {
+      opt.textContent = t(lang, n === 1 ? 'rail.workerOne' : 'rail.workerMany', { n });
+    }
+  }
+}
+
 function setupWorkers() {
   const sel = $('workers');
-  const hw = navigator.hardwareConcurrency || 2;
-  for (const n of [1, 2, 3, 4, 6, 8]) sel.add(new Option(String(n), String(n)));
+  if (!sel) return;
+  const hw = (typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : 2) || 2;
+  for (const n of [1, 2, 3, 4, 6, 8]) {
+    sel.add(new Option(t(state.lang, n === 1 ? 'rail.workerOne' : 'rail.workerMany', { n }), String(n)));
+  }
   sel.value = hw <= 2 ? '1' : hw <= 3 ? '2' : hw <= 4 ? '3' : '4';
 }
 
 async function analyze() {
   if (!state.albums.length) return;
   if (!SIMD_SUPPORTED) {
-    showError(SIMD_UNSUPPORTED_MESSAGE);
+    showErrorKey('error.simdUnsupported');
     return;
   }
   await swControlled;
@@ -184,26 +234,28 @@ async function analyze() {
   state.done = 0; state.total = 0;
   rowsDirty = true;
   orderedRows = [];
-  $('start').hidden = true; $('results').hidden = false; $('inspector').hidden = true;
+  if ($('start')) $('start').hidden = true;
+  if ($('results')) $('results').hidden = false;
+  if ($('inspector')) $('inspector').hidden = true;
   if ($('demo-callout')) $('demo-callout').hidden = true;
-  setStatus('Loading engine…');
+  setStatus('loading');
   const mode = 'full';
   const seconds = 0;
   scheduler = createScheduler({
     workerFactory: () => new Worker(new URL('./worker.js', import.meta.url), { type: 'module' }),
-    poolSize: Number($('workers').value) || 2,
+    poolSize: Number($('workers')?.value) || 2,
     cache,
     onEvent: handleEvent,
     base: '.',
   });
   flushRenderTable();
-  scheduler.run(state.albums, { mode, seconds, ignoreCache: $('ignore-cache').checked });
+  scheduler.run(state.albums, { mode, seconds, ignoreCache: Boolean($('ignore-cache')?.checked) });
 }
 
 function handleEvent(ev) {
-  if (ev.type === 'start') { state.total = ev.total; setStatus('Loading engine…'); }
+  if (ev.type === 'start') { state.total = ev.total; setStatus('loading'); }
   else if (ev.type === 'track') {
-    if (state.status === 'Loading engine…') setStatus('Analyzing');
+    if (state.statusKey === 'loading') setStatus('analyzing');
     state.done += 1;
     const old = state.rows.get(ev.relPath);
     if (old?.url) URL.revokeObjectURL(old.url);
@@ -215,6 +267,7 @@ function handleEvent(ev) {
       _sortName: ev.result.archivo || ev.relPath.slice(ev.relPath.lastIndexOf('/') + 1),
       _tr: null,
       _trMulti: null,
+      _trLang: null,
     };
     state.rows.set(ev.relPath, row);
     rowsDirty = true;
@@ -222,10 +275,10 @@ function handleEvent(ev) {
     scheduleRenderControls();
     if (state.selected === ev.relPath) renderInspector();
   } else if (ev.type === 'album-warning') {
-    state.warnings.set(ev.album, ev.message); renderWarnings();
+    state.warnings.set(ev.album, { raw: ev.message }); renderWarnings();
   } else if (ev.type === 'done') {
     flushRenderTable();
-    setStatus('Idle');
+    setStatus('idle');
     if (state.isDemoRun) {
       if ($('demo-callout')) $('demo-callout').hidden = false;
       if (!state.selected) {
@@ -238,21 +291,26 @@ function handleEvent(ev) {
   } else if (ev.type === 'fatal') {
     scheduler.stop();
     flushRenderTable();
-    setStatus('Idle');
+    setStatus('idle');
     showFatal(ev.message);
   }
 }
 
 function showFatal(message) {
-  state.warnings.set('', message); renderWarnings();
+  state.warnings.set('', { raw: message }); renderWarnings();
 }
 
-function renderWarnings() {
-  const box = $('warnings'); box.replaceChildren();
-  for (const [album, message] of state.warnings) {
+export function renderWarnings() {
+  const box = $('warnings');
+  if (!box) return;
+  box.replaceChildren();
+  for (const [album, entry] of state.warnings) {
     const p = document.createElement('p');
     p.className = 'error';
-    p.textContent = album && !album.startsWith('!') ? `${album}: ${message}` : message;
+    const text = entry && typeof entry === 'object'
+      ? (entry.key ? t(state.lang, entry.key, entry.vars) : translateCoreMessage(state.lang, entry.raw))
+      : translateCoreMessage(state.lang, String(entry ?? ''));
+    p.textContent = album && !album.startsWith('!') ? `${album}: ${text}` : text;
     box.append(p);
   }
 }
@@ -277,7 +335,7 @@ let tableFrameId = null;
 let controlsFrameId = null;
 let rowsDirty = true;
 let orderedRows = [];
-let lastHeadMulti = null;
+let lastHeadKey = null;
 let filterBtns = null;
 
 function scheduleRenderControls() {
@@ -322,8 +380,9 @@ function chip(tone, text) {
   s.className = `chip tone-${tone}`; s.textContent = text; return s;
 }
 
-function renderFilters() {
+export function renderFilters() {
   const bar = $('filters');
+  if (!bar) return;
   const counts = [0, 0, 0, 0];
   for (const r of state.rows.values()) {
     const e = r.result;
@@ -332,17 +391,19 @@ function renderFilters() {
     if (matchesFilter(e, 'suspicious')) counts[2] += 1;
     if (matchesFilter(e, 'errors')) counts[3] += 1;
   }
-  if (!filterBtns || bar.children.length !== FILTERS.length) {
+  const localizedFilters = getFilters(state.lang);
+  if (!filterBtns || bar.children.length !== localizedFilters.length) {
     bar.replaceChildren();
-    filterBtns = FILTERS.map(([key, title, tone], idx) => {
+    filterBtns = localizedFilters.map(([key, , tone], idx) => {
       const b = document.createElement('button');
       b.onclick = () => { state.filter = key; flushRenderTable(); };
       bar.append(b);
-      return { b, key, title, tone, idx };
+      return { b, key, tone, idx };
     });
   }
   for (const item of filterBtns) {
-    const { b, key, title, tone, idx } = item;
+    const { b, key, tone, idx } = item;
+    const title = localizedFilters[idx][1];
     b.textContent = `${title} (${counts[idx]})`;
     b.className = key === state.filter
       ? `active ${tone === 'accent' ? 'primary' : `tone-${tone}`}`
@@ -350,21 +411,31 @@ function renderFilters() {
   }
 }
 
-function renderHead(multi) {
-  if (lastHeadMulti === multi) return;
-  lastHeadMulti = multi;
+export function renderHead(multi) {
+  const lang = state.lang;
+  const headKey = `${multi ? 1 : 0}:${lang}`;
+  if (lastHeadKey === headKey) return;
+  lastHeadKey = headKey;
   const head = $('head');
+  if (!head) return;
   head.replaceChildren();
-  const cols = [...(multi ? ['Album'] : []), 'Track', 'Verdict', 'Score', 'Issues'];
+  const cols = [
+    ...(multi ? [{ label: t(lang, 'table.album'), num: false }] : []),
+    { label: t(lang, 'table.track'), num: false },
+    { label: t(lang, 'table.verdict'), num: false },
+    { label: t(lang, 'table.score'), num: true },
+    { label: t(lang, 'table.issues'), num: true },
+  ];
   for (const c of cols) {
-    const th = document.createElement('th'); th.textContent = c;
-    if (c === 'Score' || c === 'Issues') th.className = 'num';
+    const th = document.createElement('th'); th.textContent = c.label;
+    if (c.num) th.className = 'num';
     head.append(th);
   }
 }
 
 function getRowElement(r, multi) {
-  if (r._tr && r._trMulti === multi) {
+  const lang = state.lang;
+  if (r._tr && r._trMulti === multi && r._trLang === lang) {
     const wantCls = r.relPath === state.selected ? 'selected' : '';
     if (r._tr.className !== wantCls) r._tr.className = wantCls;
     return r._tr;
@@ -378,17 +449,18 @@ function getRowElement(r, multi) {
   };
   if (multi) cell(r.album.split('/').pop());
   cell(rowFile(r));
-  const vd = verdictDisplay(e);
+  const vd = verdictDisplay(e, lang);
   cell(chip(vd.tone, vd.label));
-  cell(scoreText(e), 'num');
-  cell(issueCountText(e), 'num');
+  cell(scoreText(e, lang), 'num');
+  cell(issueCountText(e, lang), 'num');
   tr.onclick = () => selectRow(r.relPath);
   r._tr = tr;
   r._trMulti = multi;
+  r._trLang = lang;
   return tr;
 }
 
-function renderTable() {
+export function renderTable() {
   renderFilters();
   const multi = multiAlbum();
   renderHead(multi);
@@ -399,19 +471,21 @@ function renderTable() {
     rowsDirty = false;
   }
   const body = $('rows');
-  const hasFrag = typeof document.createDocumentFragment === 'function';
-  const frag = hasFrag ? document.createDocumentFragment() : [];
-  let shown = 0;
-  for (const r of orderedRows) {
-    if (!matchesFilter(r.result, state.filter)) continue;
-    shown += 1;
-    const tr = getRowElement(r, multi);
-    if (hasFrag) frag.append(tr);
-    else frag.push(tr);
+  if (body) {
+    const hasFrag = typeof document.createDocumentFragment === 'function';
+    const frag = hasFrag ? document.createDocumentFragment() : [];
+    let shown = 0;
+    for (const r of orderedRows) {
+      if (!matchesFilter(r.result, state.filter)) continue;
+      shown += 1;
+      const tr = getRowElement(r, multi);
+      if (hasFrag) frag.append(tr);
+      else frag.push(tr);
+    }
+    if (hasFrag) body.replaceChildren(frag);
+    else body.replaceChildren(...frag);
+    if ($('empty')) $('empty').hidden = shown > 0;
   }
-  if (hasFrag) body.replaceChildren(frag);
-  else body.replaceChildren(...frag);
-  $('empty').hidden = shown > 0;
   const hasRows = state.rows.size > 0;
   if ($('save-album-diag')) $('save-album-diag').disabled = !hasRows;
   if ($('report-album-issue')) $('report-album-issue').disabled = !hasRows;
@@ -487,7 +561,7 @@ async function buildWebDiagnostic(scope, row = null) {
   const albumTitle = (targetAlbum ? targetAlbum.split('/').pop() : '') || state.rootName || '';
   return engine.buildDiagnosticJson({
     scope,
-    app_version: '4.2.2',
+    app_version: '4.2.3',
     platform: 'Web (WASM SIMD128)',
     album_title: albumTitle,
     include_folder_names: true,
@@ -496,84 +570,117 @@ async function buildWebDiagnostic(scope, row = null) {
   });
 }
 
-function closeWebReportModal() {
+export function closeWebReportModal() {
   if ($('report-modal')) $('report-modal').hidden = true;
+  activeReport = null;
 }
 
-async function openWebReportModal(scope, row = null) {
-  try {
-    const res = await buildWebDiagnostic(scope, row);
-    if (!res || res.error) {
-      showWebToast((res && res.error) || 'Could not build diagnostic JSON');
-      return;
-    }
-    const isAlbum = scope === 'album';
-    $('rep-title').textContent = isAlbum ? 'Report Album Issue' : 'Report Verdict Issue';
+function renderReportModalContent() {
+  if (!activeReport) return;
+  const lang = state.lang;
+  const { scope, row, res, step1State } = activeReport;
+  const isAlbum = scope === 'album';
+  if ($('rep-title')) $('rep-title').textContent = t(lang, isAlbum ? 'modal.titleAlbum' : 'modal.titleTrack');
+  if ($('rep-sub')) {
     $('rep-sub').textContent = isAlbum
       ? res.suggested_filename
       : (row ? rowFile(row) : res.suggested_filename);
+  }
 
-    const statusEl = $('rep-step1-status');
-    statusEl.hidden = true;
-    statusEl.textContent = '';
+  const statusEl = $('rep-step1-status');
+  if (statusEl) {
+    if (step1State === 'downloaded') {
+      statusEl.textContent = t(lang, 'modal.statusDownloaded', { filename: res.suggested_filename });
+      statusEl.hidden = false;
+    } else if (step1State === 'copied') {
+      statusEl.textContent = t(lang, 'modal.statusCopied');
+      statusEl.hidden = false;
+    } else {
+      statusEl.hidden = true;
+      statusEl.textContent = '';
+    }
+  }
 
-    if (isAlbum) {
-      $('rep-step1-title').textContent = 'Save Album Diagnostic JSON';
-      $('rep-step1-desc').textContent = `Download "${res.suggested_filename}" and drag and drop it directly into the GitHub issue.`;
-      $('rep-step1-btn').textContent = 'Save Album Diagnostic JSON';
+  if (isAlbum) {
+    if ($('rep-step1-title')) $('rep-step1-title').textContent = t(lang, 'modal.step1TitleAlbum');
+    if ($('rep-step1-desc')) $('rep-step1-desc').textContent = t(lang, 'modal.step1DescAlbum', { filename: res.suggested_filename });
+    if ($('rep-step1-btn')) {
+      $('rep-step1-btn').textContent = t(lang, 'modal.step1BtnAlbum');
       $('rep-step1-btn').onclick = () => {
         downloadJsonFile(res.suggested_filename, res.json_pretty);
-        statusEl.textContent = `Downloaded ${res.suggested_filename}`;
-        statusEl.hidden = false;
-        showWebToast(`Downloaded ${res.suggested_filename}`);
+        activeReport.step1State = 'downloaded';
+        if (statusEl) {
+          statusEl.textContent = t(state.lang, 'modal.statusDownloaded', { filename: res.suggested_filename });
+          statusEl.hidden = false;
+        }
+        showWebToast(t(state.lang, 'toast.downloaded', { filename: res.suggested_filename }));
       };
-    } else {
-      $('rep-step1-title').textContent = 'Copy Track Diagnostic JSON';
-      $('rep-step1-desc').textContent = res.json_prefilled
-        ? 'The GitHub form will auto-fill this track JSON. You can also copy it now as a backup.'
-        : 'This track JSON exceeds the URL prefill cap. Copy it now so you can paste it into the GitHub form.';
-      $('rep-step1-btn').textContent = 'Copy Diagnostic JSON';
+    }
+  } else {
+    if ($('rep-step1-title')) $('rep-step1-title').textContent = t(lang, 'modal.step1TitleTrack');
+    if ($('rep-step1-desc')) {
+      $('rep-step1-desc').textContent = t(
+        lang,
+        res.json_prefilled ? 'modal.step1DescPrefilled' : 'modal.step1DescCap',
+      );
+    }
+    if ($('rep-step1-btn')) {
+      $('rep-step1-btn').textContent = t(lang, 'modal.step1BtnTrack');
       $('rep-step1-btn').onclick = async () => {
         const ok = await copyWebText(res.json_pretty);
         if (ok) {
-          statusEl.textContent = 'Copied to clipboard';
-          statusEl.hidden = false;
-          showWebToast('Copied sanitized Track Diagnostic JSON');
+          activeReport.step1State = 'copied';
+          if (statusEl) {
+            statusEl.textContent = t(state.lang, 'modal.statusCopied');
+            statusEl.hidden = false;
+          }
+          showWebToast(t(state.lang, 'toast.copiedTrackDiag'));
         }
       };
     }
+  }
 
+  if ($('rep-step3-desc')) {
     $('rep-step3-desc').textContent = isAlbum
-      ? `Opens the pre-filled GitHub Issue Form. Drag and drop "${res.suggested_filename}" into the form.`
-      : (res.json_prefilled
-        ? 'Copies Track Diagnostic JSON to your clipboard as backup and opens the pre-filled GitHub Issue Form.'
-        : 'Copies Track Diagnostic JSON to your clipboard and opens the GitHub Issue Form so you can paste it.');
+      ? t(lang, 'modal.step3DescAlbum', { filename: res.suggested_filename })
+      : t(lang, res.json_prefilled ? 'modal.step3DescPrefilled' : 'modal.step3DescManual');
+  }
 
+  if ($('rep-open-github')) {
     $('rep-open-github').onclick = async () => {
       if (!isAlbum && res.json_pretty) {
         await copyWebText(res.json_pretty);
       }
       window.open(res.issue_url, '_blank', 'noopener,noreferrer');
-      showWebToast(
-        isAlbum
-          ? 'Opened GitHub Issue Form in a new tab'
-          : 'Diagnostic JSON copied and GitHub Issue Form opened',
-      );
+      showWebToast(t(state.lang, isAlbum ? 'toast.openedGithub' : 'toast.copiedAndOpenedGithub'));
     };
-
-    $('report-modal').hidden = false;
-  } catch (err) {
-    showWebToast(`Diagnostic export failed: ${err.message}`);
   }
 }
 
-function renderInspector() {
+export async function openWebReportModal(scope, row = null) {
+  try {
+    const res = await buildWebDiagnostic(scope, row);
+    if (!res || res.error) {
+      showWebToast((res && res.error) || t(state.lang, 'toast.buildDiagFailed'));
+      return;
+    }
+    activeReport = { scope, row, res, step1State: null };
+    renderReportModalContent();
+    if ($('report-modal')) $('report-modal').hidden = false;
+  } catch (err) {
+    showWebToast(t(state.lang, 'toast.diagExportFailed', { msg: err.message }));
+  }
+}
+
+export function renderInspector() {
   const panel = $('inspector');
+  if (!panel) return;
   const r = state.rows.get(state.selected);
   if (!r) { panel.hidden = true; return; }
+  const lang = state.lang;
   const e = r.result;
   panel.hidden = false; panel.replaceChildren();
-  const vd = verdictDisplay(e);
+  const vd = verdictDisplay(e, lang);
   const tone = vd.tone;
   const meta = e.meta || {};
   const md5State = String(e?.md5?.estado || '');
@@ -584,21 +691,21 @@ function renderInspector() {
 
   const axisKicker = document.createElement('div');
   axisKicker.className = 'axis-kicker';
-  axisKicker.textContent = 'Origin Analysis';
+  axisKicker.textContent = t(lang, 'inspector.originAxis');
 
   const head = document.createElement('div');
   head.className = 'head';
   head.append(chip(tone, vd.label));
   const score = document.createElement('span');
   score.className = 'score';
-  const rawScore = scoreText(e);
+  const rawScore = scoreText(e, lang);
   score.textContent = /^\d+$/.test(rawScore) ? rawScore : '-';
   head.append(score);
 
   const originSub = document.createElement('div');
   originSub.className = 'origin-sub';
   originSub.dataset.tone = tone;
-  originSub.textContent = originAxisLabel(e);
+  originSub.textContent = originAxisLabel(e, lang);
 
   const title = document.createElement('h2');
   title.className = 'track-filename';
@@ -618,22 +725,22 @@ function renderInspector() {
     cell.append(k, v);
     specsStrip.append(cell);
   };
-  addSpec('Depth', typeof meta.bits_per_sample === 'number' && meta.bits_per_sample ? fmtDepth(meta.bits_per_sample) : '-');
-  addSpec('Rate', typeof meta.sample_rate === 'number' && meta.sample_rate > 0 ? fmtRate(meta.sample_rate) : '-');
-  addSpec('Channels', typeof meta.canales === 'number' && meta.canales > 0 ? channelsText(meta) : '-');
-  addSpec('DR', typeof e.dr === 'number' ? String(e.dr) : '-');
+  addSpec(t(lang, 'inspector.depth'), typeof meta.bits_per_sample === 'number' && meta.bits_per_sample ? fmtDepth(meta.bits_per_sample, lang) : '-');
+  addSpec(t(lang, 'inspector.rate'), typeof meta.sample_rate === 'number' && meta.sample_rate > 0 ? fmtRate(meta.sample_rate, lang) : '-');
+  addSpec(t(lang, 'inspector.channels'), typeof meta.canales === 'number' && meta.canales > 0 ? channelsText(meta, lang) : '-');
+  addSpec(t(lang, 'inspector.dr'), typeof e.dr === 'number' ? String(e.dr) : '-');
 
   const integrityRow = document.createElement('div');
   integrityRow.className = 'integrity-row';
   const integrityK = document.createElement('span');
   integrityK.className = 'spec-k';
-  integrityK.textContent = 'Stream Integrity (MD5)';
+  integrityK.textContent = t(lang, 'inspector.streamIntegrity');
   const integrityVal = document.createElement('div');
   integrityVal.className = 'integrity-val';
   const integrityStatus = document.createElement('span');
   integrityStatus.className = 'integrity-status';
   integrityStatus.dataset.md5 = md5State;
-  integrityStatus.textContent = integrityAxisLabel(e);
+  integrityStatus.textContent = integrityAxisLabel(e, lang);
   integrityVal.append(integrityStatus);
   if (e?.md5?.calculado) {
     const hashSpan = document.createElement('span');
@@ -655,12 +762,12 @@ function renderInspector() {
     cap.className = 'spec-caption';
     const nyq = (r.spec.nyquistHz / 1000).toFixed(1);
     const dur = Number.isFinite(r.spec.durationS) ? `${r.spec.durationS.toFixed(1)} s` : '';
-    cap.innerHTML = `<span>0-${nyq} kHz · ${r.spec.minDb} to ${r.spec.maxDb} dBFS</span><span>${dur}</span>`;
+    cap.innerHTML = `<span>0-${nyq} kHz · ${r.spec.minDb} ${t(lang, 'inspector.dbTo')} ${r.spec.maxDb} dBFS</span><span>${dur}</span>`;
     specSection.append(cap);
   } else if (r.url) {
-    const img = document.createElement('img'); img.src = r.url; img.alt = 'Spectrogram'; specSection.append(img);
+    const img = document.createElement('img'); img.src = r.url; img.alt = t(lang, 'inspector.spectrogramAria'); specSection.append(img);
   } else {
-    const n = document.createElement('div'); n.className = 'none'; n.textContent = 'No spectrogram'; specSection.append(n);
+    const n = document.createElement('div'); n.className = 'none'; n.textContent = t(lang, 'inspector.noSpectrogram'); specSection.append(n);
   }
   panel.append(specSection);
 
@@ -669,22 +776,22 @@ function renderInspector() {
   evHead.className = 'insp-section-head';
   const evTitle = document.createElement('span');
   evTitle.className = 'insp-section-title';
-  evTitle.textContent = 'Forensic Evidence';
+  evTitle.textContent = t(state.lang, 'inspector.evidence');
   evHead.append(evTitle);
 
   const list = document.createElement('ul'); list.className = 'problems';
-  const items = e.error ? [[String(e.error), isSilenceError(e) ? 'unknown' : 'danger']] : [
-    ...(e.problemas || []).map((p) => [String(p), tone === 'bad' || tone === 'danger' ? 'bad' : 'warn']),
-    ...(e.notes || []).map((n) => [String(n), 'accent']),
+  const items = e.error ? [[translateCoreMessage(lang, String(e.error)), isSilenceError(e) ? 'unknown' : 'danger']] : [
+    ...(e.problemas || []).map((p) => [translateCoreMessage(lang, String(p)), tone === 'bad' || tone === 'danger' ? 'bad' : 'warn']),
+    ...(e.notes || []).map((n) => [translateCoreMessage(lang, String(n)), 'accent']),
   ];
   if (!items.length) {
-    const [emptyMsg, emptyDot] = inspectorEmptyState(e);
+    const [emptyMsg, emptyDot] = inspectorEmptyState(e, lang);
     const li = document.createElement('li'); li.textContent = emptyMsg;
     li.style.setProperty('--dot', `var(--${emptyDot})`); list.append(li);
   }
-  for (const [text, t] of items) {
+  for (const [text, dotTone] of items) {
     const li = document.createElement('li'); li.textContent = text;
-    li.style.setProperty('--dot', `var(--${t})`); list.append(li);
+    li.style.setProperty('--dot', `var(--${dotTone})`); list.append(li);
   }
   panel.append(evHead, list);
 
@@ -693,7 +800,7 @@ function renderInspector() {
   telHead.className = 'insp-section-head';
   const telTitle = document.createElement('span');
   telTitle.className = 'insp-section-title';
-  telTitle.textContent = 'Telemetry';
+  telTitle.textContent = t(state.lang, 'inspector.telemetry');
   telHead.append(telTitle);
 
   const dl = document.createElement('dl');
@@ -702,11 +809,11 @@ function renderInspector() {
     const dt = document.createElement('dt'); dt.textContent = k;
     const dd = document.createElement('dd'); dd.textContent = v; dl.append(dt, dd);
   };
-  add('Ceiling', ceilingText(e));
-  add('Cut-off', cutoffText(e));
-  add('LSB', lsbText(e));
-  add('Clipping', clippingText(e));
-  add('Coherence', coherenceText(e));
+  add(t(lang, 'telemetry.ceiling'), ceilingText(e, lang));
+  add(t(lang, 'telemetry.cutoff'), cutoffText(e, lang));
+  add(t(lang, 'telemetry.lsb'), lsbText(e, lang));
+  add(t(lang, 'telemetry.clipping'), clippingText(e, lang));
+  add(t(lang, 'telemetry.coherence'), coherenceText(e, lang));
   panel.append(telHead, dl);
 
   // 5. Concise 2-axis caveat note at the bottom
@@ -715,7 +822,7 @@ function renderInspector() {
   if (md5State === 'match' && (tone === 'bad' || tone === 'warn')) {
     caveat.classList.add('is-contrast');
   }
-  caveat.textContent = integrityOriginCaveat(e);
+  caveat.textContent = integrityOriginCaveat(e, lang);
   panel.append(caveat);
 
   // 6. Action buttons
@@ -723,19 +830,19 @@ function renderInspector() {
   actions.className = 'diag-actions';
   const btnCopy = document.createElement('button');
   btnCopy.type = 'button';
-  btnCopy.textContent = 'Copy Diagnostic JSON';
+  btnCopy.textContent = t(lang, 'inspector.copyDiag');
   btnCopy.onclick = async () => {
     try {
       const res = await buildWebDiagnostic('track', r);
       const ok = await copyWebText(res.json_pretty);
-      showWebToast(ok ? 'Copied sanitized Track Diagnostic JSON' : 'Could not copy Diagnostic JSON');
+      showWebToast(t(state.lang, ok ? 'toast.copiedTrackDiag' : 'toast.copyDiagFailed'));
     } catch (err) {
-      showWebToast(`Diagnostic JSON failed: ${err.message}`);
+      showWebToast(t(state.lang, 'toast.diagFailed', { msg: err.message }));
     }
   };
   const btnReport = document.createElement('button');
   btnReport.type = 'button';
-  btnReport.textContent = 'Report Verdict Issue...';
+  btnReport.textContent = t(lang, 'inspector.reportIssue');
   btnReport.onclick = () => openWebReportModal('track', r);
   actions.append(btnCopy, btnReport);
   panel.append(actions);
@@ -744,17 +851,15 @@ function renderInspector() {
 let demoLoading = false;
 async function runDemoComparison() {
   if (!SIMD_SUPPORTED) {
-    showError(SIMD_UNSUPPORTED_MESSAGE);
+    showErrorKey('error.simdUnsupported');
     return;
   }
-  const busy = state.status === 'Loading engine…' || state.status === 'Analyzing';
-  if (busy || demoLoading) return;
+  if (isBusy() || demoLoading) return;
   demoLoading = true;
   const demoBtn = $('try-demo');
-  const prevBtnText = demoBtn ? demoBtn.textContent : 'Try an example';
   if (demoBtn) {
     demoBtn.disabled = true;
-    demoBtn.textContent = 'Loading demo tracks...';
+    demoBtn.textContent = t(state.lang, 'drop.loadingDemo');
   }
   try {
     showError('');
@@ -771,12 +876,12 @@ async function runDemoComparison() {
     loadEntries(fetched, 'CC0 Demo Comparison', { isDemo: true });
   } catch (err) {
     state.isDemoRun = false;
-    showError(`Could not load the demo tracks (${err.message}). If you are offline, choose your own local FLAC files.`);
+    showErrorKey('error.demoLoadFailed', { msg: err.message });
   } finally {
     demoLoading = false;
     if (demoBtn) {
       demoBtn.disabled = false;
-      demoBtn.textContent = prevBtnText;
+      demoBtn.textContent = t(state.lang, 'drop.tryDemo');
     }
   }
 }
@@ -796,41 +901,101 @@ function resetToStart() {
   rowsDirty = true;
   orderedRows = [];
   if ($('demo-callout')) $('demo-callout').hidden = true;
-  $('results').hidden = true;
-  $('inspector').hidden = true;
-  $('start').hidden = false;
+  if ($('results')) $('results').hidden = true;
+  if ($('inspector')) $('inspector').hidden = true;
+  if ($('start')) $('start').hidden = false;
   showError('');
-  setStatus('Idle');
+  setStatus('idle');
+}
+
+function translateStaticDom(lang) {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+  for (const el of document.querySelectorAll('[data-i18n]')) {
+    el.textContent = t(lang, el.dataset.i18n);
+  }
+  for (const el of document.querySelectorAll('[data-i18n-html]')) {
+    el.innerHTML = t(lang, el.dataset.i18nHtml);
+  }
+  for (const el of document.querySelectorAll('[data-i18n-title]')) {
+    el.setAttribute('title', t(lang, el.dataset.i18nTitle));
+  }
+  for (const el of document.querySelectorAll('[data-i18n-aria]')) {
+    el.setAttribute('aria-label', t(lang, el.dataset.i18nAria));
+  }
+  if (demoLoading && $('try-demo')) {
+    $('try-demo').textContent = t(lang, 'drop.loadingDemo');
+  }
+}
+
+export function applyLanguage(lang, { persist = true } = {}) {
+  const next = normalizeLang(lang);
+  state.lang = next;
+  if (persist) persistLang(next);
+  if (typeof document !== 'undefined') {
+    if (document.documentElement) document.documentElement.lang = next;
+    document.title = t(next, 'doc.title');
+  }
+  const langSel = $('lang');
+  if (langSel && langSel.value !== next) langSel.value = next;
+  translateStaticDom(next);
+  updateWorkersLabels(next);
+  setStatus(state.statusKey);
+  renderStartError();
+  lastHeadKey = null;
+  for (const r of state.rows.values()) {
+    r._tr = null;
+    r._trMulti = null;
+    r._trLang = null;
+  }
+  renderTable();
+  renderWarnings();
+  if (state.selected && state.rows.has(state.selected)) {
+    renderInspector();
+  }
+  if ($('report-modal') && !$('report-modal').hidden && activeReport) {
+    renderReportModalContent();
+  }
+  return next;
 }
 
 function setTheme(theme) {
-  document.documentElement.dataset.theme = theme;
-  $('theme-icon').style.setProperty('--src', `url(icons/${theme === 'dark' ? 'sun' : 'moon'}.png)`);
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.dataset.theme = theme;
+  }
+  if ($('theme-icon')) {
+    $('theme-icon').style.setProperty('--src', `url(icons/${theme === 'dark' ? 'sun' : 'moon'}.png)`);
+  }
   try { localStorage.setItem('theme', theme); } catch { /* storage unavailable */ }
 }
 
 function wire() {
-  const host = location.hostname;
-  const repo = location.pathname.split('/').filter(Boolean)[0];
-  if (host.endsWith('.github.io') && repo) {
+  const host = globalThis.location?.hostname || '';
+  const pathname = globalThis.location?.pathname || '';
+  const repo = pathname.split('/').filter(Boolean)[0];
+  if (host.endsWith('.github.io') && repo && $('source')) {
     $('source').href = `https://github.com/${host.slice(0, -10)}/${repo}`;
   }
   let saved = 'dark';
   try { saved = localStorage.getItem('theme') || 'dark'; } catch { /* storage unavailable */ }
   setTheme(saved);
-  $('theme').onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
-  $('analyze').onclick = analyze;
-  $('stop').onclick = () => { scheduler?.stop(); flushRenderTable(); setStatus('Stopped'); };
-  $('browse-folder').onclick = () => $('folder-input').click();
-  $('browse-files').onclick = () => $('files-input').click();
+  if ($('theme')) {
+    $('theme').onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  }
+  if ($('lang')) {
+    $('lang').onchange = (ev) => applyLanguage(ev.target.value);
+  }
+  if ($('analyze')) $('analyze').onclick = analyze;
+  if ($('stop')) $('stop').onclick = () => { scheduler?.stop(); flushRenderTable(); setStatus('stopped'); };
+  if ($('browse-folder')) $('browse-folder').onclick = () => $('folder-input')?.click();
+  if ($('browse-files')) $('browse-files').onclick = () => $('files-input')?.click();
   if ($('save-album-diag')) {
     $('save-album-diag').onclick = async () => {
       try {
         const res = await buildWebDiagnostic('album');
         downloadJsonFile(res.suggested_filename, res.json_pretty);
-        showWebToast(`Downloaded ${res.suggested_filename}`);
+        showWebToast(t(state.lang, 'toast.downloaded', { filename: res.suggested_filename }));
       } catch (err) {
-        showWebToast(`Album Diagnostic export failed: ${err.message}`);
+        showWebToast(t(state.lang, 'toast.albumDiagFailed', { msg: err.message }));
       }
     };
   }
@@ -847,7 +1012,7 @@ function wire() {
   if ($('rep-copy-email')) {
     $('rep-copy-email').onclick = async () => {
       const ok = await copyWebText('flac-verifier@pm.me');
-      showWebToast(ok ? 'Copied flac-verifier@pm.me' : 'Could not copy email');
+      showWebToast(t(state.lang, ok ? 'toast.copiedEmail' : 'toast.copyEmailFailed'));
     };
   }
   document.addEventListener('keydown', (ev) => {
@@ -865,38 +1030,44 @@ function wire() {
       $('files-input')?.click();
     };
   }
-  $('dropzone').addEventListener('click', (ev) => {
-    const pick = ev.target.closest('[data-pick]')?.dataset.pick;
-    if (pick === 'files') { $('files-input').click(); return; }
-    if (pick === 'folder') { $('folder-input').click(); return; }
-    if (ev.target.closest('button, a, #try-demo, .drop-demo')) return;
-    $('folder-input').click();
-  });
-  $('dropzone').addEventListener('keydown', (ev) => {
-    if (ev.target.closest('button, a, #try-demo, .drop-demo')) return;
-    if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); $('folder-input').click(); }
-  });
+  if ($('dropzone')) {
+    $('dropzone').addEventListener('click', (ev) => {
+      const pick = ev.target.closest('[data-pick]')?.dataset.pick;
+      if (pick === 'files') { $('files-input')?.click(); return; }
+      if (pick === 'folder') { $('folder-input')?.click(); return; }
+      if (ev.target.closest('button, a, #try-demo, .drop-demo')) return;
+      $('folder-input')?.click();
+    });
+    $('dropzone').addEventListener('keydown', (ev) => {
+      if (ev.target.closest('button, a, #try-demo, .drop-demo')) return;
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); $('folder-input')?.click(); }
+    });
+  }
   const fromInput = (ev) => {
     const entries = entriesFromInput(ev.target.files);
     if (entries.length) loadEntries(entries, rootName(entries));
     ev.target.value = '';
   };
-  $('folder-input').onchange = fromInput; $('files-input').onchange = fromInput;
+  if ($('folder-input')) $('folder-input').onchange = fromInput;
+  if ($('files-input')) $('files-input').onchange = fromInput;
   const zone = document.body;
-  zone.addEventListener('dragover', (ev) => { ev.preventDefault(); $('dropzone').classList.add('over'); });
-  zone.addEventListener('dragleave', () => $('dropzone').classList.remove('over'));
-  zone.addEventListener('drop', async (ev) => {
-    ev.preventDefault(); $('dropzone').classList.remove('over');
-    try {
-      const entries = await entriesFromDrop(ev.dataTransfer.items);
-      loadEntries(entries, rootName(entries));
-    } catch (err) {
-      showError(`Could not read the dropped items: ${err.message}. Try Browse folder.`);
-    }
-  });
-  setupWorkers(); renderControls(); flushRenderTable();
+  if (zone) {
+    zone.addEventListener('dragover', (ev) => { ev.preventDefault(); $('dropzone')?.classList.add('over'); });
+    zone.addEventListener('dragleave', () => $('dropzone')?.classList.remove('over'));
+    zone.addEventListener('drop', async (ev) => {
+      ev.preventDefault(); $('dropzone')?.classList.remove('over');
+      try {
+        const entries = await entriesFromDrop(ev.dataTransfer.items);
+        loadEntries(entries, rootName(entries));
+      } catch (err) {
+        showErrorKey('error.dropReadFailed', { msg: err.message });
+      }
+    });
+  }
+  setupWorkers();
+  applyLanguage(detectInitialLang(), { persist: false });
   if (!SIMD_SUPPORTED) {
-    showError(SIMD_UNSUPPORTED_MESSAGE);
+    showErrorKey('error.simdUnsupported');
   }
 }
-wire();
+if (typeof document !== 'undefined') wire();

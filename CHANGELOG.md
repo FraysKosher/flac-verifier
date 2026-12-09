@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.2.3] - 2026-12-08
+
+### Added
+
+- **Client-Side `EN` / `ES` Localization (`crates/flac-verifier-desktop/ui_v3/`, `web/`, `settings.rs`):**
+  - Added full client-side English (default) and Spanish (`i18n`) dictionaries across Desktop Studio (`ui_v3/i18n.js`, 485 keys) and Web (`web/i18n.js`, 171 keys) with natural Spanish audio forensic terminology, covering navigation, verdicts/labels, tooltips, modals, `forensic_evidence()` lines, album coherence summaries, and interactive spectrogram overlay markers.
+  - Added language selectors in Desktop Settings (`#sel-settings-language`, persisted via `V3Settings.language` + `fv_lang`) and the Web topbar (`#lang`, persisted via `fv_lang` with `SecurityError` hardening), dynamically updating `<html lang>` and live re-rendering active views, tables, modals, and spectrograms without losing scan state or reloading.
+  - Added `cargo:rerun-if-changed=ui_v3` in `crates/flac-verifier-desktop/build.rs` and an embedded-asset verification test (`tauri_context_embeds_all_ui_v3_assets_including_i18n`) confirming `ui_v3/i18n.js` loads in the compiled binary; updated `web/sw.js` (`BRAND_REV = 'v8'`) to pre-cache `./i18n.js`.
+  - Preserved `crates/flac-verifier-core` (`ENGINE_VERSION = "17.6"`), forensic finding codes, PDF/PNG core reports, and public JSON/NDJSON protocol keys untouched.
+
+### Fixed
+
+- **WebKitGTK / WKWebView `Shift+Click` Native Blue Text Selection (`crates/flac-verifier-desktop/ui_v3/`, fixes #33):**
+  - Added `-webkit-user-select: none;` alongside `user-select: none;` on `html, body` and selectable track/album row and list elements in `ui_v3/styles.css` (preserving normal text selection in `input`, `textarea`, `.ev-item`, and modal path pills).
+  - Added `e.preventDefault()` on `Shift+mousedown` and `window.getSelection()?.removeAllRanges()` in `Shift+Click` range selection handlers across track tables, album grids, and album lists in `ui_v3/app.js`.
+- **Windows Silent Installer `/AUTORELAUNCH` Gating for WinGet (`installer/flac_verifier.iss`, `crates/flac-verifier-desktop/src/updater.rs`):**
+  - Gated silent `[Run]` GUI relaunch in `installer/flac_verifier.iss` behind `ShouldAutoRelaunch` (`/AUTORELAUNCH`) so unattended package-manager installs (such as `winget install --silent`) do not unexpectedly spawn the foreground GUI, while keeping `ie4uinit.exe -show` icon cache refresh intact in `CurStepChanged`.
+  - Updated `INNO_SILENT_UPDATE_ARGS` in `updater.rs` so the built-in 1-click auto-updater explicitly passes `/AUTORELAUNCH`, with alignment tests against `installer/flac_verifier.iss` and `.github/workflows/release.yml`.
+
 ## [4.2.2] - 2026-12-06
 
 ### Added

@@ -21,7 +21,20 @@ use serde_json::{json, Value};
 
 use crate::paths::is_portable_mode;
 
-pub const APP_VERSION: &str = "4.2.2";
+pub const APP_VERSION: &str = "4.2.3";
+
+/// Inno Setup CLI flags passed during a silent 1-click auto-update.
+/// `/AUTORELAUNCH` explicitly opts into relaunching `FLAC_Verifier.exe` after
+/// `/VERYSILENT` installation so unattended package managers (such as WinGet)
+/// do not spawn the foreground GUI unexpectedly.
+pub const INNO_SILENT_UPDATE_ARGS: &[&str] = &[
+    "/VERYSILENT",
+    "/SUPPRESSMSGBOXES",
+    "/NORESTART",
+    "/CLOSEAPPLICATIONS",
+    "/SP-",
+    "/AUTORELAUNCH",
+];
 
 /// Windows `CreateProcessW` flags for spawning the hidden `powershell.exe`
 /// updater wrapper (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`).
@@ -1115,8 +1128,12 @@ where
 /// Builds the detached Windows PowerShell launcher script that waits for `pid`,
 /// re-verifies SHA-256 via environment variables (zero path interpolation),
 /// deletes the staged file on mismatch, and executes the verified installer.
-#[cfg(any(windows, test))]
-fn build_powershell_launch_script(pid: u32) -> String {
+pub fn build_powershell_launch_script(pid: u32) -> String {
+    let ps_args = INNO_SILENT_UPDATE_ARGS
+        .iter()
+        .map(|arg| format!("'{arg}'"))
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
         "$ErrorActionPreference = 'Stop'; \
          Wait-Process -Id {pid} -Timeout 25 -ErrorAction SilentlyContinue; \
@@ -1130,7 +1147,7 @@ fn build_powershell_launch_script(pid: u32) -> String {
            finally {{ $sha.Dispose() }} }} \
          finally {{ $fs.Dispose() }}; \
          if ($got -ne $exp) {{ Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; exit 1 }}; \
-         Start-Process -FilePath $p -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/SP-')"
+         Start-Process -FilePath $p -ArgumentList @({ps_args})"
     )
 }
 
@@ -1154,13 +1171,7 @@ pub fn launch_installer(
     if installer_path.is_empty() || !inst_path.is_file() {
         return json!({ "ok": false, "error": "Verified installer executable not found" });
     }
-    let inno_args = [
-        "/VERYSILENT",
-        "/SUPPRESSMSGBOXES",
-        "/NORESTART",
-        "/CLOSEAPPLICATIONS",
-        "/SP-",
-    ];
+    let inno_args = INNO_SILENT_UPDATE_ARGS;
 
     #[cfg(windows)]
     {
@@ -1290,37 +1301,37 @@ mod tests {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(
             windows_installer_filename(APP_VERSION),
-            "FLAC_Verifier_Setup_4.2.2-win64.exe"
+            "FLAC_Verifier_Setup_4.2.3-win64.exe"
         );
         assert_eq!(
             windows_portable_filename(APP_VERSION),
-            "FLAC_Verifier_4.2.2-win64-portable.zip"
+            "FLAC_Verifier_4.2.3-win64-portable.zip"
         );
         assert_eq!(SHA256SUMS_FILENAME, "SHA256SUMS.txt");
 
         let valid_sha = "a".repeat(64);
-        let setup_name = windows_installer_filename("4.2.2");
-        let port_name = windows_portable_filename("4.2.2");
+        let setup_name = windows_installer_filename("4.2.3");
+        let port_name = windows_portable_filename("4.2.3");
         let raw = format!(
             r#"{{
-                "version": "4.2.2",
-                "release_url": "https://github.com/FraysKosher/flac-verifier/releases/tag/v4.2.2",
+                "version": "4.2.3",
+                "release_url": "https://github.com/FraysKosher/flac-verifier/releases/tag/v4.2.3",
                 "installer": {{
                     "filename": "{setup_name}",
-                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.2.2/{setup_name}",
+                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.2.3/{setup_name}",
                     "sha256": "{valid_sha}",
                     "size": 5608220
                 }},
                 "portable": {{
                     "filename": "{port_name}",
-                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.2.2/{port_name}",
+                    "url": "https://github.com/FraysKosher/flac-verifier/releases/download/v4.2.3/{port_name}",
                     "sha256": "{valid_sha}",
                     "size": 5375929
                 }}
             }}"#
         );
         let parsed = parse_manifest(raw.as_bytes()).expect("valid manifest");
-        assert_eq!(parsed["version"], "4.2.2");
+        assert_eq!(parsed["version"], "4.2.3");
         assert_eq!(parsed["installer"]["filename"], setup_name);
         assert_eq!(parsed["installer"]["sha256"], valid_sha);
         assert_eq!(parsed["portable"]["filename"], port_name);
@@ -1351,6 +1362,28 @@ mod tests {
         assert!(
             script.contains("Remove-Item -LiteralPath $p -Force"),
             "PowerShell wrapper must remove tampered installer on SHA mismatch: {script}"
+        );
+    }
+
+    #[test]
+    fn silent_update_args_and_powershell_script_pass_autorelaunch() {
+        assert_eq!(
+            INNO_SILENT_UPDATE_ARGS,
+            &[
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/CLOSEAPPLICATIONS",
+                "/SP-",
+                "/AUTORELAUNCH",
+            ]
+        );
+        let script = build_powershell_launch_script(4242);
+        assert!(
+            script.contains(
+                "Start-Process -FilePath $p -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/SP-','/AUTORELAUNCH')"
+            ),
+            "PowerShell launcher must pass /AUTORELAUNCH: {script}"
         );
     }
 }

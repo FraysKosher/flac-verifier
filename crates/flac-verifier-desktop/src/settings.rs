@@ -24,6 +24,17 @@ fn default_true() -> bool {
     true
 }
 
+fn default_language() -> String {
+    "en".to_string()
+}
+
+pub fn normalize_language(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "es" => "es".to_string(),
+        _ => "en".to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct V3Settings {
     pub theme: String,
@@ -42,6 +53,8 @@ pub struct V3Settings {
     pub report_include_drive_path: bool,
     #[serde(default = "default_true")]
     pub report_include_folder_names: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 impl Default for V3Settings {
@@ -61,6 +74,7 @@ impl Default for V3Settings {
             library_no_cache: false,
             report_include_drive_path: false,
             report_include_folder_names: true,
+            language: default_language(),
         }
     }
 }
@@ -128,6 +142,9 @@ impl V3Settings {
         if let Some(v) = obj.get("report_include_folder_names").and_then(|v| v.as_bool()) {
             self.report_include_folder_names = v;
         }
+        if let Some(v) = obj.get("language").and_then(|v| v.as_str()) {
+            self.language = normalize_language(v);
+        }
     }
 }
 
@@ -168,4 +185,78 @@ pub fn save_v3_settings(updates: &Value, data_dir: Option<&str>) -> V3Settings {
         }
     }
     current
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn default_language_is_en() {
+        let settings = V3Settings::default();
+        assert_eq!(settings.language, "en");
+    }
+
+    #[test]
+    fn normalize_language_handles_supported_and_unknown_values() {
+        assert_eq!(normalize_language("en"), "en");
+        assert_eq!(normalize_language("EN"), "en");
+        assert_eq!(normalize_language("  En "), "en");
+        assert_eq!(normalize_language("es"), "es");
+        assert_eq!(normalize_language("ES"), "es");
+        assert_eq!(normalize_language(" es\t"), "es");
+        assert_eq!(normalize_language("fr"), "en");
+        assert_eq!(normalize_language(""), "en");
+    }
+
+    #[test]
+    fn deserialize_without_language_defaults_to_en() {
+        let legacy_json = r#"{
+            "theme": "light",
+            "startup_view": "albums",
+            "workers": 4,
+            "pdf_dest_mode": "album",
+            "custom_pdf_dir": "",
+            "quick_drop_pdf": false,
+            "offline_mode": true,
+            "albums_view": "list",
+            "albums_sort": "title",
+            "albums_sort_desc": true,
+            "library_pdf": false,
+            "library_no_cache": false
+        }"#;
+
+        let settings: V3Settings =
+            serde_json::from_str(legacy_json).expect("legacy settings.json should deserialize");
+        assert_eq!(settings.theme, "light");
+        assert_eq!(settings.language, "en");
+        assert!(!settings.report_include_drive_path);
+        assert!(settings.report_include_folder_names);
+    }
+
+    #[test]
+    fn merge_json_normalizes_language_values() {
+        let mut settings = V3Settings::default();
+
+        if let Some(map) = json!({ "language": "es" }).as_object() {
+            settings.merge_json(map);
+        }
+        assert_eq!(settings.language, "es");
+
+        if let Some(map) = json!({ "language": "  en " }).as_object() {
+            settings.merge_json(map);
+        }
+        assert_eq!(settings.language, "en");
+
+        if let Some(map) = json!({ "language": "ES" }).as_object() {
+            settings.merge_json(map);
+        }
+        assert_eq!(settings.language, "es");
+
+        if let Some(map) = json!({ "language": "de" }).as_object() {
+            settings.merge_json(map);
+        }
+        assert_eq!(settings.language, "en");
+    }
 }

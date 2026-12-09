@@ -1,6 +1,6 @@
 # FLAC VERIFIER 17.3 (v3.0.0) - Validation Report (2026-11-26)
 
-> **Archival baseline note:** This document preserves the historical `v3.0.0` (`Engine 17.3`) synthetic validation baseline (`n = 340`). `v4.0.0` verified **340/340 exact Rust-vs-Python parity** on this suite; for the current 4-engine real-corpus evaluation across `n = 10,885` unique frozen FLACs (`v4.1.2` accuracy / `v4.2.1` timed, `Engine 17.6` unchanged in `v4.2.2`), see [`docs/COMPARISON.md`](COMPARISON.md).
+> **Archival baseline note:** This document preserves the historical `v3.0.0` (`Engine 17.3`) synthetic validation baseline (`n = 340`). `v4.0.0` verified **340/340 exact Rust-vs-Python parity** on this suite; for the current 4-engine real-corpus evaluation across `n = 10,885` unique frozen FLACs (`v4.1.2` accuracy / `v4.2.1` timed, `Engine 17.6` unchanged in `v4.2.3`), see [`docs/COMPARISON.md`](COMPARISON.md).
 
 <!-- BENCHMARK:START -->
 ## Validation benchmark (real `ffmpeg` codecs + adversarial DSP, n = 340)

@@ -331,6 +331,22 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
   color: var(--on-accent);
   border-color: var(--accent);
 }
+.lang-select {
+  height: 28px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.lang-select:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
 #theme {
   padding: 6px;
   display: inline-flex;

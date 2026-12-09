@@ -1,10 +1,10 @@
-; FLAC VERIFIER v4.2.2 - Per-User Windows Installer (Inno Setup 6)
+; FLAC VERIFIER v4.2.3 - Per-User Windows Installer (Inno Setup 6)
 ; Zero administrator privileges required: installs into {localappdata}\Programs\FLAC Verifier
 ; Packages the single native Rust + Tauri v2 executable (FLAC_Verifier.exe) with LZMA2 compression.
 ; Preserves %APPDATA%\FLAC Verifier\library.db across upgrades and silent 1-click auto-updates.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "4.2.2"
+  #define MyAppVersion "4.2.3"
 #endif
 
 #ifndef MyAppBinary
@@ -69,10 +69,25 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 [Run]
 ; Interactive install: offer to launch the app on finish
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
-; Silent 1-click auto-update: automatically relaunch the updated application
-Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent
+; Silent 1-click auto-update: only relaunch when explicitly requested via /AUTORELAUNCH
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent; Check: ShouldAutoRelaunch
 
 [Code]
+function ShouldAutoRelaunch: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/AUTORELAUNCH') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;

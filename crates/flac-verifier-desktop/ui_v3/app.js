@@ -1,5 +1,19 @@
 import { renderCoverHTML, attachCoverFallbacks } from "./covers.js";
 import { renderInteractiveSpectrogram } from "./spectrogram.js";
+import {
+  DEFAULT_LANG,
+  detectInitialLang,
+  normalizeLang,
+  persistLang,
+  t,
+  translateAxis,
+  translateCoherenceSummary,
+  translateCoreEvidence,
+  translateMd5Status,
+  translatePrimaryFinding,
+  translateTechGlossaryTerm,
+  translateVerdict,
+} from "./i18n.js";
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -7,53 +21,55 @@ const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 const ROW_HEIGHT = 44;
 const OVERSCAN = 14;
 
-const TECH_GLOSSARY = {
-  "DR": "Dynamic Range (Crest Factor / 3s RMS): higher numbers indicate less loudness compression.",
-  "MDCT-2048": "WMAv2 2048-point Modified Discrete Cosine Transform quantization lattice.",
-  "MDCT-1024": "AAC / Vorbis 1024-point lapped transform quantization lattice.",
-  "MDCT-512": "AC-3 / E-AC-3 512-point Kaiser-Bessel Derived transform lattice.",
-  "CELT-960": "Opus 20 ms low-overlap MDCT frame boundary lattice (960 samples at 48 kHz).",
-  "PQMF-576": "MP3 32-band polyphase filterbank + 18-point MDCT quantization grid.",
-  "PQMF-32": "Musepack 32-band subband filterbank 36-sample frame lattice.",
-  "SBR": "Spectral Band Replication (HE-AAC): synthesizes upper frequencies from lower bands.",
-  "EnCodec": "Neural audio codec leaving exact 1,200 Hz transposed-convolution comb harmonics.",
-  "sfb21": "MP3 scalefactor band 21 (>16 kHz) producing intermittent high-frequency spectral islands.",
-  "AccurateRip": "Offline Red Book CDDA frame CRC (computed locally when CDDA sector-aligned; not queried against the online AccurateRip database).",
-  "DoP": "DSD over PCM (DoP 1.0): 1-bit DSD stream framed inside a 24-bit PCM container.",
-  "Nyquist": "Half the sample rate (e.g. 22.05 kHz for 44.1 kHz CD, 24 kHz for 48 kHz, 48 kHz for 96 kHz).",
-  "Brickwall": "Abrupt vertical low-pass cut-off into digital silence typical of sample-rate upscaling or lossy codecs.",
-  "LSB": "Least Significant Bits: the lowest bits beyond 16-bit precision in 24/32-bit PCM samples, audited for 16-bit zero-padding, boundary micro-dither, or comb scaling.",
-  "DSD": "Direct Stream Digital (SACD 1-bit delta-sigma audio) with characteristic rising noise-shaping above 24 kHz.",
-  "MD5": "STREAMINFO PCM MD5 checksum proving the decoded audio stream is bit-exact and uncorrupted.",
-  "Spectral folding": "Mirrored high-frequency reflection produced by time-domain AI bandwidth extension or unfiltered low-rate samplers.",
-};
+const TECH_TERMS = [
+  "DR",
+  "MDCT-2048",
+  "MDCT-1024",
+  "MDCT-512",
+  "CELT-960",
+  "PQMF-576",
+  "PQMF-32",
+  "SBR",
+  "EnCodec",
+  "sfb21",
+  "AccurateRip",
+  "DoP",
+  "Nyquist",
+  "Brickwall",
+  "LSB",
+  "DSD",
+  "MD5",
+  "Spectral folding",
+];
 
 const TECH_TERM_RE = new RegExp(
-  `\\b(${Object.keys(TECH_GLOSSARY).map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`,
+  `\\b(${TECH_TERMS.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`,
   "g"
 );
 
-const VIEW_TITLES = {
-  albums: "Albums",
-  tracks: "All Tracks",
-  needs_review: "Needs Review",
-  drop: "Quick Drop",
-  lossy: "Lossy Transcodes",
-  hires_upscaled: "Hi-Res Upscaled",
-  fake_24bit: "Fake 24-bit Containers",
-  ai_neural: "AI / Neural Attacks",
-  corrupt_md5: "Corrupt MD5",
-  reviewed: "Reviewed / Ignored",
+const VIEW_TITLE_KEYS = {
+  albums: "view.albums",
+  tracks: "view.tracks",
+  needs_review: "view.needs_review",
+  drop: "view.drop",
+  lossy: "view.lossy",
+  hires_upscaled: "view.hires_upscaled",
+  fake_24bit: "view.fake_24bit",
+  ai_neural: "view.ai_neural",
+  corrupt_md5: "view.corrupt_md5",
+  reviewed: "view.reviewed",
 };
 
 const state = {
-  appVersion: "4.2.2",
+  appVersion: "4.2.3",
   engineVersion: "17.6",
   portable: false,
   theme: "dark",
+  lang: DEFAULT_LANG,
   cpuCount: 8,
   settings: {
     theme: "dark",
+    language: DEFAULT_LANG,
     startup_view: "auto",
     workers: 0,
     pdf_dest_mode: "album",
@@ -215,53 +231,22 @@ function formatAlbumFormat(bits, sr) {
   return `${b} / ${r}`;
 }
 
-function shortVerdictLabel(t) {
-  if (t.reviewed) return "Reviewed";
-  const v = String(t.verdict || "");
-  if (v === "GENUINE LOSSLESS") return "Genuine";
-  if (v === "PROBABLY LOSSLESS") return "Prob. Lossless";
-  if (v === "SUSPICIOUS") return "Suspicious";
-  if (v === "PROBABLE UPSCALE") return "Upscale";
-  if (v === "CORRUPT MD5") return "Corrupt MD5";
-  if (v === "ERROR") return "Error";
-  return "Indeterminate";
+function shortVerdictLabel(tr) {
+  return translateVerdict(state.lang, tr?.verdict, true, Boolean(tr?.reviewed));
 }
-
-const INTEGRITY_AXIS_LABELS = {
-  match: "Verified (MD5 match)",
-  mismatch: "Corrupt (MD5 mismatch)",
-  absent: "Not embedded (no MD5)",
-  unverifiable: "Not verifiable at bit depth",
-};
-
-const BASE_AXIS_CAVEAT =
-  "A valid MD5 proves stream integrity rather than lossless provenance; no detected artifacts does not constitute absolute proof against every transparent lossy master.";
-const MATCH_FLAGGED_CAVEAT =
-  "Stream integrity is intact (MD5 verified), meaning the FLAC container is uncorrupted, while origin analysis detected lossy or upscaled evidence inside.";
 
 function integrityAxisLabel(md5Status) {
-  const key = String(md5Status || "");
-  return INTEGRITY_AXIS_LABELS[key] || (key || "-");
+  return translateMd5Status(state.lang, md5Status);
 }
 
-function originAxisLabel(t) {
-  const v = String(t?.verdict || "").toUpperCase();
-  if (v === "GENUINE LOSSLESS" || v === "PROBABLY LOSSLESS") {
-    return "No lossy evidence detected";
-  }
-  if (v === "PROBABLE UPSCALE") {
-    return "Lossy or upscale evidence detected";
-  }
-  if (v === "SUSPICIOUS") {
-    return "Review recommended";
-  }
-  return "Inconclusive";
+function originAxisLabel(tr) {
+  return translateAxis(state.lang, "origin", tr?.verdict);
 }
 
-function isMd5OkWithOriginFlag(t) {
-  const md5 = String(t?.md5_status || "");
-  const v = String(t?.verdict || "").toUpperCase();
-  const cls = String(t?.verdict_class || "neutral");
+function isMd5OkWithOriginFlag(tr) {
+  const md5 = String(tr?.md5_status || "");
+  const v = String(tr?.verdict || "").toUpperCase();
+  const cls = String(tr?.verdict_class || "neutral");
   return (
     md5 === "match" &&
     (v === "PROBABLE UPSCALE" ||
@@ -270,11 +255,8 @@ function isMd5OkWithOriginFlag(t) {
   );
 }
 
-function integrityOriginCaveat(t) {
-  if (isMd5OkWithOriginFlag(t)) {
-    return `${MATCH_FLAGGED_CAVEAT} ${BASE_AXIS_CAVEAT}`;
-  }
-  return BASE_AXIS_CAVEAT;
+function integrityOriginCaveat(tr) {
+  return translateAxis(state.lang, "caveat", isMd5OkWithOriginFlag(tr));
 }
 
 function showToast(msg, durationOrOpts = 2800) {
@@ -319,17 +301,17 @@ function showToast(msg, durationOrOpts = 2800) {
 function showPdfSavedToast(pdfPath, extraCount = 0) {
   if (!pdfPath) return;
   const filename = String(pdfPath).split(/[\\/]/).pop() || "PDF report";
-  const suffix = extraCount > 0 ? ` (+${extraCount} more)` : "";
-  showToast(`Saved ${filename}${suffix}`, {
+  const suffix = extraCount > 0 ? t(state.lang, "toast.pdfMore", { n: extraCount }) : "";
+  showToast(t(state.lang, "toast.pdfSaved", { filename, suffix }), {
     duration: 7500,
     actions: [
       {
-        label: "Open PDF",
+        label: t(state.lang, "toast.openPdf"),
         primary: true,
         onClick: () => { if (api()) api().open_external_path(pdfPath); },
       },
       {
-        label: "Show in folder",
+        label: t(state.lang, "toast.showInFolder"),
         primary: false,
         onClick: () => { if (api()) api().reveal_in_explorer(pdfPath); },
       },
@@ -339,7 +321,7 @@ function showPdfSavedToast(pdfPath, extraCount = 0) {
 
 function annotateTechnicalTerms(htmlText) {
   return htmlText.replace(TECH_TERM_RE, (term) => {
-    const tip = TECH_GLOSSARY[term];
+    const tip = translateTechGlossaryTerm(state.lang, term);
     if (!tip) return term;
     return `<span class="tech-term" data-tip="${esc(tip)}">${term}</span>`;
   });
@@ -428,10 +410,12 @@ function renderSidebarChrome() {
   $("#st-ok").textContent = c.genuine;
   $("#st-bad").textContent = c.needs_review;
   $("#st-engine").textContent = state.engineVersion;
-  $("#engine-ver-footer").textContent = `Engine ${state.engineVersion}`;
-  $("#db-mode-label").textContent = state.portable ? "Portable · SQLite" : "library.db · SQLite";
+  $("#engine-ver-footer").textContent = t(state.lang, "footer.engine", { ver: state.engineVersion });
+  $("#db-mode-label").textContent = state.portable
+    ? t(state.lang, "footer.dbPortable")
+    : t(state.lang, "footer.dbLibrary");
 
-  $("#brand-ver").textContent = String(state.appVersion || "4.2.2");
+  $("#brand-ver").textContent = String(state.appVersion || "4.2.3");
 
   // Active nav highlighting
   $$(".nav-item").forEach((btn) => {
@@ -443,14 +427,14 @@ function renderSidebarChrome() {
   // Library root folders
   const rootsEl = $("#roots-list");
   if (!state.roots.length) {
-    rootsEl.innerHTML = `<div class="roots-empty">No folders connected yet</div>`;
+    rootsEl.innerHTML = `<div class="roots-empty">${esc(t(state.lang, "nav.noFolders"))}</div>`;
   } else {
     rootsEl.innerHTML = state.roots.map((r) => {
       const active = state.rootFilter === r.id ? "active" : "";
       const ledCls = r.online ? "" : "offline";
       const sub = r.online
-        ? `${r.album_count} album${r.album_count === 1 ? "" : "s"}`
-        : "Offline";
+        ? t(state.lang, r.album_count === 1 ? "nav.folderAlbumOne" : "nav.folderAlbumMany", { n: r.album_count })
+        : t(state.lang, "nav.folderOffline");
       return `
         <div class="folder-row ${active}">
           <button class="folder-item" data-root-id="${r.id}" title="${esc(r.path)}">
@@ -460,7 +444,7 @@ function renderSidebarChrome() {
               <span class="folder-sub">${esc(sub)}</span>
             </span>
           </button>
-          <button class="folder-remove" data-remove-root="${r.id}" title="Remove folder from library">
+          <button class="folder-remove" data-remove-root="${r.id}" title="${esc(t(state.lang, "nav.removeFolderTitle"))}">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>`;
@@ -490,7 +474,7 @@ function renderSidebarChrome() {
           state.roots = res.roots || [];
           state.counts = res.counts || state.counts;
           state.outdated = res.outdated || state.outdated;
-          showToast("Removed folder from library");
+          showToast(t(state.lang, "toast.removedFolder"));
           await refreshCurrentView();
         }
       };
@@ -501,10 +485,16 @@ function renderSidebarChrome() {
   const banner = $("#engine-banner");
   const outCount = Number(state.outdated?.total_outdated || 0);
   if (outCount > 0 && !state.bannerDismissed) {
-    const prevVers = (state.outdated.versions || []).join(", ") || "previous version";
-    $("#engine-banner-text").innerHTML =
-      `Engine updated to <strong>${esc(state.engineVersion)}</strong> · ` +
-      `<strong>${outCount}</strong> album${outCount === 1 ? "" : "s"} analyzed with ${esc(prevVers)}`;
+    const prevVers = (state.outdated.versions || []).join(", ") || t(state.lang, "banner.previousVersion");
+    const albumWord = state.lang === "es"
+      ? (outCount === 1 ? "álbum" : "álbumes")
+      : (outCount === 1 ? "album" : "albums");
+    $("#engine-banner-text").innerHTML = t(state.lang, "banner.engineUpdated", {
+      ver: esc(state.engineVersion),
+      count: outCount,
+      albumWord,
+      prev: esc(prevVers),
+    });
     $("#btn-reverify-flagged").hidden = Number(state.outdated?.flagged_outdated || 0) === 0;
     banner.hidden = false;
   } else {
@@ -514,7 +504,7 @@ function renderSidebarChrome() {
   // Optional update pill (populated by Phase 4 updater)
   const updBtn = $("#btn-update-pill");
   if (state.updateInfo && state.updateInfo.version) {
-    $("#update-pill-text").textContent = `Update ${state.updateInfo.version} available`;
+    $("#update-pill-text").textContent = t(state.lang, "footer.updateVersionAvailable", { ver: state.updateInfo.version });
     updBtn.hidden = false;
   } else {
     updBtn.hidden = true;
@@ -578,7 +568,7 @@ function renderIndexerFooter() {
     const prog = computeLibraryProgress(st);
     const workers = Number(st.active_workers || state.settings.workers || Math.min(8, state.cpuCount));
     bar.style.width = `${prog.barPct.toFixed(1)}%`;
-    albEl.textContent = st.current_album || "Scanning library…";
+    albEl.textContent = st.current_album || t(state.lang, "footer.scanningLibrary");
     albEl.title = st.current_album_path || st.current_album || "";
     if (pctEl) {
       pctEl.textContent = prog.label;
@@ -586,25 +576,36 @@ function renderIndexerFooter() {
     }
     if (trkEl) {
       const trackFile = st.current_track_file ? ` · ${st.current_track_file}` : "";
-      trkEl.textContent = `Track ${Math.min(prog.curIdx, prog.curTot)}/${prog.curTot}${trackFile}`;
+      trkEl.textContent = `${t(state.lang, "footer.trackLine", {
+        cur: Math.min(prog.curIdx, prog.curTot),
+        total: prog.curTot,
+      })}${trackFile}`;
       trkEl.title = st.current_track_file || "";
       trkEl.hidden = false;
     }
     const globalPart = prog.tracksTotal > 0
-      ? `${prog.tracksDone}/${prog.tracksTotal} trk`
-      : `Alb ${Math.min(prog.albumsDone + 1, prog.albumsTotal)}/${prog.albumsTotal}`;
+      ? t(state.lang, "footer.tracksAbbr", { done: prog.tracksDone, total: prog.tracksTotal })
+      : t(state.lang, "footer.albumsAbbr", {
+          cur: Math.min(prog.albumsDone + 1, prog.albumsTotal),
+          total: prog.albumsTotal,
+        });
     detEl.textContent = st.state === "pausing"
-      ? `Pausing · ${globalPart}`
+      ? t(state.lang, "footer.pausingDetail", { part: globalPart })
       : `${globalPart} · ${workers}w`;
-    detEl.title = `Album ${Math.min(prog.albumsDone + 1, prog.albumsTotal)} of ${prog.albumsTotal} · ${workers} active worker${workers === 1 ? "" : "s"}`;
-    btn.textContent = st.state === "pausing" ? "Pausing" : "Pause";
+    detEl.title = t(state.lang, "footer.activeDetailTitle", {
+      cur: Math.min(prog.albumsDone + 1, prog.albumsTotal),
+      total: prog.albumsTotal,
+      workers,
+      workerWord: t(state.lang, workers === 1 ? "footer.workerOne" : "footer.workerMany"),
+    });
+    btn.textContent = st.state === "pausing" ? t(state.lang, "footer.pausing") : t(state.lang, "footer.pause");
     cancelBtn.hidden = false;
   } else if (st.state === "paused") {
     dot.classList.add("paused");
     if (track) track.hidden = false;
     const prog = computeLibraryProgress(st);
     bar.style.width = `${prog.barPct.toFixed(1)}%`;
-    albEl.textContent = st.current_album || "Scan paused";
+    albEl.textContent = st.current_album || t(state.lang, "footer.scanPaused");
     albEl.title = st.current_album_path || "";
     if (pctEl) {
       pctEl.textContent = prog.label;
@@ -615,17 +616,17 @@ function renderIndexerFooter() {
       trkEl.textContent = "";
     }
     detEl.textContent = prog.tracksTotal > 0
-      ? `Paused · ${prog.tracksDone}/${prog.tracksTotal} trk`
-      : `Paused · ${prog.albumsDone}/${prog.albumsTotal} albums`;
+      ? t(state.lang, "footer.pausedTracks", { done: prog.tracksDone, total: prog.tracksTotal })
+      : t(state.lang, "footer.pausedAlbums", { done: prog.albumsDone, total: prog.albumsTotal });
     detEl.title = "";
-    btn.textContent = "Resume";
+    btn.textContent = t(state.lang, "footer.resume");
     cancelBtn.hidden = false;
   } else {
     if (track) track.hidden = true;
     bar.style.width = "0%";
     albEl.textContent = state.libraryScanStopped
-      ? "Scan stopped"
-      : (state.counts.albums ? "Library up to date" : "Ready to index");
+      ? t(state.lang, "footer.scanStopped")
+      : (state.counts.albums ? t(state.lang, "footer.libraryUpToDate") : t(state.lang, "footer.readyToIndex"));
     albEl.title = "";
     if (pctEl) {
       pctEl.hidden = true;
@@ -636,10 +637,15 @@ function renderIndexerFooter() {
       trkEl.textContent = "";
     }
     detEl.textContent = state.counts.albums
-      ? `${state.counts.albums} album${state.counts.albums === 1 ? "" : "s"} · ${state.counts.tracks} tracks`
-      : "No active scan";
+      ? t(state.lang, "footer.idleSummary", {
+          albums: t(state.lang, state.counts.albums === 1 ? "nav.folderAlbumOne" : "nav.folderAlbumMany", {
+            n: state.counts.albums,
+          }),
+          tracks: state.counts.tracks,
+        })
+      : t(state.lang, "footer.noActiveScan");
     detEl.title = "";
-    btn.textContent = state.libraryScanStopped ? "Resume" : "Rescan";
+    btn.textContent = state.libraryScanStopped ? t(state.lang, "footer.resume") : t(state.lang, "footer.rescan");
     cancelBtn.hidden = true;
   }
 
@@ -680,7 +686,9 @@ function updateAlbumsViewToggleUI() {
     const dirBtn = $("#btn-albums-sort-dir");
     if (dirBtn) {
       dirBtn.textContent = state.albumsSortDesc ? "↓" : "↑";
-      dirBtn.title = state.albumsSortDesc ? "Descending (click to flip)" : "Ascending (click to flip)";
+      dirBtn.title = state.albumsSortDesc
+        ? t(state.lang, "subbar.sortDirDesc")
+        : t(state.lang, "subbar.sortDirAsc");
     }
   }
 }
@@ -726,7 +734,7 @@ function buildWorkerOptionsHTML(selectedVal) {
   if (selNum > 0 && !choices.includes(selNum)) choices.push(selNum);
   choices.sort((a, b) => a - b);
   return choices.map((n) => {
-    const label = n === 0 ? `Auto (${Math.min(8, state.cpuCount)})` : String(n);
+    const label = n === 0 ? t(state.lang, "drop.workerAuto", { n: Math.min(8, state.cpuCount) }) : String(n);
     const sel = selNum === n ? "selected" : "";
     return `<option value="${n}" ${sel}>${label}</option>`;
   }).join("");
@@ -814,6 +822,48 @@ function navGoForward() {
   }
 }
 
+function isEmptyWelcomeState() {
+  return (
+    state.counts.albums === 0 &&
+    (state.view === "albums" || state.view === "tracks") &&
+    !state.smartFilter &&
+    state.libraryStatus.state === "idle"
+  );
+}
+
+function updateViewHeaderFromState() {
+  if (state.view === "drop") {
+    $("#view-title").textContent = t(state.lang, "view.drop");
+    $("#view-meta").textContent = state.dropRunning
+      ? t(state.lang, "view.metaDropAuditing")
+      : t(state.lang, "view.metaDrop");
+    return;
+  }
+  if (isEmptyWelcomeState()) {
+    $("#view-title").textContent = t(state.lang, "view.welcome");
+    $("#view-meta").textContent = t(state.lang, "footer.engine", { ver: state.engineVersion });
+    return;
+  }
+  if (state.view === "albums") {
+    const rootObj = state.roots.find((r) => r.id === state.rootFilter);
+    $("#view-title").textContent = rootObj ? rootObj.label : t(state.lang, "view.albums");
+    $("#view-meta").textContent = t(state.lang, "view.metaIndexed", { n: state.albums.length });
+    return;
+  }
+  if (state.view === "album_detail" && state.activeAlbum) {
+    $("#view-title").textContent = state.activeAlbum.title;
+    $("#view-meta").textContent = state.activeAlbum.artist;
+    return;
+  }
+  const titleKey = state.smartFilter || state.view;
+  $("#view-title").textContent = t(state.lang, VIEW_TITLE_KEYS[titleKey] || "view.tracksFallback");
+  $("#view-meta").textContent = t(
+    state.lang,
+    state.tracks.length === 1 ? "view.metaTrackOne" : "view.metaTrackMany",
+    { n: state.tracks.length }
+  );
+}
+
 async function refreshCurrentView(opts = {}) {
   recordCurrentNavSnapshot();
   if (state.view !== "albums" && state.albumSelectMode) {
@@ -830,26 +880,20 @@ async function refreshCurrentView(opts = {}) {
   const backBtn = $("#btn-back");
   backBtn.hidden = state.view !== "album_detail";
   const subbar = $("#subbar");
-  const isEmptyWelcome =
-    state.counts.albums === 0 &&
-    (state.view === "albums" || state.view === "tracks") &&
-    !state.smartFilter &&
-    state.libraryStatus.state === "idle";
+  const isEmptyWelcome = isEmptyWelcomeState();
   subbar.style.display = state.view === "drop" || isEmptyWelcome ? "none" : "flex";
   updateAlbumsViewToggleUI();
   updateAlbumSelectBar();
   updateTrackSelectBar();
 
   if (state.view === "drop") {
-    $("#view-title").textContent = "Quick Drop";
-    $("#view-meta").textContent = "One-off forensic audit";
+    updateViewHeaderFromState();
     renderQuickDrop();
     return;
   }
 
   if (isEmptyWelcome) {
-    $("#view-title").textContent = "Welcome";
-    $("#view-meta").textContent = `Engine ${state.engineVersion}`;
+    updateViewHeaderFromState();
     renderWelcomeEmptyState();
     return;
   }
@@ -857,8 +901,6 @@ async function refreshCurrentView(opts = {}) {
   if (!api()) return;
 
   if (state.view === "albums") {
-    const rootObj = state.roots.find((r) => r.id === state.rootFilter);
-    $("#view-title").textContent = rootObj ? rootObj.label : "Albums";
     const res = await api().get_albums(
       state.rootFilter,
       state.pill,
@@ -868,7 +910,7 @@ async function refreshCurrentView(opts = {}) {
     );
     state.albums = res.albums || [];
     state.pillCounts = res.pill_counts || { all: 0, ok: 0, warn: 0, bad: 0 };
-    $("#view-meta").textContent = `${state.albums.length} indexed`;
+    updateViewHeaderFromState();
     updatePillCountsUI();
     renderAlbumsView();
   } else if (state.view === "album_detail" && state.albumId != null) {
@@ -890,8 +932,7 @@ async function refreshCurrentView(opts = {}) {
     state.tracks = res.tracks || [];
     pruneTrackSelection();
     state.pillCounts = res.pill_counts || { all: 0, ok: 0, warn: 0, bad: 0 };
-    $("#view-title").textContent = res.album.title;
-    $("#view-meta").textContent = res.album.artist;
+    updateViewHeaderFromState();
     updatePillCountsUI();
     renderAlbumDetail(opts);
     updateInspectorPdfButton();
@@ -903,9 +944,7 @@ async function refreshCurrentView(opts = {}) {
     state.tracks = res.tracks || [];
     pruneTrackSelection();
     state.pillCounts = res.pill_counts || { all: 0, ok: 0, warn: 0, bad: 0 };
-    const titleKey = state.smartFilter || state.view;
-    $("#view-title").textContent = VIEW_TITLES[titleKey] || "Tracks";
-    $("#view-meta").textContent = `${state.tracks.length} track${state.tracks.length === 1 ? "" : "s"}`;
+    updateViewHeaderFromState();
     updatePillCountsUI();
     renderVirtualizedTrackTable(state.tracks, true, "", opts);
   }
@@ -936,21 +975,21 @@ function renderWelcomeEmptyState() {
         <div class="welcome-mark-badge">
           ${FALCON_MARK_SVG("welcome-mark")}
         </div>
-        <h1 class="welcome-title">Verify your lossless library</h1>
+        <h1 class="welcome-title">${esc(t(state.lang, "welcome.title"))}</h1>
         <p class="welcome-sub">
-          Connect a root music folder to discover and audit every album recursively in the background, or run a one-off check with Quick Drop.
+          ${esc(t(state.lang, "welcome.sub"))}
         </p>
         <div class="welcome-actions">
           <button class="btn-primary" id="btn-welcome-add">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
-            <span>Add Music Library Folder…</span>
+            <span>${esc(t(state.lang, "welcome.addBtn"))}</span>
           </button>
           <button class="btn-secondary" id="btn-welcome-drop">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
-            <span>Open Quick Drop</span>
+            <span>${esc(t(state.lang, "welcome.dropBtn"))}</span>
           </button>
         </div>
-        <div class="welcome-hint">Tip: drag and drop any .flac file or album folder onto this window at any time.</div>
+        <div class="welcome-hint">${esc(t(state.lang, "welcome.hint"))}</div>
       </div>
     </div>`;
   $("#btn-welcome-add").onclick = () => triggerAddLibraryFolder();
@@ -962,11 +1001,11 @@ function albumHealthBadge(a) {
   const warn = Number(a.suspicious_count || 0);
   const indet = Number(a.indeterminate_count || 0);
   const rev = Number(a.reviewed_count || 0);
-  if (bad > 0) return { dot: "var(--bad)", cls: "bad", label: `${bad} Flagged` };
-  if (warn > 0) return { dot: "var(--warn)", cls: "warn", label: `${warn} Check` };
-  if (indet > 0) return { dot: "var(--neutral)", cls: "neutral", label: `${indet} Indeterminate` };
-  if (rev > 0) return { dot: "var(--neutral)", cls: "neutral", label: `${rev} Reviewed` };
-  return { dot: "var(--ok)", cls: "ok", label: "Genuine" };
+  if (bad > 0) return { dot: "var(--bad)", cls: "bad", label: t(state.lang, "albums.badgeFlagged", { n: bad }) };
+  if (warn > 0) return { dot: "var(--warn)", cls: "warn", label: t(state.lang, "albums.badgeCheck", { n: warn }) };
+  if (indet > 0) return { dot: "var(--neutral)", cls: "neutral", label: t(state.lang, "albums.badgeIndeterminate", { n: indet }) };
+  if (rev > 0) return { dot: "var(--neutral)", cls: "neutral", label: t(state.lang, "albums.badgeReviewed", { n: rev }) };
+  return { dot: "var(--ok)", cls: "ok", label: t(state.lang, "albums.badgeGenuine") };
 }
 
 function openAlbumById(albumId) {
@@ -1017,12 +1056,12 @@ function openAlbumContextMenu(album, pos) {
   if (host) host.classList.add("menu-open");
 
   menu.innerHTML = `
-    <button type="button" class="ctx-item" role="menuitem" data-ctx-action="open">Open album</button>
-    <button type="button" class="ctx-item" role="menuitem" data-ctx-action="reverify">Re-verify album</button>
-    <button type="button" class="ctx-item" role="menuitem" data-ctx-action="pdf">Generate PDF Report</button>
-    <button type="button" class="ctx-item" role="menuitem" data-ctx-action="select">Select multiple albums</button>
+    <button type="button" class="ctx-item" role="menuitem" data-ctx-action="open">${esc(t(state.lang, "ctx.openAlbum"))}</button>
+    <button type="button" class="ctx-item" role="menuitem" data-ctx-action="reverify">${esc(t(state.lang, "ctx.reverifyAlbum"))}</button>
+    <button type="button" class="ctx-item" role="menuitem" data-ctx-action="pdf">${esc(t(state.lang, "ctx.genPdf"))}</button>
+    <button type="button" class="ctx-item" role="menuitem" data-ctx-action="select">${esc(t(state.lang, "ctx.selectMultipleAlbums"))}</button>
     <div class="ctx-sep" role="separator"></div>
-    <button type="button" class="ctx-item danger" role="menuitem" data-ctx-action="remove">Remove from library…</button>
+    <button type="button" class="ctx-item danger" role="menuitem" data-ctx-action="remove">${esc(t(state.lang, "ctx.removeFromLibrary"))}</button>
   `;
   menu.hidden = false;
 
@@ -1057,11 +1096,11 @@ function openAlbumContextMenu(album, pos) {
       } else if (action === "reverify") {
         if (!api()) return;
         const res = await api().reverify_album(album.id);
-        if (res && res.ok) showToast(`Queued "${album.title}" for re-verification`);
-        else showToast((res && res.error) || "Could not re-verify album");
+        if (res && res.ok) showToast(t(state.lang, "toast.queuedAlbum", { title: album.title }));
+        else showToast((res && res.error) || t(state.lang, "toast.couldNotReverifyAlbum"));
       } else if (action === "pdf") {
         if (!api()) return;
-        showToast("Generating album PDF report…");
+        showToast(t(state.lang, "toast.generatingAlbumPdf"));
         await api().generate_album_pdf(album.id, "album", "");
       } else if (action === "select") {
         enterAlbumSelectMode(Number(album.id));
@@ -1079,7 +1118,7 @@ function updateAlbumSelectBar() {
   bar.hidden = !visible;
   if (!visible) return;
   const n = state.selectedAlbumIds.size;
-  $("#sel-albums-count").textContent = `${n} selected`;
+  $("#sel-albums-count").textContent = t(state.lang, "select.count", { n });
   $("#btn-sel-albums-reverify").disabled = n === 0;
   $("#btn-sel-albums-remove").disabled = n === 0;
 }
@@ -1131,9 +1170,52 @@ async function reverifySelectedAlbums() {
     : null;
   if (res && res.ok) {
     exitAlbumSelectMode();
-    showToast(`Queued ${res.queued || ids.length} album(s) for re-verification`);
+    showToast(t(state.lang, "toast.queuedAlbums", { n: res.queued || ids.length }));
   } else {
-    showToast((res && res.error) || "Could not re-verify selected albums");
+    showToast((res && res.error) || t(state.lang, "toast.couldNotReverifyAlbums"));
+  }
+}
+
+function refreshRemoveAlbumModalI18n() {
+  const list = state.pendingRemoveAlbums.length
+    ? state.pendingRemoveAlbums
+    : (state.pendingRemoveAlbum ? [state.pendingRemoveAlbum] : []);
+  if (!list.length) return;
+  if (list.length === 1) {
+    const album = list[0];
+    $("#rem-album-title").textContent = album.title || t(state.lang, "albums.untitled");
+    $("#rem-album-artist").textContent = album.artist || t(state.lang, "albums.unknownArtist");
+  } else {
+    $("#rem-album-title").textContent = t(state.lang, "removeModal.selectedTitle", { n: list.length });
+    const preview = list.slice(0, 3).map((a) => a.title || t(state.lang, "albums.untitledShort")).join(", ");
+    const extra = list.length > 3 ? t(state.lang, "removeModal.more", { n: list.length - 3 }) : "";
+    $("#rem-album-artist").textContent = `${preview}${extra}`;
+  }
+  const pdfLbl = $("#rem-album-pdf-label");
+  const pdfSub = $("#rem-album-pdf-sub");
+  if (list.length === 1) {
+    if (pdfLbl) pdfLbl.textContent = t(state.lang, "removeModal.pdfSingle");
+  } else {
+    if (pdfLbl) pdfLbl.textContent = t(state.lang, "removeModal.pdfMulti");
+    if (pdfSub) pdfSub.textContent = t(state.lang, "removeModal.pdfMultiSub");
+  }
+  const note = $("#rem-album-root-note");
+  const hasConnectedRoot = list.some((a) => a.root_id != null);
+  if (hasConnectedRoot) {
+    const folderLabel = list.length === 1 && list[0].root_label ? ` (${list[0].root_label})` : "";
+    note.textContent = list.length === 1
+      ? t(state.lang, "removeModal.rootSingle", { label: folderLabel })
+      : t(state.lang, "removeModal.rootMulti");
+    note.hidden = false;
+  } else {
+    note.hidden = true;
+    note.textContent = "";
+  }
+  const confirmBtn = $("#btn-confirm-remove-album");
+  if (confirmBtn && !confirmBtn.disabled) {
+    confirmBtn.textContent = list.length === 1
+      ? t(state.lang, "removeModal.confirmSingle")
+      : t(state.lang, "removeModal.confirmMulti", { n: list.length });
   }
 }
 
@@ -1144,17 +1226,6 @@ function openRemoveAlbumsModal(albums) {
   closeExportPopover();
   state.pendingRemoveAlbums = list;
   state.pendingRemoveAlbum = list[0];
-
-  if (list.length === 1) {
-    const album = list[0];
-    $("#rem-album-title").textContent = album.title || "Untitled album";
-    $("#rem-album-artist").textContent = album.artist || "Unknown Artist";
-  } else {
-    $("#rem-album-title").textContent = `${list.length} selected albums`;
-    const preview = list.slice(0, 3).map((a) => a.title || "Untitled").join(", ");
-    const extra = list.length > 3 ? ` + ${list.length - 3} more` : "";
-    $("#rem-album-artist").textContent = `${preview}${extra}`;
-  }
 
   const pdfWrap = $("#rem-album-pdf-wrap");
   const pdfChk = $("#chk-rem-album-pdf");
@@ -1172,7 +1243,7 @@ function openRemoveAlbumsModal(albums) {
           return;
         }
         const baseName = String(pdfPath).split(/[\\/]/).pop() || pdfPath;
-        if (pdfLbl) pdfLbl.textContent = "Also delete generated PDF report from disk";
+        if (pdfLbl) pdfLbl.textContent = t(state.lang, "removeModal.pdfSingle");
         if (pdfSub) pdfSub.textContent = baseName;
         pdfWrap.hidden = false;
       };
@@ -1194,33 +1265,13 @@ function openRemoveAlbumsModal(albums) {
         }
       }
     } else {
-      if (pdfLbl) pdfLbl.textContent = "Also delete any generated PDF reports from disk";
-      if (pdfSub) pdfSub.textContent = "Only removes PDF reports belonging to the selected albums";
       pdfWrap.hidden = false;
     }
   }
 
-  const note = $("#rem-album-root-note");
-  const hasConnectedRoot = list.some((a) => a.root_id != null);
-  if (hasConnectedRoot) {
-    const folderLabel = list.length === 1 && list[0].root_label ? ` (${list[0].root_label})` : "";
-    note.textContent =
-      (list.length === 1
-        ? `This album belongs to a connected Library Folder${folderLabel}. `
-        : "Some selected albums belong to connected Library Folders. ") +
-      "Running Rescan later will index them again.";
-    note.hidden = false;
-  } else {
-    note.hidden = true;
-    note.textContent = "";
-  }
   const confirmBtn = $("#btn-confirm-remove-album");
-  if (confirmBtn) {
-    confirmBtn.disabled = false;
-    confirmBtn.textContent = list.length === 1
-      ? "Remove from library"
-      : `Remove ${list.length} albums`;
-  }
+  if (confirmBtn) confirmBtn.disabled = false;
+  refreshRemoveAlbumModalI18n();
   $("#remove-album-modal").classList.add("open");
 }
 
@@ -1265,29 +1316,29 @@ async function copyTextToClipboard(text) {
   }
 }
 
-async function copyTrackDiagnosticJson(t) {
-  if (!t || !api()) return false;
-  const isLib = typeof t.id === "number";
+async function copyTrackDiagnosticJson(tr) {
+  if (!tr || !api()) return false;
+  const isLib = typeof tr.id === "number";
   const rawAlbumTracks = !isLib
     ? state.dropResults.map((x) => x.raw_result).filter(Boolean)
     : null;
   const res = await api().build_diagnostic_report({
     scope: "track",
-    trackId: isLib ? t.id : null,
-    albumId: typeof t.album_id === "number" ? t.album_id : null,
-    rawTrack: !isLib ? (t.raw_result || null) : null,
+    trackId: isLib ? tr.id : null,
+    albumId: typeof tr.album_id === "number" ? tr.album_id : null,
+    rawTrack: !isLib ? (tr.raw_result || null) : null,
     rawAlbumTracks,
-    albumTitle: t.album_title || (state.dropTarget ? state.dropTarget.split(/[\\/]/).pop() : ""),
+    albumTitle: tr.album_title || (state.dropTarget ? state.dropTarget.split(/[\\/]/).pop() : ""),
   });
   if (!res || !res.ok || !res.json_pretty) {
-    showToast((res && res.error) || "Could not build track Diagnostic JSON");
+    showToast((res && res.error) || t(state.lang, "toast.couldNotBuildTrackDiag"));
     return false;
   }
   const copied = await copyTextToClipboard(res.json_pretty);
   showToast(
     copied
-      ? "Copied sanitized Track Diagnostic JSON (no local paths or audio)"
-      : "Could not copy Diagnostic JSON to clipboard"
+      ? t(state.lang, "toast.copiedTrackDiagFull")
+      : t(state.lang, "toast.couldNotCopyDiag")
   );
   return copied;
 }
@@ -1302,9 +1353,9 @@ async function saveAlbumDiagnosticJson(opts = {}) {
   });
   if (!res || res.cancelled) return res;
   if (res.ok) {
-    showToast(`Saved ${res.filename || "Diagnostic.json"} (sanitized, no local paths)`);
+    showToast(t(state.lang, "toast.savedAlbumDiag", { filename: res.filename || "Diagnostic.json" }));
   } else {
-    showToast(res.error || "Could not save Album Diagnostic JSON");
+    showToast(res.error || t(state.lang, "toast.couldNotSaveAlbumDiag"));
   }
   return res;
 }
@@ -1312,6 +1363,51 @@ async function saveAlbumDiagnosticJson(opts = {}) {
 function closeReportVerdictModal() {
   state.pendingDiagnosticReport = null;
   $("#report-verdict-modal").classList.remove("open");
+}
+
+function refreshReportVerdictModalI18n() {
+  const pending = state.pendingDiagnosticReport;
+  if (!pending || !pending.report) return;
+  const res = pending.report;
+  const isAlbum = res.scope === "album";
+  const offline = Boolean(res.offline_mode || (state.settings && state.settings.offline_mode));
+
+  $("#rep-modal-title").textContent = t(state.lang, isAlbum ? "report.titleAlbum" : "report.titleTrack");
+  $("#rep-modal-sub").textContent = pending.label || res.suggested_filename || "";
+  $("#rep-private-email").textContent = res.private_email || "flac-verifier@pm.me";
+
+  const step1Title = $("#rep-step1-title");
+  const step1Desc = $("#rep-step1-desc");
+  const step1Btn = $("#btn-rep-step1-action");
+  const step1Status = $("#rep-step1-status");
+
+  if (isAlbum) {
+    step1Title.textContent = t(state.lang, "report.step1AlbumTitle");
+    step1Desc.textContent = t(state.lang, "report.step1AlbumDesc", { filename: res.suggested_filename });
+    step1Btn.textContent = t(state.lang, "report.step1AlbumBtn");
+    if (!step1Status.hidden && pending.savedFilename) {
+      step1Status.textContent = t(state.lang, "report.statusSaved", { filename: pending.savedFilename });
+    }
+  } else {
+    step1Title.textContent = t(state.lang, "report.step1TrackTitle");
+    step1Desc.textContent = t(
+      state.lang,
+      res.json_prefilled ? "report.step1TrackDescPrefilled" : "report.step1TrackDescCap"
+    );
+    step1Btn.textContent = t(state.lang, "report.step1TrackBtn");
+    if (!step1Status.hidden) {
+      step1Status.textContent = t(state.lang, "report.statusCopied");
+    }
+  }
+
+  const step3Desc = $("#rep-step3-desc");
+  if (offline) {
+    step3Desc.textContent = t(state.lang, "report.step3DescOffline");
+  } else {
+    step3Desc.textContent = isAlbum
+      ? t(state.lang, "report.step3DescAlbum", { filename: res.suggested_filename })
+      : t(state.lang, res.json_prefilled ? "report.step3DescTrackPrefilled" : "report.step3DescTrackManual");
+  }
 }
 
 async function openReportVerdictModal(opts = {}) {
@@ -1325,71 +1421,51 @@ async function openReportVerdictModal(opts = {}) {
     albumTitle: opts.albumTitle || "",
   });
   if (!res || !res.ok) {
-    showToast((res && res.error) || "Could not prepare diagnostic report");
+    showToast((res && res.error) || t(state.lang, "toast.couldNotPrepareDiag"));
     return;
   }
 
-  state.pendingDiagnosticReport = { ...opts, report: res };
+  state.pendingDiagnosticReport = { ...opts, report: res, savedFilename: "" };
   const isAlbum = res.scope === "album";
   const offline = Boolean(res.offline_mode || (state.settings && state.settings.offline_mode));
 
-  $("#rep-modal-title").textContent = isAlbum ? "Report Album Issue" : "Report Verdict Issue";
-  $("#rep-modal-sub").textContent = opts.label || res.suggested_filename || "";
-  $("#rep-private-email").textContent = res.private_email || "flac-verifier@pm.me";
-
-  const step1Title = $("#rep-step1-title");
-  const step1Desc = $("#rep-step1-desc");
   const step1Btn = $("#btn-rep-step1-action");
   const step1Status = $("#rep-step1-status");
   step1Status.hidden = true;
   step1Status.textContent = "";
 
   if (isAlbum) {
-    step1Title.textContent = "Save Album Diagnostic JSON";
-    step1Desc.textContent = `Save "${res.suggested_filename}" so you can drag and drop it directly into the GitHub issue.`;
-    step1Btn.textContent = "Save Album Diagnostic JSON";
     step1Btn.onclick = async () => {
       const saved = await saveAlbumDiagnosticJson(opts);
       if (saved && saved.ok) {
-        step1Status.textContent = `Saved ${saved.filename}`;
+        if (state.pendingDiagnosticReport) state.pendingDiagnosticReport.savedFilename = saved.filename;
+        step1Status.textContent = t(state.lang, "report.statusSaved", { filename: saved.filename });
         step1Status.hidden = false;
       }
     };
   } else {
-    step1Title.textContent = "Copy Track Diagnostic JSON";
-    step1Desc.textContent = res.json_prefilled
-      ? "The GitHub form will auto-fill this track JSON. You can also copy it now as a backup."
-      : "This track JSON is larger than the URL limit. Copy it now so you can paste it into the GitHub form.";
-    step1Btn.textContent = "Copy Diagnostic JSON";
     step1Btn.onclick = async () => {
       const copied = await copyTextToClipboard(res.json_pretty);
       if (copied) {
-        step1Status.textContent = "Copied to clipboard";
+        step1Status.textContent = t(state.lang, "report.statusCopied");
         step1Status.hidden = false;
-        showToast("Copied sanitized Track Diagnostic JSON");
+        showToast(t(state.lang, "toast.copiedTrackDiag"));
       } else {
-        showToast("Could not copy Diagnostic JSON");
+        showToast(t(state.lang, "toast.couldNotCopyDiagShort"));
       }
     };
   }
 
-  const step3Desc = $("#rep-step3-desc");
   const onlineActions = $("#rep-online-actions");
   const offlineBox = $("#rep-offline-box");
   const offlineInput = $("#rep-offline-url");
   const openBtn = $("#btn-rep-open-github");
 
   if (offline) {
-    step3Desc.textContent = "Offline mode prevents opening external links. Copy the pre-filled GitHub Issue Form URL below.";
     onlineActions.hidden = true;
     offlineBox.hidden = false;
     offlineInput.value = res.issue_url || "";
   } else {
-    step3Desc.textContent = isAlbum
-      ? `Opens the pre-filled GitHub Issue Form. Drag and drop "${res.suggested_filename}" into the form.`
-      : (res.json_prefilled
-        ? "Copies Track Diagnostic JSON to your clipboard as backup and opens the pre-filled GitHub Issue Form."
-        : "Copies Track Diagnostic JSON to your clipboard and opens the GitHub Issue Form so you can paste it.");
     onlineActions.hidden = false;
     offlineBox.hidden = true;
     offlineInput.value = res.issue_url || "";
@@ -1402,19 +1478,18 @@ async function openReportVerdictModal(opts = {}) {
         onlineActions.hidden = true;
         offlineBox.hidden = false;
         offlineInput.value = opened.url || res.issue_url || "";
-        showToast("Offline mode is enabled. Copy the URL shown in Step 3.");
+        showToast(t(state.lang, "toast.offlineCopyStep3"));
       } else if (opened && opened.ok) {
         showToast(
-          isAlbum
-            ? "Opened GitHub Issue Form in your browser"
-            : "Diagnostic JSON copied and GitHub Issue Form opened"
+          t(state.lang, isAlbum ? "toast.openedGithubAlbum" : "toast.copiedAndOpenedGithub")
         );
       } else {
-        showToast((opened && opened.error) || "Could not open GitHub Issue Form");
+        showToast((opened && opened.error) || t(state.lang, "toast.couldNotOpenGithub"));
       }
     };
   }
 
+  refreshReportVerdictModalI18n();
   $("#report-verdict-modal").classList.add("open");
 }
 
@@ -1429,7 +1504,7 @@ async function confirmRemoveAlbum() {
   const deletePdf = Boolean(pdfWrap && !pdfWrap.hidden && pdfChk && pdfChk.checked);
   const btn = $("#btn-confirm-remove-album");
   btn.disabled = true;
-  btn.textContent = "Removing…";
+  btn.textContent = t(state.lang, "removeModal.removing");
   try {
     const res = ids.length > 1 && typeof api().remove_albums === "function"
       ? await api().remove_albums(ids, deletePdf)
@@ -1439,7 +1514,7 @@ async function confirmRemoveAlbum() {
       for (const id of ids) state.albumPdfPaths.delete(id);
       const removedLabel = albums.length === 1
         ? `"${albums[0].title || "album"}"`
-        : `${albums.length} albums`;
+        : t(state.lang, "removeModal.selectedTitle", { n: albums.length });
       const deletedPdfs = Number(res.deleted_pdfs || 0);
       closeRemoveAlbumModal();
       exitAlbumSelectMode(true);
@@ -1457,21 +1532,27 @@ async function confirmRemoveAlbum() {
       }
       await refreshCurrentView();
       if (deletedPdfs > 0) {
-        showToast(
-          `Removed ${removedLabel} from library and deleted ${deletedPdfs} PDF report${deletedPdfs === 1 ? "" : "s"}`
-        );
+        showToast(t(state.lang, "toast.removedAlbumAndPdfs", {
+          label: removedLabel,
+          n: deletedPdfs,
+          pdfWord: t(state.lang, deletedPdfs === 1 ? "toast.pdfWordOne" : "toast.pdfWordMany"),
+        }));
       } else {
-        showToast(`Removed ${removedLabel} from library`);
+        showToast(t(state.lang, "toast.removedAlbum", { label: removedLabel }));
       }
     } else {
       btn.disabled = false;
-      btn.textContent = albums.length === 1 ? "Remove from library" : `Remove ${albums.length} albums`;
-      showToast((res && res.error) || "Could not remove album from library");
+      btn.textContent = albums.length === 1
+        ? t(state.lang, "removeModal.confirmSingle")
+        : t(state.lang, "removeModal.confirmMulti", { n: albums.length });
+      showToast((res && res.error) || t(state.lang, "toast.couldNotRemoveAlbum"));
     }
   } catch (err) {
     btn.disabled = false;
-    btn.textContent = albums.length === 1 ? "Remove from library" : `Remove ${albums.length} albums`;
-    showToast(String(err || "Could not remove album from library"));
+    btn.textContent = albums.length === 1
+      ? t(state.lang, "removeModal.confirmSingle")
+      : t(state.lang, "removeModal.confirmMulti", { n: albums.length });
+    showToast(String(err || t(state.lang, "toast.couldNotRemoveAlbum")));
   }
 }
 
@@ -1508,9 +1589,9 @@ async function runTrackExport(fmt) {
     null
   );
   if (res && res.ok) {
-    showToast(`Exported ${res.count} rows to ${format.toUpperCase()}`);
+    showToast(t(state.lang, "toast.exportedRows", { n: res.count, fmt: format.toUpperCase() }));
   } else if (res && !res.cancelled) {
-    showToast(res.error || "Export failed");
+    showToast(res.error || t(state.lang, "toast.exportFailed"));
   }
 }
 
@@ -1518,9 +1599,10 @@ function renderAlbumsGrid() {
   closeAlbumContextMenu();
   detachVirtualScroll();
   if (!state.albums.length) {
-    $("#viewport").innerHTML = `<div style="padding:56px 24px;text-align:center;color:var(--text-tertiary)">No albums match the current filter.</div>`;
+    $("#viewport").innerHTML = `<div style="padding:56px 24px;text-align:center;color:var(--text-tertiary)">${esc(t(state.lang, "albums.empty"))}</div>`;
     return;
   }
+  const actionsTitle = t(state.lang, "albums.actionsTitle");
   const cards = state.albums.map((a) => {
     const health = albumHealthBadge(a);
     const seed = `${a.artist || ""}-${a.title || ""}`;
@@ -1533,7 +1615,7 @@ function renderAlbumsGrid() {
         <div class="album-cover-wrap">
           ${renderCoverHTML(a.cover_hash, seed)}
           ${checkHTML}
-          <button type="button" class="album-more-btn" data-album-menu="${a.id}" title="Album actions" aria-label="Album actions">
+          <button type="button" class="album-more-btn" data-album-menu="${a.id}" title="${esc(actionsTitle)}" aria-label="${esc(actionsTitle)}">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
           </button>
           <span class="album-badge"><i class="chip-dot" style="background:${health.dot}"></i>${esc(health.label)}</span>
@@ -1542,7 +1624,7 @@ function renderAlbumsGrid() {
         <div class="album-artist" title="${esc(a.artist)}">${esc(a.artist)}</div>
         <div class="album-foot">
           <span>${esc(formatAlbumFormat(a.bit_depth, a.sample_rate))}</span>
-          <span>${esc(a.year || `${a.track_count} trk`)}</span>
+          <span>${esc(a.year || t(state.lang, "albums.footTracks", { n: a.track_count }))}</span>
         </div>
       </div>`;
   }).join("");
@@ -1552,6 +1634,11 @@ function renderAlbumsGrid() {
   attachCoverFallbacks(vp);
   const grid = vp.querySelector(".albums-grid");
   if (grid) {
+    grid.onmousedown = (e) => {
+      if (e.shiftKey && e.target.closest("[data-open-album]")) {
+        e.preventDefault();
+      }
+    };
     grid.onclick = (e) => {
       const btn = e.target.closest("[data-album-menu]");
       if (btn) {
@@ -1566,6 +1653,9 @@ function renderAlbumsGrid() {
       }
       const card = e.target.closest("[data-open-album]");
       if (!card) return;
+      if (e.shiftKey) {
+        window.getSelection()?.removeAllRanges();
+      }
       const aid = Number(card.dataset.openAlbum);
       if (state.albumSelectMode || e.ctrlKey || e.metaKey) {
         e.preventDefault();
@@ -1600,9 +1690,10 @@ function renderAlbumsList() {
   const vp = $("#viewport");
   vp.scrollTop = 0;
   if (!state.albums.length) {
-    vp.innerHTML = `<div style="padding:56px 24px;text-align:center;color:var(--text-tertiary)">No albums match the current filter.</div>`;
+    vp.innerHTML = `<div style="padding:56px 24px;text-align:center;color:var(--text-tertiary)">${esc(t(state.lang, "albums.empty"))}</div>`;
     return;
   }
+  const actionsTitle = t(state.lang, "albums.actionsTitle");
   const rowsHTML = state.albums.map((a) => {
     const health = albumHealthBadge(a);
     const seed = `${a.artist || ""}-${a.title || ""}`;
@@ -1619,7 +1710,7 @@ function renderAlbumsList() {
             <div class="album-list-cover">${renderCoverHTML(a.cover_hash, seed)}</div>
             <div class="track-text">
               <div class="track-name" title="${esc(a.title)}">${esc(a.title)}</div>
-              <div class="track-sub" title="${esc(a.artist)}">${esc(a.artist || "Unknown Artist")}</div>
+              <div class="track-sub" title="${esc(a.artist)}">${esc(a.artist || t(state.lang, "albums.unknownArtist"))}</div>
             </div>
           </div>
         </td>
@@ -1628,7 +1719,7 @@ function renderAlbumsList() {
         <td class="right mono" style="color:var(--text-secondary)">${trkCount}</td>
         <td class="right"><span class="chip ${health.cls}"><i class="chip-dot"></i>${esc(health.label)}</span></td>
         <td class="right">
-          <button type="button" class="album-row-more-btn" data-album-menu="${a.id}" title="Album actions" aria-label="Album actions">
+          <button type="button" class="album-row-more-btn" data-album-menu="${a.id}" title="${esc(actionsTitle)}" aria-label="${esc(actionsTitle)}">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
           </button>
         </td>
@@ -1641,11 +1732,11 @@ function renderAlbumsList() {
     <table class="albums-list-table">
       <thead>
         <tr>
-          <th class="${sortedCls("artist")}" data-album-sort="artist">Album / Artist${sortMark("artist")}</th>
-          <th class="${sortedCls("format")}" style="width:116px" data-album-sort="format">Format${sortMark("format")}</th>
-          <th class="${sortedCls("year")}" style="width:78px" data-album-sort="year">Year${sortMark("year")}</th>
-          <th class="right ${sortedCls("tracks")}" style="width:82px" data-album-sort="tracks">Tracks${sortMark("tracks")}</th>
-          <th class="right ${sortedCls("flagged")}" style="width:148px" data-album-sort="flagged">Verdict${sortMark("flagged")}</th>
+          <th class="${sortedCls("artist")}" data-album-sort="artist">${esc(t(state.lang, "albums.colAlbumArtist"))}${sortMark("artist")}</th>
+          <th class="${sortedCls("format")}" style="width:116px" data-album-sort="format">${esc(t(state.lang, "albums.colFormat"))}${sortMark("format")}</th>
+          <th class="${sortedCls("year")}" style="width:78px" data-album-sort="year">${esc(t(state.lang, "albums.colYear"))}${sortMark("year")}</th>
+          <th class="right ${sortedCls("tracks")}" style="width:82px" data-album-sort="tracks">${esc(t(state.lang, "albums.colTracks"))}${sortMark("tracks")}</th>
+          <th class="right ${sortedCls("flagged")}" style="width:148px" data-album-sort="flagged">${esc(t(state.lang, "albums.colVerdict"))}${sortMark("flagged")}</th>
           <th style="width:44px"></th>
         </tr>
       </thead>
@@ -1661,6 +1752,11 @@ function renderAlbumsList() {
   }
   const tbody = vp.querySelector(".albums-list-table tbody");
   if (tbody) {
+    tbody.onmousedown = (e) => {
+      if (e.shiftKey && e.target.closest("[data-open-album]")) {
+        e.preventDefault();
+      }
+    };
     tbody.onclick = (e) => {
       const btn = e.target.closest("[data-album-menu]");
       if (btn) {
@@ -1675,6 +1771,9 @@ function renderAlbumsList() {
       }
       const row = e.target.closest("[data-open-album]");
       if (!row) return;
+      if (e.shiftKey) {
+        window.getSelection()?.removeAllRanges();
+      }
       const aid = Number(row.dataset.openAlbum);
       if (state.albumSelectMode || e.ctrlKey || e.metaKey) {
         e.preventDefault();
@@ -1714,14 +1813,14 @@ function updateInspectorPdfButton() {
   const lbl = $("#lbl-insp-pdf");
   const btn = $("#btn-pdf");
   if (!lbl || !btn) return;
-  const t = state.selectedTrack;
-  const hasExisting = t
-    ? (typeof t.album_id === "number"
-      ? Boolean(getKnownAlbumPdfPath(t.album_id))
+  const tr = state.selectedTrack;
+  const hasExisting = tr
+    ? (typeof tr.album_id === "number"
+      ? Boolean(getKnownAlbumPdfPath(tr.album_id))
       : Boolean(state.dropPdfs && state.dropPdfs[0]))
     : false;
-  lbl.textContent = hasExisting ? "Open PDF" : "PDF";
-  btn.title = hasExisting ? "Open existing PDF report" : "Generate PDF report";
+  lbl.textContent = hasExisting ? t(state.lang, "insp.openPdf") : t(state.lang, "insp.pdf");
+  btn.title = hasExisting ? t(state.lang, "insp.openPdfTitle") : t(state.lang, "insp.pdfTitle");
 }
 
 function clearMissingAlbumPdf(albumId) {
@@ -1747,12 +1846,12 @@ function renderAlbumDetail(opts = {}) {
   const rev = Number(alb.reviewed_count || 0);
   const badgeCls = bad > 0 ? "bad" : (warn > 0 ? "warn" : ((indet > 0 || rev > 0) ? "neutral" : "ok"));
   const badgeTxt = bad > 0
-    ? `${bad} Flagged`
+    ? t(state.lang, "albums.badgeFlagged", { n: bad })
     : (warn > 0
-      ? `${warn} Suspicious`
+      ? t(state.lang, "albums.badgeSuspicious", { n: warn })
       : (indet > 0
-        ? `${indet} Indeterminate`
-        : (rev > 0 ? `${rev} Reviewed` : "Album Verified")));
+        ? t(state.lang, "albums.badgeIndeterminate", { n: indet })
+        : (rev > 0 ? t(state.lang, "albums.badgeReviewed", { n: rev }) : t(state.lang, "albums.badgeVerified"))));
   const seed = `${alb.artist || ""}-${alb.title || ""}`;
   const kickerParts = [
     formatAlbumFormat(alb.bit_depth, alb.sample_rate),
@@ -1764,20 +1863,21 @@ function renderAlbumDetail(opts = {}) {
   const pdfActionsHTML = existingPdfPath
     ? `
         <div class="alb-pdf-split-wrap" id="alb-pdf-menu-wrap">
-          <button type="button" class="btn-secondary alb-pdf-split-main" id="btn-alb-pdf-open" title="Open existing PDF report">Open PDF</button>
-          <button type="button" class="btn-secondary alb-pdf-split-caret" id="btn-alb-pdf-caret" aria-haspopup="menu" aria-expanded="false" title="More PDF options">
+          <button type="button" class="btn-secondary alb-pdf-split-main" id="btn-alb-pdf-open" title="${esc(t(state.lang, "albumDetail.openPdfTitle"))}">${esc(t(state.lang, "albumDetail.openPdf"))}</button>
+          <button type="button" class="btn-secondary alb-pdf-split-caret" id="btn-alb-pdf-caret" aria-haspopup="menu" aria-expanded="false" title="${esc(t(state.lang, "albumDetail.morePdfTitle"))}">
             <svg class="btn-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
           </button>
           <div class="popover-menu alb-pdf-popover" id="alb-pdf-popover" role="menu" hidden>
-            <button type="button" class="ctx-item" role="menuitem" id="btn-alb-pdf-reveal">Reveal PDF in File Explorer</button>
-            <button type="button" class="ctx-item" role="menuitem" id="btn-alb-pdf-regen">Regenerate PDF</button>
-            <button type="button" class="ctx-item" role="menuitem" id="btn-alb-pdf-custom">Save PDF to folder…</button>
+            <button type="button" class="ctx-item" role="menuitem" id="btn-alb-pdf-reveal">${esc(t(state.lang, "albumDetail.revealPdf"))}</button>
+            <button type="button" class="ctx-item" role="menuitem" id="btn-alb-pdf-regen">${esc(t(state.lang, "albumDetail.regenPdf"))}</button>
+            <button type="button" class="ctx-item" role="menuitem" id="btn-alb-pdf-custom">${esc(t(state.lang, "albumDetail.savePdfTo"))}</button>
           </div>
         </div>`
     : `
-        <button class="btn-secondary" id="btn-alb-pdf">Generate PDF Report</button>
-        <button class="btn-ghost" id="btn-alb-pdf-custom">Save PDF to folder…</button>`;
+        <button class="btn-secondary" id="btn-alb-pdf">${esc(t(state.lang, "albumDetail.genPdf"))}</button>
+        <button class="btn-ghost" id="btn-alb-pdf-custom">${esc(t(state.lang, "albumDetail.savePdfTo"))}</button>`;
 
+  const coherenceTxt = alb.coherence_summary ? translateCoherenceSummary(state.lang, alb.coherence_summary) : "";
   const heroHTML = `
     <section class="album-hero">
       <div class="album-hero-cover">${renderCoverHTML(alb.cover_hash, seed)}</div>
@@ -1787,15 +1887,15 @@ function renderAlbumDetail(opts = {}) {
         <div class="album-hero-artist">${esc(alb.artist)}</div>
         <div class="album-hero-facts">
           <span class="chip ${badgeCls}"><i class="chip-dot"></i>${esc(badgeTxt)}</span>
-          ${alb.coherence_summary ? `<span class="fact-pill">${esc(alb.coherence_summary)}</span>` : ""}
+          ${coherenceTxt ? `<span class="fact-pill">${esc(coherenceTxt)}</span>` : ""}
         </div>
       </div>
       <div class="album-hero-actions">
         ${pdfActionsHTML}
-        <button class="btn-secondary" id="btn-alb-save-diag" title="Save sanitized forensic diagnostic JSON for this album">Save Album Diagnostic JSON</button>
-        <button class="btn-ghost" id="btn-alb-report-issue" title="Open guided GitHub Verdict Issue reporting modal">Report Album Issue...</button>
-        <button class="btn-ghost" id="btn-alb-rescan">Re-verify album</button>
-        <button class="btn-ghost btn-ghost-danger" id="btn-alb-remove">Remove from library</button>
+        <button class="btn-secondary" id="btn-alb-save-diag" title="${esc(t(state.lang, "albumDetail.saveDiagTitle"))}">${esc(t(state.lang, "albumDetail.saveDiag"))}</button>
+        <button class="btn-ghost" id="btn-alb-report-issue" title="${esc(t(state.lang, "albumDetail.reportIssueTitle"))}">${esc(t(state.lang, "albumDetail.reportIssue"))}</button>
+        <button class="btn-ghost" id="btn-alb-rescan">${esc(t(state.lang, "albumDetail.reverify"))}</button>
+        <button class="btn-ghost btn-ghost-danger" id="btn-alb-remove">${esc(t(state.lang, "albumDetail.remove"))}</button>
       </div>
     </section>`;
 
@@ -1806,14 +1906,14 @@ function renderAlbumDetail(opts = {}) {
   const runGenerateDefaultPdf = async () => {
     if (!api()) return;
     closeAlbumPdfPopover();
-    showToast("Generating album PDF report…");
+    showToast(t(state.lang, "toast.generatingAlbumPdf"));
     await api().generate_album_pdf(alb.id, "album", "");
   };
   const runSaveCustomPdf = async () => {
     if (!api()) return;
     closeAlbumPdfPopover();
     const res = await api().generate_album_pdf(alb.id, "custom", "");
-    if (res && !res.cancelled) showToast("Generating PDF in selected folder…");
+    if (res && !res.cancelled) showToast(t(state.lang, "toast.generatingPdfInFolder"));
   };
 
   if (existingPdfPath) {
@@ -1823,7 +1923,7 @@ function renderAlbumDetail(opts = {}) {
       const res = await api().open_external_path(existingPdfPath);
       if (res && !res.ok) {
         clearMissingAlbumPdf(alb.id);
-        showToast("Previous PDF was moved or deleted — click Generate PDF Report to recreate it");
+        showToast(t(state.lang, "toast.pdfMovedOrDeleted"));
       }
     };
     $("#btn-alb-pdf-caret").onclick = (e) => {
@@ -1843,7 +1943,7 @@ function renderAlbumDetail(opts = {}) {
       const res = await api().reveal_in_explorer(existingPdfPath);
       if (res && !res.ok) {
         clearMissingAlbumPdf(alb.id);
-        showToast(res.error || "PDF file is no longer on disk");
+        showToast(res.error || t(state.lang, "toast.pdfMissingDisk"));
       }
     };
     $("#btn-alb-pdf-regen").onclick = runGenerateDefaultPdf;
@@ -1872,9 +1972,9 @@ function renderAlbumDetail(opts = {}) {
     const res = await api().reverify_album(alb.id);
     if (res.ok) {
       clearMissingAlbumPdf(alb.id);
-      showToast(`Queued "${alb.title}" for re-verification`);
+      showToast(t(state.lang, "toast.queuedAlbum", { title: alb.title }));
     } else {
-      showToast(res.error || "Could not re-verify album");
+      showToast(res.error || t(state.lang, "toast.couldNotReverifyAlbum"));
     }
   };
   $("#btn-alb-remove").onclick = () => {
@@ -1906,7 +2006,7 @@ function updateTrackSelectBar() {
     state.selectedTrackIds.has(Number(t.id))
   );
   const n = selectedTracks.length || state.selectedTrackIds.size;
-  $("#sel-tracks-count").textContent = `${n} selected`;
+  $("#sel-tracks-count").textContent = t(state.lang, "select.count", { n });
   const revBtn = $("#btn-sel-tracks-review");
   const unrevBtn = $("#btn-sel-tracks-unreview");
   if (n === 0) {
@@ -2056,30 +2156,30 @@ function openTrackContextMenu(trackIds, pos) {
 
   let html = "";
   if (count === 1) {
-    const t = targetTracks[0];
-    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="inspect">Inspect track</button>`;
+    const tr = targetTracks[0];
+    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="inspect">${esc(t(state.lang, "ctx.inspectTrack"))}</button>`;
     if (anyUnreviewed) {
-      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="review">Mark reviewed</button>`;
+      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="review">${esc(t(state.lang, "ctx.markReviewed"))}</button>`;
     }
     if (anyReviewed) {
-      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="unreview">Restore flag</button>`;
+      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="unreview">${esc(t(state.lang, "ctx.restoreFlag"))}</button>`;
     }
-    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="select">Select multiple tracks</button>`;
+    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="select">${esc(t(state.lang, "ctx.selectMultipleTracks"))}</button>`;
     html += `<div class="ctx-sep" role="separator"></div>`;
-    if (t.album_id != null && state.view !== "album_detail") {
-      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="open-album">Open album</button>`;
+    if (tr.album_id != null && state.view !== "album_detail") {
+      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="open-album">${esc(t(state.lang, "ctx.openAlbum"))}</button>`;
     }
-    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="reveal">Reveal in File Explorer</button>`;
+    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="reveal">${esc(t(state.lang, "ctx.revealExplorer"))}</button>`;
   } else {
     if (anyUnreviewed) {
-      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="review">Mark ${count} tracks reviewed</button>`;
+      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="review">${esc(t(state.lang, "ctx.markNReviewed", { n: count }))}</button>`;
     }
     if (anyReviewed) {
-      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="unreview">Restore ${count} tracks flag</button>`;
+      html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="unreview">${esc(t(state.lang, "ctx.restoreNFlag", { n: count }))}</button>`;
     }
     html += `<div class="ctx-sep" role="separator"></div>`;
-    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="select-all">Select all (${state.tracks.length})</button>`;
-    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="clear">Clear selection</button>`;
+    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="select-all">${esc(t(state.lang, "ctx.selectAllN", { n: state.tracks.length }))}</button>`;
+    html += `<button type="button" class="ctx-item" role="menuitem" data-tctx-action="clear">${esc(t(state.lang, "ctx.clearSelection"))}</button>`;
   }
   menu.innerHTML = html;
   menu.hidden = false;
@@ -2112,7 +2212,7 @@ function openTrackContextMenu(trackIds, pos) {
         openAlbumById(firstTrack.album_id);
       } else if (action === "reveal" && firstTrack && firstTrack.file_path && api()) {
         const res = await api().reveal_in_explorer(firstTrack.file_path);
-        if (!res.ok) showToast(res.error || "Could not open Explorer");
+        if (!res.ok) showToast(res.error || t(state.lang, "toast.couldNotOpenExplorer"));
       } else if (action === "select-all") {
         selectAllVisibleTracks();
       } else if (action === "clear") {
@@ -2149,7 +2249,7 @@ async function applyTracksReviewed(trackIds, reviewed, note = null) {
 
   const res = await api().set_tracks_reviewed(ids, reviewed, note);
   if (!res || !res.ok) {
-    showToast((res && res.error) || "Could not update review status");
+    showToast((res && res.error) || t(state.lang, "toast.couldNotUpdateReview"));
     return;
   }
 
@@ -2199,19 +2299,15 @@ async function applyTracksReviewed(trackIds, reviewed, note = null) {
 
   if (ids.length === 1) {
     const tr =
-      updatedById.get(ids[0]) || prevTracks.find((t) => Number(t.id) === ids[0]);
+      updatedById.get(ids[0]) || prevTracks.find((x) => Number(x.id) === ids[0]);
     const title = tr ? tr.title : "track";
     showToast(
-      reviewed
-        ? `Marked "${title}" as reviewed`
-        : `Restored "${title}" to Needs Review`
+      t(state.lang, reviewed ? "toast.markedOneReviewed" : "toast.restoredOneReview", { title })
     );
   } else {
     const count = Number(res.updated || ids.length);
     showToast(
-      reviewed
-        ? `Marked ${count} tracks as reviewed`
-        : `Restored ${count} tracks to Needs Review`
+      t(state.lang, reviewed ? "toast.markedManyReviewed" : "toast.restoredManyReview", { n: count })
     );
   }
 }
@@ -2224,32 +2320,32 @@ function detachVirtualScroll() {
   }
 }
 
-function renderTrackRowHTML(t, showAlbum) {
-  const sr = Number(t.sample_rate || 44100);
+function renderTrackRowHTML(tr, showAlbum) {
+  const sr = Number(tr.sample_rate || 44100);
   const nyq = sr / 2;
-  const ceiling = Number(t.ceiling_hz || 0);
+  const ceiling = Number(tr.ceiling_hz || 0);
   const pct = nyq > 0 && ceiling > 0 ? Math.min(100, Math.round((ceiling / nyq) * 100)) : 0;
-  const cls = t.verdict_class || "neutral";
+  const cls = tr.verdict_class || "neutral";
   const barColor = cls === "ok" ? "var(--ok)" : (cls === "warn" ? "var(--warn)" : (cls === "bad" ? "var(--bad)" : "var(--neutral)"));
-  const chipCls = t.reviewed ? "neutral" : cls;
-  const idNum = Number(t.id);
+  const chipCls = tr.reviewed ? "neutral" : cls;
+  const idNum = Number(tr.id);
   const isInspected = state.selectedTrack && Number(state.selectedTrack.id) === idNum;
   const isMultiSel = state.selectedTrackIds.has(idNum);
   const sel = isInspected ? "selected" : "";
   const multiSel = isMultiSel ? "multi-selected" : "";
   const ariaSel = isInspected || isMultiSel ? ' aria-selected="true"' : "";
-  const rev = t.reviewed ? "reviewed" : "";
-  const seed = `${t.album_artist || t.artist || ""}-${t.album_title || ""}`;
-  const fmtText = t.bit_depth && t.sample_rate
-    ? `${t.bit_depth}/${formatRateCompact(t.sample_rate)}`
+  const rev = tr.reviewed ? "reviewed" : "";
+  const seed = `${tr.album_artist || tr.artist || ""}-${tr.album_title || ""}`;
+  const fmtText = tr.bit_depth && tr.sample_rate
+    ? `${tr.bit_depth}/${formatRateCompact(tr.sample_rate)}`
     : "—";
-  const scoreTxt = (cls === "neutral" || t.score == null) ? "—" : Math.round(Number(t.score));
-  const md5 = String(t.md5_status || "");
+  const scoreTxt = (cls === "neutral" || tr.score == null) ? "—" : Math.round(Number(tr.score));
+  const md5 = String(tr.md5_status || "");
   const md5Glyph = md5 === "match" ? "✓" : (md5 === "mismatch" ? "✕" : "—");
   const md5Color = md5 === "match" ? "var(--ok)" : (md5 === "mismatch" ? "var(--bad)" : "var(--text-tertiary)");
 
-  const trackArtist = String(t.artist || "").trim();
-  const displayArtist = trackArtist || String(t.album_artist || "").trim();
+  const trackArtist = String(tr.artist || "").trim();
+  const displayArtist = trackArtist || String(tr.album_artist || "").trim();
   const activeAlbArtist = state.activeAlbum ? String(state.activeAlbum.artist || "").trim() : "";
   const showDetailArtist = !showAlbum
     && trackArtist.length > 0
@@ -2259,22 +2355,23 @@ function renderTrackRowHTML(t, showAlbum) {
       || trackArtist.toLowerCase() !== activeAlbArtist.toLowerCase()
     );
   const subText = showAlbum
-    ? (displayArtist + (t.album_title ? (displayArtist ? " — " : "") + t.album_title : ""))
+    ? (displayArtist + (tr.album_title ? (displayArtist ? " — " : "") + tr.album_title : ""))
     : (showDetailArtist ? trackArtist : "");
+  const findingLabel = tr.primary_finding ? translatePrimaryFinding(state.lang, tr.primary_finding) : "—";
 
   return `
-    <tr class="track-row ${sel} ${multiSel} ${rev}" data-track-id="${t.id}"${ariaSel}>
-      <td class="mono" style="color:var(--text-tertiary)">${esc(t.track_number || "—")}</td>
+    <tr class="track-row ${sel} ${multiSel} ${rev}" data-track-id="${tr.id}"${ariaSel}>
+      <td class="mono" style="color:var(--text-tertiary)">${esc(tr.track_number || "—")}</td>
       <td>
         <div class="cell-track">
-          ${showAlbum ? `<div class="mini-cover">${renderCoverHTML(t.cover_hash, seed)}</div>` : ""}
+          ${showAlbum ? `<div class="mini-cover">${renderCoverHTML(tr.cover_hash, seed)}</div>` : ""}
           <div class="track-text">
-            <div class="track-name" title="${esc(t.title)}">${esc(t.title)}</div>
+            <div class="track-name" title="${esc(tr.title)}">${esc(tr.title)}</div>
             ${subText ? `<div class="track-sub" title="${esc(subText)}">${esc(subText)}</div>` : ""}
           </div>
         </div>
       </td>
-      <td><span class="chip ${chipCls}"><i class="chip-dot"></i>${esc(shortVerdictLabel(t))}</span></td>
+      <td><span class="chip ${chipCls}"><i class="chip-dot"></i>${esc(shortVerdictLabel(tr))}</span></td>
       <td class="right mono" style="font-weight:550">${scoreTxt}</td>
       <td class="col-format mono" style="color:var(--text-secondary)">${esc(fmtText)}</td>
       <td class="col-ceiling">
@@ -2283,7 +2380,7 @@ function renderTrackRowHTML(t, showAlbum) {
           <span class="mono" style="font-size:11.5px;color:var(--text-secondary)">${ceiling > 0 ? (ceiling / 1000).toFixed(1) + "k" : "—"}</span>
         </div>
       </td>
-      <td class="col-evidence"><span class="finding-tag">${esc(t.primary_finding || "—")}</span></td>
+      <td class="col-evidence"><span class="finding-tag">${esc(findingLabel)}</span></td>
       <td class="col-md5 right mono" style="color:${md5Color}">${md5Glyph}</td>
     </tr>`;
 }
@@ -2304,13 +2401,13 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "", opts = {}
       <thead>
         <tr>
           <th style="width:54px;padding-right:4px" data-sort="num">#</th>
-          <th data-sort="title">${showAlbum ? "Track / Album" : "Track"}</th>
-          <th style="width:136px" data-sort="verdict">Verdict</th>
-          <th style="width:62px" class="right" data-sort="score">Score</th>
-          <th class="col-format" style="width:104px" data-sort="sr">Format</th>
-          <th class="col-ceiling" style="width:104px" data-sort="ceiling">Ceiling</th>
-          <th class="col-evidence" style="width:146px" data-sort="finding">Evidence</th>
-          <th class="col-md5 right" style="width:54px">MD5</th>
+          <th data-sort="title">${esc(t(state.lang, showAlbum ? "tracks.colTitleAlbum" : "tracks.colTitle"))}</th>
+          <th style="width:136px" data-sort="verdict">${esc(t(state.lang, "tracks.colVerdict"))}</th>
+          <th style="width:62px" class="right" data-sort="score">${esc(t(state.lang, "tracks.colScore"))}</th>
+          <th class="col-format" style="width:104px" data-sort="sr">${esc(t(state.lang, "tracks.colFormat"))}</th>
+          <th class="col-ceiling" style="width:104px" data-sort="ceiling">${esc(t(state.lang, "tracks.colCeiling"))}</th>
+          <th class="col-evidence" style="width:146px" data-sort="finding">${esc(t(state.lang, "tracks.colEvidence"))}</th>
+          <th class="col-md5 right" style="width:54px">${esc(t(state.lang, "tracks.colMd5"))}</th>
         </tr>
       </thead>
       <tbody id="track-tbody"></tbody>
@@ -2332,29 +2429,29 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "", opts = {}
   });
 
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="8" style="padding:48px;text-align:center;color:var(--text-tertiary)">No tracks match the current filter.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" style="padding:48px;text-align:center;color:var(--text-tertiary)">${esc(t(state.lang, "tracks.empty"))}</td></tr>`;
     vp.scrollTop = 0;
     return;
   }
 
   // Insert fixed-height multi-disc section headers in Album Detail when >1 disc is present.
-  let displayRows = rows.map((t) => ({ _discHeader: false, track: t }));
+  let displayRows = rows.map((tr) => ({ _discHeader: false, track: tr }));
   if (!showAlbum && state.view === "album_detail" && state.sortKey === "num" && !state.sortDesc) {
-    const parseDisc = (t) => {
-      const n = Number.parseInt(String(t.disc_number || ""), 10);
+    const parseDisc = (tr) => {
+      const n = Number.parseInt(String(tr.disc_number || ""), 10);
       return Number.isFinite(n) && n > 0 ? n : 1;
     };
     const distinctDiscs = new Set(rows.map(parseDisc));
     if (distinctDiscs.size > 1) {
       displayRows = [];
       let curDisc = null;
-      for (const t of rows) {
-        const d = parseDisc(t);
+      for (const tr of rows) {
+        const d = parseDisc(tr);
         if (d !== curDisc) {
           curDisc = d;
           displayRows.push({ _discHeader: true, disc: d });
         }
-        displayRows.push({ _discHeader: false, track: t });
+        displayRows.push({ _discHeader: false, track: tr });
       }
     }
   }
@@ -2367,7 +2464,7 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "", opts = {}
     const viewH = vp.clientHeight || 680;
     const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
     const endIdx = Math.min(displayRows.length, Math.ceil((scrollTop + viewH) / ROW_HEIGHT) + OVERSCAN);
-    const key = `${startIdx}:${endIdx}:${state.selectedTrack ? state.selectedTrack.id : ""}:${state.trackSelectionRev}`;
+    const key = `${startIdx}:${endIdx}:${state.selectedTrack ? state.selectedTrack.id : ""}:${state.trackSelectionRev}:${state.lang}`;
     if (!force && key === lastRange) return;
     lastRange = key;
 
@@ -2378,7 +2475,7 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "", opts = {}
     for (let i = startIdx; i < endIdx; i++) {
       const item = displayRows[i];
       if (item._discHeader) {
-        html += `<tr class="disc-header-row"><td colspan="8">Disc ${item.disc}</td></tr>`;
+        html += `<tr class="disc-header-row"><td colspan="8">${esc(t(state.lang, "tracks.disc", { n: item.disc }))}</td></tr>`;
       } else {
         html += renderTrackRowHTML(item.track, showAlbum);
       }
@@ -2386,6 +2483,12 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "", opts = {}
     if (botPad > 0) html += `<tr class="spacer-row" style="height:${botPad}px"><td colspan="1"></td></tr>`;
     tbody.innerHTML = html;
     attachCoverFallbacks(tbody);
+  };
+
+  tbody.onmousedown = (e) => {
+    if (e.shiftKey && e.target.closest("tr.track-row[data-track-id]")) {
+      e.preventDefault();
+    }
   };
 
   tbody.onclick = (e) => {
@@ -2396,6 +2499,8 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "", opts = {}
     closeTrackContextMenu();
 
     if (e.shiftKey) {
+      e.preventDefault();
+      window.getSelection()?.removeAllRanges();
       const orderedIds = state.tracks.map((t) => Number(t.id));
       const anchorId =
         state.lastClickedTrackId != null
@@ -2516,31 +2621,31 @@ function renderQuickDrop() {
   const hasResults = state.dropResults.length > 0;
   const pdfBtnHTML = !state.dropRunning && hasResults
     ? (state.dropPdfs.length
-      ? `<button class="btn-secondary" id="btn-drop-open-pdf">Open PDF</button>`
-      : `<button class="btn-secondary" id="btn-drop-gen-pdf" ${state.dropPdfGenerating ? "disabled" : ""}>${state.dropPdfGenerating ? "Generating PDF…" : "Generate PDF"}</button>`)
+      ? `<button class="btn-secondary" id="btn-drop-open-pdf">${esc(t(state.lang, "albumDetail.openPdf"))}</button>`
+      : `<button class="btn-secondary" id="btn-drop-gen-pdf" ${state.dropPdfGenerating ? "disabled" : ""}>${esc(t(state.lang, state.dropPdfGenerating ? "drop.generatingPdf" : "drop.genPdfShort"))}</button>`)
     : "";
   const batchHTML = (state.dropRunning || hasResults) ? `
     <div class="live-batch-box">
       <div class="live-batch-head">
         <span style="font-weight:550;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-          ${state.dropRunning ? "Auditing" : "Audit Complete"} · ${esc(state.dropTarget ? state.dropTarget.split(/[\\/]/).pop() : "Quick Drop")}
+          ${esc(t(state.lang, state.dropRunning ? "drop.auditing" : "drop.auditComplete"))} · ${esc(state.dropTarget ? state.dropTarget.split(/[\\/]/).pop() : t(state.lang, "view.drop"))}
         </span>
         <div class="live-batch-actions">
-          <span class="mono" style="color:var(--text-tertiary)">${state.dropResults.length} track${state.dropResults.length === 1 ? "" : "s"}</span>
-          ${state.dropRunning ? `<button class="btn-ghost" id="btn-drop-cancel">Cancel</button>` : ""}
+          <span class="mono" style="color:var(--text-tertiary)">${esc(t(state.lang, state.dropResults.length === 1 ? "view.metaTrackOne" : "view.metaTrackMany", { n: state.dropResults.length }))}</span>
+          ${state.dropRunning ? `<button class="btn-ghost" id="btn-drop-cancel">${esc(t(state.lang, "drop.cancel"))}</button>` : ""}
           ${pdfBtnHTML}
-          ${!state.dropRunning && hasResults ? `<button class="btn-secondary" id="btn-drop-save-diag" title="Save sanitized forensic diagnostic JSON for this batch">Save Album Diagnostic JSON</button>` : ""}
-          ${!state.dropRunning && hasResults ? `<button class="btn-ghost" id="btn-drop-report-issue" title="Open guided GitHub Verdict Issue reporting modal">Report Album Issue...</button>` : ""}
-          ${!state.dropRunning && hasResults ? `<button class="btn-primary" id="btn-drop-promote">Add to Library</button>` : ""}
+          ${!state.dropRunning && hasResults ? `<button class="btn-secondary" id="btn-drop-save-diag" title="${esc(t(state.lang, "albumDetail.saveDiagTitle"))}">${esc(t(state.lang, "albumDetail.saveDiag"))}</button>` : ""}
+          ${!state.dropRunning && hasResults ? `<button class="btn-ghost" id="btn-drop-report-issue" title="${esc(t(state.lang, "albumDetail.reportIssueTitle"))}">${esc(t(state.lang, "albumDetail.reportIssue"))}</button>` : ""}
+          ${!state.dropRunning && hasResults ? `<button class="btn-primary" id="btn-drop-promote">${esc(t(state.lang, "drop.addToLibrary"))}</button>` : ""}
         </div>
       </div>
-      ${state.dropResults.map((t, idx) => `
+      ${state.dropResults.map((tr, idx) => `
         <button class="recent-row" data-drop-idx="${idx}">
-          <span class="mono" style="color:var(--text-tertiary);width:24px">${esc(t.track_number || String(idx + 1).padStart(2, "0"))}</span>
-          <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500">${esc(t.title)}</span>
-          <span class="finding-tag">${esc(t.primary_finding)}</span>
-          <span class="chip ${t.verdict_class}"><i class="chip-dot"></i>${esc(shortVerdictLabel(t))}</span>
-          <span class="mono" style="width:30px;text-align:right">${t.score != null ? Math.round(t.score) : "—"}</span>
+          <span class="mono" style="color:var(--text-tertiary);width:24px">${esc(tr.track_number || String(idx + 1).padStart(2, "0"))}</span>
+          <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500">${esc(tr.title)}</span>
+          <span class="finding-tag">${esc(translatePrimaryFinding(state.lang, tr.primary_finding))}</span>
+          <span class="chip ${tr.verdict_class}"><i class="chip-dot"></i>${esc(shortVerdictLabel(tr))}</span>
+          <span class="mono" style="width:30px;text-align:right">${tr.score != null ? Math.round(tr.score) : "—"}</span>
         </button>
       `).join("")}
     </div>` : "";
@@ -2548,31 +2653,35 @@ function renderQuickDrop() {
   const libraryHintHTML = state.counts.albums === 0 ? `
     <div class="drop-library-card">
       <div style="min-width:0">
-        <div class="drop-library-title">Want to index a full collection?</div>
-        <div class="drop-library-sub">Optionally connect a root music folder to browse albums offline and track flagged files — Quick Drop never indexes your library automatically.</div>
+        <div class="drop-library-title">${esc(t(state.lang, "drop.libCardTitle"))}</div>
+        <div class="drop-library-sub">${esc(t(state.lang, "drop.libCardSub"))}</div>
       </div>
-      <button class="btn-secondary" id="btn-drop-add-lib" style="flex-shrink:0">Add Library Folder…</button>
+      <button class="btn-secondary" id="btn-drop-add-lib" style="flex-shrink:0">${esc(t(state.lang, "nav.addLibraryFolder"))}</button>
     </div>` : "";
 
   const recentHTML = state.recentQuickDrops.length ? `
     <div class="recent-head">
-      <span>Recently Checked</span>
+      <span>${esc(t(state.lang, "drop.recentTitle"))}</span>
       <div class="recent-head-actions">
-        <span class="recent-head-hint">Click to re-audit</span>
-        <button type="button" class="recent-clear-btn" id="btn-drop-clear-recent" title="Clear recently checked history (does not delete files or library albums)">Clear all</button>
+        <span class="recent-head-hint">${esc(t(state.lang, "drop.recentHint"))}</span>
+        <button type="button" class="recent-clear-btn" id="btn-drop-clear-recent" title="${esc(t(state.lang, "drop.clearAllTitle"))}">${esc(t(state.lang, "drop.clearAll"))}</button>
       </div>
     </div>
     <div class="recent-list">
       ${state.recentQuickDrops.map((r) => `
         <div class="recent-item">
-          <button type="button" class="recent-row" data-recent-path="${esc(r.path)}" title="Click to re-audit ${esc(r.label)}">
+          <button type="button" class="recent-row" data-recent-path="${esc(r.path)}" title="${esc(t(state.lang, "drop.reauditTitle", { label: r.label }))}">
             <div style="flex:1;min-width:0">
               <div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.label)}</div>
-              <div style="font-size:11.5px;color:var(--text-tertiary)">${r.track_count} ${Number(r.track_count) === 1 ? "track" : "tracks"} · ${r.flagged_count} flagged · Engine ${esc(r.engine_version || state.engineVersion)}</div>
+              <div style="font-size:11.5px;color:var(--text-tertiary)">${esc(t(state.lang, "drop.recentMeta", {
+                tracks: t(state.lang, Number(r.track_count) === 1 ? "view.metaTrackOne" : "view.metaTrackMany", { n: r.track_count }),
+                flagged: r.flagged_count,
+                ver: r.engine_version || state.engineVersion,
+              }))}</div>
             </div>
             <span class="tabular" style="font-size:11.5px;color:var(--text-tertiary)">${esc((r.scanned_at || "").slice(0, 10))}</span>
           </button>
-          <button type="button" class="recent-remove-btn" data-remove-recent-id="${r.id}" title="Remove from recently checked list" aria-label="Remove ${esc(r.label)} from recently checked list">
+          <button type="button" class="recent-remove-btn" data-remove-recent-id="${r.id}" title="${esc(t(state.lang, "drop.removeRecentTitle"))}" aria-label="${esc(t(state.lang, "drop.removeRecentAria", { label: r.label }))}">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
@@ -2582,8 +2691,8 @@ function renderQuickDrop() {
   $("#viewport").innerHTML = `
     <div class="drop-wrap">
       <div class="drop-header">
-        <h2>Quick Forensic Drop</h2>
-        <p>Run a one-off audit on a single FLAC file, album, or multi-album folder without indexing your persistent library.</p>
+        <h2>${esc(t(state.lang, "drop.heading"))}</h2>
+        <p>${esc(t(state.lang, "drop.subheading"))}</p>
       </div>
 
       <div class="drop-panel">
@@ -2591,19 +2700,19 @@ function renderQuickDrop() {
           <div class="drop-icon drop-icon-falcon">
             ${FALCON_MARK_SVG("drop-falcon-svg")}
           </div>
-          <div class="drop-title">Drop a .flac file, album, or multi-album folder here</div>
-          <div class="drop-sub">One-off audit only · does not index your library · leaves source files untouched</div>
+          <div class="drop-title">${esc(t(state.lang, "drop.zoneTitle"))}</div>
+          <div class="drop-sub">${esc(t(state.lang, "drop.zoneSub"))}</div>
           <div class="drop-actions">
-            <button class="btn-primary" id="btn-drop-browse-dir">Select folder…</button>
-            <button class="btn-secondary" id="btn-drop-browse-file">Select .flac…</button>
+            <button class="btn-primary" id="btn-drop-browse-dir">${esc(t(state.lang, "drop.selectFolder"))}</button>
+            <button class="btn-secondary" id="btn-drop-browse-file">${esc(t(state.lang, "drop.selectFlac"))}</button>
           </div>
         </div>
 
         <div class="drop-options">
-          <label class="opt-check"><input type="checkbox" id="chk-drop-pdf" ${state.dropPdf ? "checked" : ""}> Generate PDF report</label>
-          <label class="opt-check"><input type="checkbox" id="chk-drop-nocache" ${state.dropIgnoreCache ? "checked" : ""}> Ignore cache</label>
+          <label class="opt-check"><input type="checkbox" id="chk-drop-pdf" ${state.dropPdf ? "checked" : ""}> ${esc(t(state.lang, "drop.genPdf"))}</label>
+          <label class="opt-check"><input type="checkbox" id="chk-drop-nocache" ${state.dropIgnoreCache ? "checked" : ""}> ${esc(t(state.lang, "drop.ignoreCache"))}</label>
           <div class="opt-select">
-            <span>Workers</span>
+            <span>${esc(t(state.lang, "drop.workers"))}</span>
             <select id="sel-drop-workers">${workerOpts}</select>
           </div>
         </div>
@@ -2611,19 +2720,19 @@ function renderQuickDrop() {
 
       ${state.dropPdf ? `
         <div class="drop-options drop-pdf-card">
-          <div class="drop-pdf-kicker">PDF destination</div>
+          <div class="drop-pdf-kicker">${esc(t(state.lang, "drop.pdfDest"))}</div>
           <label class="opt-check">
             <input type="radio" name="pdf-dest" value="album" ${state.dropPdfDest === "album" ? "checked" : ""}>
-            <span>Save in each album folder <span style="color:var(--text-tertiary);margin-left:4px">(&lt;Album&gt; - FLAC Verifier.pdf)</span></span>
+            <span>${esc(t(state.lang, "drop.pdfAlbum"))} <span style="color:var(--text-tertiary);margin-left:4px">${esc(t(state.lang, "drop.pdfHint"))}</span></span>
           </label>
           <label class="opt-check">
             <input type="radio" name="pdf-dest" value="custom" ${state.dropPdfDest === "custom" ? "checked" : ""}>
-            <span>Save in custom folder… <span style="color:var(--text-tertiary);margin-left:4px">(&lt;Album&gt; - FLAC Verifier.pdf)</span></span>
+            <span>${esc(t(state.lang, "drop.pdfCustom"))} <span style="color:var(--text-tertiary);margin-left:4px">${esc(t(state.lang, "drop.pdfHint"))}</span></span>
           </label>
           ${state.dropPdfDest === "custom" ? `
             <div class="drop-pdf-dir-row">
-              <input class="text-input" id="inp-pdf-dir" type="text" placeholder="Choose destination folder…" value="${esc(state.dropCustomPdfDir)}">
-              <button class="btn-secondary" id="btn-pick-pdf-dir">Browse…</button>
+              <input class="text-input" id="inp-pdf-dir" type="text" placeholder="${esc(t(state.lang, "drop.pdfPlaceholder"))}" value="${esc(state.dropCustomPdfDir)}">
+              <button class="btn-secondary" id="btn-pick-pdf-dir">${esc(t(state.lang, "drop.browse"))}</button>
             </div>
           ` : ""}
         </div>
@@ -2714,7 +2823,10 @@ function renderQuickDrop() {
         state.counts = res.counts || state.counts;
         renderSidebarChrome();
         renderQuickDrop();
-        showToast(`Added ${res.added_albums} album${res.added_albums === 1 ? "" : "s"} to Library`);
+        showToast(t(state.lang, "toast.promotedAlbums", {
+          n: res.added_albums,
+          albumWord: t(state.lang, res.added_albums === 1 ? "nav.folderAlbumOne" : "nav.folderAlbumMany", { n: res.added_albums }).replace(/^\d+\s*/, ""),
+        }));
       }
     };
   }
@@ -2764,9 +2876,9 @@ function renderQuickDrop() {
           ? res.recent_quick_drops
           : state.recentQuickDrops.filter((r) => Number(r.id) !== dropId);
         renderQuickDrop();
-        showToast("Removed from recently checked list");
+        showToast(t(state.lang, "toast.removedRecent"));
       } else {
-        showToast((res && res.error) || "Could not remove item from history");
+        showToast((res && res.error) || t(state.lang, "toast.couldNotRemoveRecent"));
       }
     };
   });
@@ -2778,9 +2890,9 @@ function renderQuickDrop() {
       if (res && res.ok) {
         state.recentQuickDrops = [];
         renderQuickDrop();
-        showToast("Cleared recently checked history");
+        showToast(t(state.lang, "toast.clearedRecent"));
       } else {
-        showToast((res && res.error) || "Could not clear recently checked history");
+        showToast((res && res.error) || t(state.lang, "toast.couldNotClearRecent"));
       }
     };
   }
@@ -2790,7 +2902,7 @@ async function generateQuickDropPdf() {
   if (!api() || state.dropPdfGenerating || state.dropRunning || !state.dropResults.length) return;
   state.dropPdfGenerating = true;
   if (state.view === "drop") renderQuickDrop();
-  showToast("Generating PDF report from audit results…");
+  showToast(t(state.lang, "toast.generatingDropPdf"));
   const destMode = state.dropPdfDest === "custom" ? "custom" : "album";
   const customDir = state.dropCustomPdfDir || state.settings.custom_pdf_dir || "";
   const res = await api().generate_quick_drop_pdf(destMode, customDir);
@@ -2808,7 +2920,7 @@ async function generateQuickDropPdf() {
 async function launchQuickDrop(targetPath) {
   if (!api()) return;
   if (state.dropPdf && state.dropPdfDest === "custom" && !state.dropCustomPdfDir) {
-    showToast("Select a custom destination folder for the PDF report");
+    showToast(t(state.lang, "toast.selectCustomPdfDir"));
     return;
   }
   clearTrackSelection({ repaint: false });
@@ -2822,8 +2934,7 @@ async function launchQuickDrop(targetPath) {
   state.dropRunning = true;
   renderSidebarChrome();
   $("#subbar").style.display = "none";
-  $("#view-title").textContent = "Quick Drop";
-  $("#view-meta").textContent = "Auditing…";
+  updateViewHeaderFromState();
   renderQuickDrop();
 
   const res = await api().start_quick_drop(
@@ -2836,7 +2947,8 @@ async function launchQuickDrop(targetPath) {
   );
   if (!res.ok) {
     state.dropRunning = false;
-    showToast(res.error || "Could not start Quick Drop");
+    showToast(res.error || t(state.lang, "toast.couldNotStartDrop"));
+    updateViewHeaderFromState();
     renderQuickDrop();
   }
 }
@@ -2911,34 +3023,40 @@ function resolveEvidenceDotColor(item, trackVerdictClass) {
   return "var(--ok)";
 }
 
-function renderInspector(t, opts = {}) {
-  if (!t) return;
-  const cls = t.verdict_class || "neutral";
+function renderInspector(tr, opts = {}) {
+  if (!tr) return;
+  const cls = tr.verdict_class || "neutral";
   const verdictColor = cls === "ok" ? "var(--ok)" : (cls === "warn" ? "var(--warn)" : (cls === "bad" ? "var(--bad)" : "var(--neutral)"));
-  const isLibTrack = typeof t.id === "number";
+  const isLibTrack = typeof tr.id === "number";
   $("#btn-mark-reviewed").hidden = !isLibTrack;
-  $("#lbl-reviewed").textContent = t.reviewed ? "Restore flag" : "Mark reviewed";
+  $("#lbl-reviewed").textContent = t(state.lang, tr.reviewed ? "select.restoreFlag" : "select.markReviewed");
   updateInspectorPdfButton();
 
-  const seed = `${t.album_artist || t.artist || ""}-${t.album_title || ""}`;
-  const md5 = String(t.md5_status || "");
+  const seed = `${tr.album_artist || tr.artist || ""}-${tr.album_title || ""}`;
+  const md5 = String(tr.md5_status || "");
   const md5Col = md5 === "match" ? "var(--ok)" : (md5 === "mismatch" ? "var(--bad)" : "var(--text-secondary)");
-  const originLabel = originAxisLabel(t);
+  const originLabel = originAxisLabel(tr);
   const integrityLabel = integrityAxisLabel(md5);
-  const caveatText = integrityOriginCaveat(t);
-  const caveatHighlight = isMd5OkWithOriginFlag(t);
-  const arObj = t.accuraterip;
+  const caveatText = integrityOriginCaveat(tr);
+  const caveatHighlight = isMd5OkWithOriginFlag(tr);
+  const arObj = tr.accuraterip;
   const arLabel = arObj && arObj.aplica
     ? `v1 ${arObj.v1 || "—"} / v2 ${arObj.v2 || "—"}`
     : "—";
-  const evidence = Array.isArray(t.evidence) ? t.evidence : [];
-  const nyqKhz = t.sample_rate ? (Number(t.sample_rate) / 2000).toFixed(1) : "22.1";
-  const inspTitle = formatInspectorTitle(t);
-  const inspSub = formatInspectorSubtitle(t);
+  const evidence = Array.isArray(tr.evidence) ? tr.evidence : [];
+  const nyqKhz = tr.sample_rate ? (Number(tr.sample_rate) / 2000).toFixed(1) : "22.1";
+  const inspTitle = formatInspectorTitle(tr);
+  const inspSub = formatInspectorSubtitle(tr);
+  const drTip = translateTechGlossaryTerm(state.lang, "DR");
+  const arTip = translateTechGlossaryTerm(state.lang, "AccurateRip");
+  const verdictDisplay = translateVerdict(state.lang, tr.verdict || "INDETERMINATE", false);
+  const findingTxt = tr.primary_finding ? translatePrimaryFinding(state.lang, tr.primary_finding) : "—";
+  const cohRaw = (tr.album_coherence || "").split("·")[0].trim();
+  const cohTxt = cohRaw ? translateCoherenceSummary(state.lang, cohRaw) : "—";
 
   $("#insp-body").innerHTML = `
     <div class="insp-track-head">
-      <div class="insp-cover">${renderCoverHTML(t.cover_hash, seed)}</div>
+      <div class="insp-cover">${renderCoverHTML(tr.cover_hash, seed)}</div>
       <div style="min-width:0">
         <div class="insp-title">${esc(inspTitle)}</div>
         ${inspSub ? `<div class="insp-sub">${esc(inspSub)}</div>` : ""}
@@ -2946,62 +3064,62 @@ function renderInspector(t, opts = {}) {
     </div>
 
     <div class="verdict-card">
-      <div class="verdict-axis-kicker">Origin Analysis</div>
+      <div class="verdict-axis-kicker">${esc(t(state.lang, "insp.originAnalysis"))}</div>
       <div class="verdict-row">
-        <span class="verdict-word" style="color:${verdictColor}">${esc(String(t.verdict || "INDETERMINATE").toUpperCase())}</span>
-        <span class="verdict-score">${(cls !== "neutral" && t.score != null) ? `${Math.round(Number(t.score))}<small> /100</small>` : "—"}</span>
+        <span class="verdict-word" style="color:${verdictColor}">${esc(verdictDisplay)}</span>
+        <span class="verdict-score">${(cls !== "neutral" && tr.score != null) ? `${Math.round(Number(tr.score))}<small> /100</small>` : "—"}</span>
       </div>
       <div class="verdict-axis-sub">${esc(originLabel)}</div>
       <div class="specs-grid">
-        <div><span class="spec-k">Depth</span><span class="spec-v">${t.bit_depth ? `${t.bit_depth}-bit` : "—"}</span></div>
-        <div><span class="spec-k">Rate</span><span class="spec-v">${esc(formatRateFull(t.sample_rate))}</span></div>
-        <div><span class="spec-k"><span class="tech-term" data-tip="${esc(TECH_GLOSSARY.DR)}">DR</span></span><span class="spec-v">${t.dr != null ? `DR ${Math.round(Number(t.dr))}` : "—"}</span></div>
-        <div class="spec-cell-integrity"><span class="spec-k">Stream Integrity (MD5)</span><span class="spec-v" style="color:${md5Col}">${esc(integrityLabel)}</span></div>
+        <div><span class="spec-k">${esc(t(state.lang, "insp.depth"))}</span><span class="spec-v">${tr.bit_depth ? esc(t(state.lang, "insp.bitUnit", { n: tr.bit_depth })) : "—"}</span></div>
+        <div><span class="spec-k">${esc(t(state.lang, "insp.rate"))}</span><span class="spec-v">${esc(formatRateFull(tr.sample_rate))}</span></div>
+        <div><span class="spec-k"><span class="tech-term" data-tip="${esc(drTip)}">${esc(t(state.lang, "insp.dr"))}</span></span><span class="spec-v">${tr.dr != null ? `DR ${Math.round(Number(tr.dr))}` : "—"}</span></div>
+        <div class="spec-cell-integrity"><span class="spec-k">${esc(t(state.lang, "insp.streamIntegrity"))}</span><span class="spec-v" style="color:${md5Col}">${esc(integrityLabel)}</span></div>
       </div>
       <div class="axis-note${caveatHighlight ? " highlight" : ""}">${esc(caveatText)}</div>
     </div>
 
     <div class="spec-section">
       <div class="section-head">
-        <span class="section-title">Interactive Spectrogram</span>
+        <span class="section-title">${esc(t(state.lang, "insp.spectrogramTitle"))}</span>
         <div class="spec-controls">
-          <button class="mini-pill ${state.specZoom === "full" ? "active" : ""}" data-zoom="full">Full</button>
-          <button class="mini-pill ${state.specZoom === "high" ? "active" : ""}" data-zoom="high">Upper</button>
-          <button class="mini-pill ${state.specOverlay ? "active" : ""}" id="btn-overlay" title="Show/hide forensic markers and CD Nyquist reference">Markers</button>
-          <button class="mini-pill icon-pill" id="btn-spec-expand" title="Expand spectrogram">
+          <button class="mini-pill ${state.specZoom === "full" ? "active" : ""}" data-zoom="full">${esc(t(state.lang, "insp.zoomFull"))}</button>
+          <button class="mini-pill ${state.specZoom === "high" ? "active" : ""}" data-zoom="high">${esc(t(state.lang, "insp.zoomUpper"))}</button>
+          <button class="mini-pill ${state.specOverlay ? "active" : ""}" id="btn-overlay" title="${esc(t(state.lang, "insp.markersTitle"))}">${esc(t(state.lang, "insp.markers"))}</button>
+          <button class="mini-pill icon-pill" id="btn-spec-expand" title="${esc(t(state.lang, "insp.expandSpecTitle"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
           </button>
         </div>
       </div>
       <div class="spec-frame" id="spec-frame">
-        <canvas class="spec-canvas" id="spec-canvas" width="712" height="352" title="Click to expand spectrogram"></canvas>
-        <div class="spec-loading" id="spec-loading">Rendering spectrogram…</div>
+        <canvas class="spec-canvas" id="spec-canvas" width="712" height="352" title="${esc(t(state.lang, "insp.clickExpandTitle"))}"></canvas>
+        <div class="spec-loading" id="spec-loading">${esc(t(state.lang, "insp.renderingSpec"))}</div>
         <div class="spec-readout">
-          <span id="spec-cursor">Hover to inspect Hz / dBFS</span>
-          <span id="spec-range">0.0 – ${nyqKhz} kHz</span>
+          <span id="spec-cursor">${esc(t(state.lang, "insp.hoverPrompt"))}</span>
+          <span id="spec-range">0.0 - ${nyqKhz} kHz</span>
         </div>
       </div>
     </div>
 
-    <div class="section-head"><span class="section-title">Forensic Evidence</span></div>
+    <div class="section-head"><span class="section-title">${esc(t(state.lang, "insp.evidence"))}</span></div>
     <div class="evidence-list">
       ${evidence.length ? evidence.map((e) => {
         const c = resolveEvidenceDotColor(e, cls);
-        return `<div class="ev-item"><span class="ev-dot" style="background:${c}"></span><span>${formatEvidenceText(e.text)}</span></div>`;
+        return `<div class="ev-item"><span class="ev-dot" style="background:${c}"></span><span>${formatEvidenceText(translateCoreEvidence(state.lang, e.text))}</span></div>`;
       }).join("") : (cls === "neutral"
-        ? `<div class="ev-item"><span class="ev-dot" style="background:var(--neutral)"></span><span>Indeterminate: insufficient analyzable audio to issue a verdict.</span></div>`
+        ? `<div class="ev-item"><span class="ev-dot" style="background:var(--neutral)"></span><span>${esc(t(state.lang, "insp.emptyIndeterminate"))}</span></div>`
         : (cls === "bad" || cls === "warn"
-          ? `<div class="ev-item"><span class="ev-dot" style="background:var(--neutral)"></span><span>No detailed evidence recorded.</span></div>`
-          : `<div class="ev-item"><span class="ev-dot" style="background:var(--ok)"></span><span>No forensic defects detected.</span></div>`))}
+          ? `<div class="ev-item"><span class="ev-dot" style="background:var(--neutral)"></span><span>${esc(t(state.lang, "insp.emptyWarnBad"))}</span></div>`
+          : `<div class="ev-item"><span class="ev-dot" style="background:var(--ok)"></span><span>${esc(t(state.lang, "insp.emptyClean"))}</span></div>`))}
     </div>
 
-    <div class="section-head"><span class="section-title">Telemetry</span></div>
+    <div class="section-head"><span class="section-title">${esc(t(state.lang, "insp.telemetry"))}</span></div>
     <div class="kv-table">
-      <div class="kv-row"><span>Spectral ceiling</span><span>${t.ceiling_hz ? (Number(t.ceiling_hz) / 1000).toFixed(2) + " kHz" : "—"}</span></div>
-      <div class="kv-row"><span>Primary finding</span><span>${esc(t.primary_finding || "—")}</span></div>
-      <div class="kv-row"><span><span class="tech-term" data-tip="${esc(TECH_GLOSSARY.AccurateRip)}">AccurateRip CRC</span></span><span>${esc(arLabel)}</span></div>
-      <div class="kv-row"><span>Album coherence</span><span>${esc((t.album_coherence || "—").split("·")[0])}</span></div>
-      <div class="kv-row"><span>Engine cache</span><span>v${esc(t.engine_version || state.engineVersion)} · SQLite</span></div>
+      <div class="kv-row"><span>${esc(t(state.lang, "insp.spectralCeiling"))}</span><span>${tr.ceiling_hz ? (Number(tr.ceiling_hz) / 1000).toFixed(2) + " kHz" : "—"}</span></div>
+      <div class="kv-row"><span>${esc(t(state.lang, "insp.primaryFinding"))}</span><span>${esc(findingTxt)}</span></div>
+      <div class="kv-row"><span><span class="tech-term" data-tip="${esc(arTip)}">${esc(t(state.lang, "insp.accurateRip"))}</span></span><span>${esc(arLabel)}</span></div>
+      <div class="kv-row"><span>${esc(t(state.lang, "insp.albumCoherence"))}</span><span>${esc(cohTxt)}</span></div>
+      <div class="kv-row"><span>${esc(t(state.lang, "insp.engineCache"))}</span><span>${esc(t(state.lang, "insp.engineCacheVal", { ver: tr.engine_version || state.engineVersion }))}</span></div>
     </div>`;
 
   attachCoverFallbacks($("#insp-body"));
@@ -3009,18 +3127,18 @@ function renderInspector(t, opts = {}) {
   $$("[data-zoom]").forEach((b) => {
     b.onclick = () => {
       state.specZoom = b.dataset.zoom;
-      renderInspector(t);
+      renderInspector(tr);
     };
   });
   $("#btn-overlay").onclick = () => {
     state.specOverlay = !state.specOverlay;
-    renderInspector(t);
+    renderInspector(tr);
   };
-  $("#btn-spec-expand").onclick = () => openSpectrogramLightbox(t);
-  $("#spec-canvas").onclick = () => openSpectrogramLightbox(t);
+  $("#btn-spec-expand").onclick = () => openSpectrogramLightbox(tr);
+  $("#spec-canvas").onclick = () => openSpectrogramLightbox(tr);
 
   if (!opts.skipSpectrogram) {
-    loadAndDrawSpectrogram(t);
+    loadAndDrawSpectrogram(tr);
   }
 }
 
@@ -3030,10 +3148,10 @@ function updateMarkersButtonState(btn, markers) {
   btn.disabled = !hasMarkers;
   if (!hasMarkers) {
     btn.classList.remove("active");
-    btn.title = "No forensic markers on this track";
+    btn.title = t(state.lang, "insp.noMarkersTitle");
   } else {
     btn.classList.toggle("active", Boolean(state.specOverlay));
-    btn.title = "Show/hide forensic markers and CD Nyquist reference";
+    btn.title = t(state.lang, "insp.markersTitle");
   }
 }
 
@@ -3118,13 +3236,13 @@ function updateLightboxNavUI(track) {
   $("#lb-next-track").disabled = idx >= list.length - 1;
 }
 
-function updateLightboxHeaderMeta(t) {
-  $("#lb-spec-title").textContent = formatInspectorTitle(t);
-  $("#lb-spec-sub").textContent = formatInspectorSubtitle(t);
-  const fmtBits = t.bit_depth ? `${t.bit_depth}-bit` : "";
-  const fmtSr = t.sample_rate ? formatRateFull(t.sample_rate) : "";
+function updateLightboxHeaderMeta(tr) {
+  $("#lb-spec-title").textContent = formatInspectorTitle(tr);
+  $("#lb-spec-sub").textContent = formatInspectorSubtitle(tr);
+  const fmtBits = tr.bit_depth ? t(state.lang, "insp.bitUnit", { n: tr.bit_depth }) : "";
+  const fmtSr = tr.sample_rate ? formatRateFull(tr.sample_rate) : "";
   $("#lb-spec-format").textContent = [fmtBits, fmtSr].filter(Boolean).join(" · ");
-  updateLightboxNavUI(t);
+  updateLightboxNavUI(tr);
 }
 
 async function stepLightboxTrack(delta) {
@@ -3141,7 +3259,7 @@ async function stepLightboxTrack(delta) {
   const lbLoading = $("#lb-spec-loading");
   if (lbLoading) {
     lbLoading.hidden = false;
-    lbLoading.textContent = "Loading spectrogram…";
+    lbLoading.textContent = t(state.lang, "insp.loadingSpec");
   }
 
   if (typeof rawNext.id === "number" && api()) {
@@ -3170,7 +3288,7 @@ async function stepLightboxTrack(delta) {
   }
 
   if (!api()) {
-    if (lbLoading) lbLoading.textContent = "Spectrogram unavailable";
+    if (lbLoading) lbLoading.textContent = t(state.lang, "insp.specUnavailable");
     return;
   }
 
@@ -3184,7 +3302,7 @@ async function stepLightboxTrack(delta) {
     );
     if (navSeq !== state.lightboxNavSeq) return;
     if (!res || !res.ok) {
-      if (lbLoading) lbLoading.textContent = (res && res.error) || "Audio file offline or inaccessible";
+      if (lbLoading) lbLoading.textContent = (res && res.error) || t(state.lang, "insp.audioOffline");
       return;
     }
     if (cacheKey) {
@@ -3208,27 +3326,28 @@ async function stepLightboxTrack(delta) {
         zoom: state.specZoom,
         overlay: state.specOverlay,
         axes: false,
+        idlePrompt: t(state.lang, "insp.hoverPrompt"),
       });
     }
     prefetchNextTrackSpectrogram(trackObj, reqSeq);
   } catch (_) {
     if (navSeq !== state.lightboxNavSeq) return;
-    if (lbLoading) lbLoading.textContent = "Could not load spectrogram";
+    if (lbLoading) lbLoading.textContent = t(state.lang, "insp.specLoadError");
   }
 }
 
 function openSpectrogramLightbox(track) {
-  const t = track || state.selectedTrack;
-  if (!t) return;
-  const spec = state.specCache.get(t.file_path || "");
+  const tr = track || state.selectedTrack;
+  if (!tr) return;
+  const spec = state.specCache.get(tr.file_path || "");
   if (!spec || !spec.ok) {
-    showToast("Wait for the spectrogram to finish loading first");
+    showToast(t(state.lang, "toast.waitSpecFirst"));
     return;
   }
   state.lightboxSpecData = spec;
   const lbLoading = $("#lb-spec-loading");
   if (lbLoading) lbLoading.hidden = true;
-  updateLightboxHeaderMeta(t);
+  updateLightboxHeaderMeta(tr);
   $("#spec-modal").classList.add("open");
   drawLightboxSpectrogram();
 }
@@ -3245,12 +3364,14 @@ function drawLightboxSpectrogram() {
   updateMarkersButtonState($("#lb-markers-btn"), spec.markers);
   const canvas = $("#lb-spec-canvas");
   sizeSpectrogramCanvasHiDPI(canvas, 100, 100);
+  const idlePrompt = t(state.lang, "insp.hoverPrompt");
+  if ($("#lb-spec-cursor")) $("#lb-spec-cursor").textContent = idlePrompt;
   renderInteractiveSpectrogram(
     canvas,
     $("#lb-spec-cursor"),
     $("#lb-spec-range"),
     spec,
-    { zoom: state.specZoom, overlay: state.specOverlay, axes: true }
+    { zoom: state.specZoom, overlay: state.specOverlay, axes: true, idlePrompt }
   );
 }
 
@@ -3269,19 +3390,24 @@ async function loadAndDrawSpectrogram(track) {
     loading.hidden = true;
     updateMarkersButtonState($("#btn-overlay"), cached.markers);
     sizeSpectrogramCanvasHiDPI(canvas, 80, 60);
+    const idlePrompt = cached.offline_cache
+      ? t(state.lang, "insp.hoverPromptOffline")
+      : t(state.lang, "insp.hoverPrompt");
+    if (cursor) cursor.textContent = idlePrompt;
     renderInteractiveSpectrogram(canvas, cursor, range, cached, {
       zoom: state.specZoom,
       overlay: state.specOverlay,
       axes: false,
+      idlePrompt,
     });
     prefetchNextTrackSpectrogram(track, seq);
     return;
   }
 
   loading.hidden = false;
-  loading.textContent = "Rendering spectrogram…";
+  loading.textContent = t(state.lang, "insp.renderingSpec");
   if (!api()) {
-    loading.textContent = "Spectrogram unavailable offline";
+    loading.textContent = t(state.lang, "insp.specUnavailableOffline");
     return;
   }
 
@@ -3295,14 +3421,14 @@ async function loadAndDrawSpectrogram(track) {
     );
   } catch (err) {
     if (seq !== state.specRequestSeq) return;
-    loading.textContent = "Could not load spectrogram (audio file inaccessible)";
+    loading.textContent = t(state.lang, "insp.specLoadFailed");
     return;
   }
   if (seq !== state.specRequestSeq) return;
   if (res && res.request_id != null && Number(res.request_id) !== seq) return;
   if (res && res.cancelled) return;
   if (!res || !res.ok) {
-    loading.textContent = (res && res.error) || "Audio file offline or inaccessible";
+    loading.textContent = (res && res.error) || t(state.lang, "insp.audioOffline");
     return;
   }
   if (cacheKey) {
@@ -3315,13 +3441,17 @@ async function loadAndDrawSpectrogram(track) {
   loading.hidden = true;
   updateMarkersButtonState($("#btn-overlay"), res.markers);
   sizeSpectrogramCanvasHiDPI(canvas, 80, 60);
+  const idlePrompt = res.offline_cache
+    ? t(state.lang, "insp.hoverPromptOffline")
+    : t(state.lang, "insp.hoverPrompt");
   renderInteractiveSpectrogram(canvas, cursor, range, res, {
     zoom: state.specZoom,
     overlay: state.specOverlay,
     axes: false,
+    idlePrompt,
   });
   if (res.offline_cache && cursor) {
-    cursor.textContent = "Hover to inspect Hz / dBFS (offline cache)";
+    cursor.textContent = idlePrompt;
   }
   prefetchNextTrackSpectrogram(track, seq);
 }
@@ -3497,11 +3627,7 @@ async function flushLibraryViewRefresh() {
     await refreshOverview();
     await refreshCurrentView();
     if (terminal) {
-      showToast(
-        terminal === "cancelled"
-          ? "Library scan cancelled · completed albums saved"
-          : "Library scan complete"
-      );
+      showToast(t(state.lang, terminal === "cancelled" ? "toast.scanCancelledSaved" : "toast.scanComplete"));
     }
   } finally {
     libRefreshInFlight = false;
@@ -3531,7 +3657,7 @@ function scheduleQuickDropRender() {
   });
 }
 
-window.__flacOnEvent = async (ev) => {
+const onBackendEvent = async (ev) => {
   if (!ev || typeof ev !== "object") return;
   if (ev.lane === "library") {
     state.libraryStatus = {
@@ -3563,7 +3689,7 @@ window.__flacOnEvent = async (ev) => {
     } else if (ev.event === "finished" || ev.event === "cancelled") {
       scheduleLibraryViewRefresh(ev.event);
     } else if (ev.event === "up_to_date") {
-      showToast("All albums in folder are already up to date");
+      showToast(t(state.lang, "toast.albumsUpToDate"));
     }
   } else if (ev.lane === "quick_drop") {
     if (ev.event === "track_result" && ev.result) {
@@ -3584,17 +3710,17 @@ window.__flacOnEvent = async (ev) => {
         state.recentQuickDrops = boot.recent_quick_drops || state.recentQuickDrops;
       }
       if (state.view === "drop") {
-        $("#view-meta").textContent = "One-off forensic audit";
+        updateViewHeaderFromState();
         renderQuickDrop();
       }
       if (ev.event === "finished") {
         if (state.dropPdfs.length) {
           showPdfSavedToast(state.dropPdfs[0], state.dropPdfs.length - 1);
         } else {
-          showToast(`Audit finished · ${ev.track_count || 0} tracks`);
+          showToast(t(state.lang, "toast.dropAuditFinished", { n: ev.track_count || 0 }));
         }
       } else if (ev.event === "cancelled") {
-        showToast("Quick Drop cancelled");
+        showToast(t(state.lang, "toast.dropCancelled"));
       } else if (ev.errors && ev.errors.length) {
         showToast(ev.errors[0]);
       }
@@ -3612,7 +3738,7 @@ window.__flacOnEvent = async (ev) => {
       }
       showPdfSavedToast(ev.pdf_path);
     } else {
-      showToast(ev.error || "Could not generate PDF report");
+      showToast(ev.error || t(state.lang, "toast.couldNotGenPdf"));
     }
   } else if (ev.lane === "pdf" && ev.event === "quick_drop_pdf_done") {
     state.dropPdfGenerating = false;
@@ -3625,7 +3751,7 @@ window.__flacOnEvent = async (ev) => {
       showPdfSavedToast(paths[0], paths.length - 1);
     } else {
       if (state.view === "drop") renderQuickDrop();
-      showToast(ev.error || "Could not generate PDF report");
+      showToast(ev.error || t(state.lang, "toast.couldNotGenPdf"));
     }
   } else if (ev.lane === "updater") {
     if (ev.event === "update_available") {
@@ -3635,33 +3761,38 @@ window.__flacOnEvent = async (ev) => {
     } else if (ev.event === "download_started") {
       $("#upd-progress-wrap").hidden = false;
       $("#upd-progress-bar").style.width = "6%";
-      $("#upd-sub").textContent = `Downloading v${ev.version} & verifying SHA-256…`;
+      $("#upd-sub").textContent = t(state.lang, "settings.updatesDownloading", { ver: ev.version });
       $("#btn-install-update").disabled = true;
     } else if (ev.event === "download_progress") {
       const pct = ev.total > 0 ? Math.min(99, Math.round((ev.downloaded / ev.total) * 100)) : 50;
       $("#upd-progress-wrap").hidden = false;
       $("#upd-progress-bar").style.width = `${pct}%`;
-      $("#upd-sub").textContent = `Downloading update… ${pct}%`;
+      $("#upd-sub").textContent = t(state.lang, "settings.updatesProgress", { pct });
     } else if (ev.event === "installing") {
       $("#upd-progress-bar").style.width = "100%";
-      $("#upd-sub").textContent = `SHA-256 verified · launching installer for v${ev.version}…`;
-      showToast(`Verified v${ev.version} · restarting to finish update`);
+      $("#upd-sub").textContent = t(state.lang, "settings.updatesInstalling", { ver: ev.version });
+      showToast(t(state.lang, "toast.verifiedRestarting", { ver: ev.version }));
     } else if (ev.event === "download_error") {
       $("#upd-progress-wrap").hidden = true;
       $("#btn-install-update").disabled = false;
-      $("#upd-sub").textContent = ev.error || "Update download failed";
-      showToast(ev.error || "Update verification failed");
+      $("#upd-sub").textContent = ev.error || t(state.lang, "settings.updatesDownloadFailed");
+      showToast(ev.error || t(state.lang, "toast.updateVerifyFailed"));
     }
   }
 };
 
-window.__flacOnNativeDrop = async (paths) => {
+const onNativeDrop = async (paths) => {
   dragDepth = 0;
   $("#drop-scrim").hidden = true;
   if (!Array.isArray(paths) || !paths.length) return;
   const first = paths[0];
   await launchQuickDrop(first);
 };
+
+if (typeof window !== "undefined") {
+  window.__flacOnEvent = onBackendEvent;
+  window.__flacOnNativeDrop = onNativeDrop;
+}
 
 /* ==========================================================================
    NAVIGATION, ACTIONS, COMMAND PALETTE & KEYBOARD SHORTCUTS
@@ -3704,7 +3835,7 @@ function closeAddRootModal() {
 function renderAddRootModal() {
   const d = state.addRootDraft;
   const pathEl = $("#add-root-path");
-  pathEl.textContent = d.path || "No folder selected";
+  pathEl.textContent = d.path || t(state.lang, "addRoot.noneSelected");
   pathEl.title = d.path || "";
   $("#sel-add-root-workers").innerHTML = buildWorkerOptionsHTML(d.workers);
   $("#chk-add-root-pdf").checked = Boolean(d.pdf);
@@ -3721,11 +3852,11 @@ async function confirmAddLibraryFolder() {
   if (!api()) return;
   const d = state.addRootDraft;
   if (!d.path) {
-    showToast("Choose a library folder first");
+    showToast(t(state.lang, "toast.chooseFolderFirst"));
     return;
   }
   if (d.pdf && d.pdf_dest_mode === "custom" && !d.custom_pdf_dir.trim()) {
-    showToast("Select a custom destination folder for PDF reports");
+    showToast(t(state.lang, "toast.selectCustomPdfReports"));
     return;
   }
   const btn = $("#btn-confirm-add-root");
@@ -3740,7 +3871,7 @@ async function confirmAddLibraryFolder() {
     });
     if (!res || res.cancelled) return;
     if (!res.ok) {
-      showToast(res.error || "Could not add folder");
+      showToast(res.error || t(state.lang, "toast.couldNotAddFolder"));
       return;
     }
     closeAddRootModal();
@@ -3754,7 +3885,10 @@ async function confirmAddLibraryFolder() {
     }
     renderSidebarChrome();
     const q = res.scan ? res.scan.queued : 0;
-    showToast(q > 0 ? `Indexing ${q} album${q === 1 ? "" : "s"} in background…` : "Folder added · already up to date");
+    const albumWord = state.lang === "es"
+      ? (q === 1 ? "álbum" : "álbumes")
+      : (q === 1 ? "album" : "albums");
+    showToast(q > 0 ? t(state.lang, "toast.indexingAlbums", { n: q, albumWord }) : t(state.lang, "toast.folderAddedUpToDate"));
     await refreshCurrentView();
   } finally {
     btn.disabled = false;
@@ -3779,20 +3913,26 @@ function renderScanActivityModal() {
   else if (st.state === "paused") dot.classList.add("paused");
 
   const stateLabel = st.state === "scanning"
-    ? "Scanning"
-    : (st.state === "pausing" ? "Pausing" : (st.state === "paused" ? "Paused" : (state.libraryScanStopped ? "Stopped" : "Idle")));
+    ? t(state.lang, "activity.scanning")
+    : (st.state === "pausing"
+      ? t(state.lang, "activity.pausing")
+      : (st.state === "paused"
+        ? t(state.lang, "activity.paused")
+        : (state.libraryScanStopped ? t(state.lang, "activity.stopped") : t(state.lang, "activity.idle"))));
   $("#act-state-badge").textContent = stateLabel;
 
   const actRescan = $("#act-btn-rescan");
   const actStop = $("#act-btn-stop");
   if (st.state === "scanning") {
-    actRescan.textContent = "Pause";
+    actRescan.textContent = t(state.lang, "footer.pause");
     actStop.hidden = false;
   } else if (st.state === "paused" || st.state === "pausing") {
-    actRescan.textContent = "Resume";
+    actRescan.textContent = t(state.lang, "footer.resume");
     actStop.hidden = false;
   } else {
-    actRescan.textContent = state.libraryScanStopped ? "Scan remaining" : "Rescan library";
+    actRescan.textContent = state.libraryScanStopped
+      ? t(state.lang, "activity.scanRemaining")
+      : t(state.lang, "activity.rescanLibrary");
     actStop.hidden = true;
   }
 
@@ -3802,43 +3942,48 @@ function renderScanActivityModal() {
   const barCls = st.state === "scanning" || st.state === "pausing" ? "progress-fill scanning" : "progress-fill";
   const upNext = Array.isArray(st.up_next) ? st.up_next : [];
   const workers = Number(st.active_workers || state.settings.workers || Math.min(8, state.cpuCount));
+  const albumsStr = t(state.lang, state.counts.albums === 1 ? "nav.folderAlbumOne" : "nav.folderAlbumMany", {
+    n: state.counts.albums,
+  });
 
   const summaryHTML = active ? `
     <div class="act-summary-card">
-      <div class="drop-pdf-kicker">Currently scanning</div>
-      <div class="act-album-title">${esc(st.current_album || "Discovering albums…")}</div>
+      <div class="drop-pdf-kicker">${esc(t(state.lang, "activity.currentlyScanning"))}</div>
+      <div class="act-album-title">${esc(st.current_album || t(state.lang, "activity.discoveringAlbums"))}</div>
       ${st.current_album_path ? `<div class="act-path" title="${esc(st.current_album_path)}">${esc(st.current_album_path)}</div>` : ""}
       <div class="act-track-row">
         <span class="act-track-name" title="${esc(st.current_track_file || "")}">
-          Track ${Math.min(prog.curIdx, prog.curTot)}/${prog.curTot}${st.current_track_file ? ` · ${esc(st.current_track_file)}` : ""}
+          ${esc(t(state.lang, "footer.trackLine", { cur: Math.min(prog.curIdx, prog.curTot), total: prog.curTot }))}${st.current_track_file ? ` · ${esc(st.current_track_file)}` : ""}
         </span>
         <span>${pctLabel}</span>
       </div>
       <div class="progress-track"><div class="${barCls}" style="width:${barWidth}"></div></div>
       <div class="act-meta-pills">
-        ${prog.tracksTotal > 0 ? `<span class="act-pill">${prog.tracksDone}/${prog.tracksTotal} tracks</span>` : ""}
-        <span class="act-pill">Album ${Math.min(prog.albumsDone + 1, prog.albumsTotal)} of ${prog.albumsTotal}</span>
-        <span class="act-pill">${workers} worker${workers === 1 ? "" : "s"}</span>
-        <span class="act-pill">${upNext.length} queued</span>
+        ${prog.tracksTotal > 0 ? `<span class="act-pill">${esc(t(state.lang, "view.metaTrackMany", { n: `${prog.tracksDone}/${prog.tracksTotal}` }))}</span>` : ""}
+        <span class="act-pill">${esc(t(state.lang, "activity.albumOf", { cur: Math.min(prog.albumsDone + 1, prog.albumsTotal), total: prog.albumsTotal }))}</span>
+        <span class="act-pill">${esc(t(state.lang, workers === 1 ? "rail.workerOne" : "rail.workerMany", { n: workers }).replace(/^rail\..*$/, `${workers} ${t(state.lang, workers === 1 ? "footer.workerOne" : "footer.workerMany")}`))}</span>
+        <span class="act-pill">${esc(t(state.lang, "activity.queued", { n: upNext.length }))}</span>
       </div>
     </div>` : `
     <div class="act-summary-card">
-      <div class="act-album-title">${state.libraryScanStopped ? "Scan stopped · completed albums saved" : (state.counts.albums ? "Library is up to date" : "No library folders indexed yet")}</div>
-      <div class="settings-sub">${state.counts.albums} album${state.counts.albums === 1 ? "" : "s"} · ${state.counts.tracks} tracks · Engine ${esc(state.engineVersion)}</div>
+      <div class="act-album-title">${esc(state.libraryScanStopped
+        ? t(state.lang, "activity.stoppedSummary")
+        : (state.counts.albums ? t(state.lang, "activity.upToDateSummary") : t(state.lang, "activity.emptySummary")))}</div>
+      <div class="settings-sub">${esc(t(state.lang, "activity.summaryMeta", { albums: albumsStr, tracks: state.counts.tracks, ver: state.engineVersion }))}</div>
     </div>`;
 
   const queueHTML = upNext.length ? `
     <div>
-      <div class="drop-pdf-kicker" style="margin-bottom:6px">Up next (${upNext.length})</div>
+      <div class="drop-pdf-kicker" style="margin-bottom:6px">${esc(t(state.lang, "activity.upNext", { n: upNext.length }))}</div>
       <div class="upnext-list">
         ${upNext.map((item, idx) => `
           <div class="upnext-row" title="${esc(item.folder_path || item.title)}">
             <span class="upnext-name"><span class="mono" style="color:var(--text-tertiary);margin-right:8px">${String(idx + 1).padStart(2, "0")}</span>${esc(item.title)}</span>
-            <span class="mono" style="font-size:11px;color:var(--text-tertiary);flex-shrink:0">${item.track_count || 0} trk</span>
+            <span class="mono" style="font-size:11px;color:var(--text-tertiary);flex-shrink:0">${esc(t(state.lang, "albums.footTracks", { n: item.track_count || 0 }))}</span>
           </div>
         `).join("")}
       </div>
-    </div>` : (active ? `<div class="settings-sub">Final album in current scan queue.</div>` : "");
+    </div>` : (active ? `<div class="settings-sub">${esc(t(state.lang, "activity.finalAlbum"))}</div>` : "");
 
   $("#act-body").innerHTML = summaryHTML + queueHTML;
 }
@@ -3853,6 +3998,10 @@ function closeSettings() {
 }
 
 function renderSettingsModal() {
+  const langSel = $("#sel-settings-language");
+  if (langSel) {
+    langSel.value = normalizeLang(state.lang);
+  }
   const startupSel = $("#sel-settings-startup-view");
   if (startupSel) {
     const sv = state.settings.startup_view;
@@ -3878,18 +4027,20 @@ function renderSettingsModal() {
   const info = state.updateInfo;
   const installBtn = $("#btn-install-update");
   if (info && info.available) {
-    $("#upd-title").textContent = `Update v${info.version} available`;
+    $("#upd-title").textContent = t(state.lang, "settings.updateAvailTitle", { ver: info.version });
     $("#upd-sub").textContent = state.portable || info.is_portable
-      ? "Opens the official GitHub Release page to download the new release."
-      : "Downloads from GitHub Releases, verifies SHA-256, and preserves library.db.";
-    installBtn.textContent = state.portable || info.is_portable ? "Open GitHub Release" : "Install & Restart";
+      ? t(state.lang, "settings.updatesSubPortable")
+      : t(state.lang, "settings.updatesSubInstaller");
+    installBtn.textContent = state.portable || info.is_portable
+      ? t(state.lang, "settings.openRelease")
+      : t(state.lang, "settings.installRestart");
     installBtn.hidden = false;
     installBtn.disabled = false;
   } else {
-    $("#upd-title").textContent = `FLAC Verifier v${state.appVersion}`;
+    $("#upd-title").textContent = t(state.lang, "settings.updateTitleVer", { ver: state.appVersion });
     $("#upd-sub").textContent = state.settings.offline_mode
-      ? "Offline mode enabled — automatic update checks are disabled."
-      : "Verified via HTTPS + SHA-256 against official GitHub Releases.";
+      ? t(state.lang, "settings.updatesSubOffline")
+      : t(state.lang, "settings.updatesSub");
     installBtn.hidden = true;
   }
 }
@@ -3908,13 +4059,13 @@ function closeCmd() {
 
 function buildCmdBaseItems() {
   return [
-    { kind: "Action", label: "Add Music Library Folder…", meta: "Library", run: () => triggerAddLibraryFolder() },
-    { kind: "Action", label: "Toggle Dark / Light Theme", meta: "Appearance", run: () => toggleTheme() },
-    { kind: "Action", label: "Settings & Updates", meta: state.settings.offline_mode ? "Offline" : `v${state.appVersion}`, run: () => openSettings() },
-    { kind: "View", label: "Open Albums", meta: `${state.counts.albums} albums`, run: () => navigateView("albums") },
-    { kind: "View", label: "Open Needs Review Inbox", meta: `${state.counts.needs_review} flagged`, run: () => navigateView("needs_review") },
-    { kind: "View", label: "Open Quick Drop", meta: "One-off audit", run: () => navigateView("drop") },
-    { kind: "Action", label: "Run Incremental Library Scan", meta: `Engine ${state.engineVersion}`, run: () => api() && api().rescan_library(null, false) },
+    { kind: t(state.lang, "cmd.kindAction"), label: t(state.lang, "cmd.addFolder"), meta: t(state.lang, "cmd.library"), run: () => triggerAddLibraryFolder() },
+    { kind: t(state.lang, "cmd.kindAction"), label: t(state.lang, "cmd.toggleTheme"), meta: t(state.lang, "cmd.appearance"), run: () => toggleTheme() },
+    { kind: t(state.lang, "cmd.kindAction"), label: t(state.lang, "cmd.settings"), meta: state.settings.offline_mode ? t(state.lang, "cmd.offline") : `v${state.appVersion}`, run: () => openSettings() },
+    { kind: t(state.lang, "cmd.kindView"), label: t(state.lang, "cmd.openAlbums"), meta: t(state.lang, state.counts.albums === 1 ? "nav.folderAlbumOne" : "nav.folderAlbumMany", { n: state.counts.albums }), run: () => navigateView("albums") },
+    { kind: t(state.lang, "cmd.kindView"), label: t(state.lang, "cmd.openNeedsReview"), meta: t(state.lang, "cmd.metaFlagged", { n: state.counts.needs_review }), run: () => navigateView("needs_review") },
+    { kind: t(state.lang, "cmd.kindView"), label: t(state.lang, "cmd.openQuickDrop"), meta: t(state.lang, "view.metaDrop"), run: () => navigateView("drop") },
+    { kind: t(state.lang, "cmd.kindAction"), label: t(state.lang, "cmd.runScan"), meta: t(state.lang, "footer.engine", { ver: state.engineVersion }), run: () => api() && api().rescan_library(null, false) },
   ];
 }
 
@@ -3938,7 +4089,7 @@ function paintCmdItems(items) {
 
 function mapAlbumsToCmd(albums) {
   return (albums || []).map((a) => ({
-    kind: "Album",
+    kind: t(state.lang, "cmd.kindAlbum"),
     label: `${a.artist} — ${a.title}`,
     meta: formatAlbumFormat(a.bit_depth, a.sample_rate),
     run: () => {
@@ -3954,13 +4105,15 @@ function mapAlbumsToCmd(albums) {
 }
 
 function mapTracksToCmd(tracks) {
-  return (tracks || []).map((t) => {
-    const artist = String(t.artist || t.album_artist || "").trim();
+  return (tracks || []).map((tr) => {
+    const artist = String(tr.artist || tr.album_artist || "").trim();
     return {
-      kind: "Track",
-      label: artist ? `${artist} — ${t.title}` : t.title,
-      meta: t.primary_finding || t.verdict,
-      run: () => selectLibraryTrack(t.id),
+      kind: t(state.lang, "cmd.kindTrack"),
+      label: artist ? `${artist} — ${tr.title}` : tr.title,
+      meta: tr.primary_finding
+        ? translatePrimaryFinding(state.lang, tr.primary_finding)
+        : translateVerdict(state.lang, tr.verdict, true, Boolean(tr.reviewed)),
+      run: () => selectLibraryTrack(tr.id),
     };
   });
 }
@@ -4169,6 +4322,12 @@ function bindStaticEvents() {
   $("#btn-confirm-add-root").onclick = confirmAddLibraryFolder;
 
   // Settings modal preferences bindings
+  const langSel = $("#sel-settings-language");
+  if (langSel) {
+    langSel.onchange = (e) => {
+      applyLanguage(e.target.value, { persist: true });
+    };
+  }
   const startupSel = $("#sel-settings-startup-view");
   if (startupSel) {
     startupSel.onchange = async (e) => {
@@ -4255,71 +4414,71 @@ function bindStaticEvents() {
     if (api()) await api().set_offline_mode(enabled);
     renderSidebarChrome();
     renderSettingsModal();
-    showToast(enabled ? "Offline mode enabled" : "Automatic update checks enabled");
+    showToast(enabled ? t(state.lang, "toast.offlineEnabled") : t(state.lang, "toast.offlineDisabled"));
   };
   $("#btn-check-updates").onclick = async () => {
     if (!api()) return;
-    $("#upd-sub").textContent = "Checking GitHub Releases…";
+    $("#upd-sub").textContent = t(state.lang, "settings.updatesChecking");
     const res = await api().check_updates(true);
     if (res && res.available) {
       state.updateInfo = res;
       renderSidebarChrome();
       renderSettingsModal();
     } else if (res && res.ok) {
-      $("#upd-sub").textContent = res.message || `You are up to date (v${state.appVersion}).`;
+      $("#upd-sub").textContent = res.message || t(state.lang, "settings.updatesUpToDate", { ver: state.appVersion });
       showToast(
         res.skipped === "unsupported_platform" || res.reason === "offline_mode"
-          ? (res.message || "Automatic updates are disabled on this platform")
-          : "FLAC Verifier is up to date"
+          ? (res.message || t(state.lang, "toast.autoUpdatesDisabledPlatform"))
+          : t(state.lang, "toast.appUpToDate")
       );
     } else {
-      $("#upd-sub").textContent = (res && res.error) || "Could not reach GitHub Releases";
+      $("#upd-sub").textContent = (res && res.error) || t(state.lang, "settings.updatesReachError");
     }
   };
   $("#btn-install-update").onclick = async () => {
     if (!api()) return;
     const res = await api().install_update();
     if (res && res.mode === "portable") {
-      showToast("Opened official GitHub Release page");
+      showToast(t(state.lang, "toast.openedReleasePage"));
       closeSettings();
     } else if (res && !res.ok) {
-      showToast(res.error || "Update failed");
+      showToast(res.error || t(state.lang, "toast.updateFailed"));
     }
   };
   $("#btn-close-insp").onclick = closeInspector;
 
   $("#btn-mark-reviewed").onclick = async () => {
-    const t = state.selectedTrack;
-    if (!t || typeof t.id !== "number" || !api()) return;
-    await applyTracksReviewed([t.id], !t.reviewed, t.reviewed_note || "");
+    const tr = state.selectedTrack;
+    if (!tr || typeof tr.id !== "number" || !api()) return;
+    await applyTracksReviewed([tr.id], !tr.reviewed, tr.reviewed_note || "");
   };
 
   $("#btn-pdf").onclick = async () => {
-    const t = state.selectedTrack;
-    if (!t || !api()) return;
-    if (typeof t.album_id === "number") {
-      const existingPdf = getKnownAlbumPdfPath(t.album_id);
+    const tr = state.selectedTrack;
+    if (!tr || !api()) return;
+    if (typeof tr.album_id === "number") {
+      const existingPdf = getKnownAlbumPdfPath(tr.album_id);
       if (existingPdf) {
         const res = await api().open_external_path(existingPdf);
         if (res && res.ok) return;
-        clearMissingAlbumPdf(t.album_id);
+        clearMissingAlbumPdf(tr.album_id);
       }
-      showToast("Generating album PDF report…");
-      await api().generate_album_pdf(t.album_id, "album", "");
+      showToast(t(state.lang, "toast.generatingAlbumPdf"));
+      await api().generate_album_pdf(tr.album_id, "album", "");
     } else if (state.dropPdfs[0]) {
       await api().open_external_path(state.dropPdfs[0]);
     } else if (state.dropResults.length && !state.dropRunning) {
       await generateQuickDropPdf();
     } else {
-      showToast("Wait for the Quick Drop audit to finish to export PDFs");
+      showToast(t(state.lang, "toast.waitDropPdf"));
     }
   };
 
   $("#btn-reveal").onclick = async () => {
-    const t = state.selectedTrack;
-    if (!t || !t.file_path || !api()) return;
-    const res = await api().reveal_in_explorer(t.file_path);
-    if (!res.ok) showToast(res.error || "Could not open Explorer");
+    const tr = state.selectedTrack;
+    if (!tr || !tr.file_path || !api()) return;
+    const res = await api().reveal_in_explorer(tr.file_path);
+    if (!res.ok) showToast(res.error || t(state.lang, "toast.couldNotOpenExplorer"));
   };
 
   $("#btn-copy-diag").onclick = async () => {
@@ -4327,20 +4486,20 @@ function bindStaticEvents() {
   };
 
   $("#btn-report-verdict").onclick = async () => {
-    const t = state.selectedTrack;
-    if (!t) return;
-    const isLib = typeof t.id === "number";
+    const tr = state.selectedTrack;
+    if (!tr) return;
+    const isLib = typeof tr.id === "number";
     const rawAlbumTracks = !isLib
       ? state.dropResults.map((x) => x.raw_result).filter(Boolean)
       : null;
     await openReportVerdictModal({
       scope: "track",
-      trackId: isLib ? t.id : null,
-      albumId: typeof t.album_id === "number" ? t.album_id : null,
-      rawTrack: !isLib ? (t.raw_result || null) : null,
+      trackId: isLib ? tr.id : null,
+      albumId: typeof tr.album_id === "number" ? tr.album_id : null,
+      rawTrack: !isLib ? (tr.raw_result || null) : null,
       rawAlbumTracks,
-      albumTitle: t.album_title || (state.dropTarget ? state.dropTarget.split(/[\\/]/).pop() : ""),
-      label: t.filename || t.title || "Track",
+      albumTitle: tr.album_title || (state.dropTarget ? state.dropTarget.split(/[\\/]/).pop() : ""),
+      label: tr.filename || tr.title || "Track",
     });
   };
 
@@ -4353,13 +4512,13 @@ function bindStaticEvents() {
   $("#btn-rep-copy-email").onclick = async () => {
     const email = ($("#rep-private-email").textContent || "flac-verifier@pm.me").trim();
     const ok = await copyTextToClipboard(email);
-    showToast(ok ? `Copied ${email}` : "Could not copy email address");
+    showToast(ok ? t(state.lang, "toast.copiedEmail", { email }) : t(state.lang, "toast.couldNotCopyEmail"));
   };
   $("#btn-rep-copy-url").onclick = async () => {
     const url = ($("#rep-offline-url").value || "").trim();
     if (!url) return;
     const ok = await copyTextToClipboard(url);
-    showToast(ok ? "Copied pre-filled GitHub Issue Form URL" : "Could not copy URL");
+    showToast(ok ? t(state.lang, "toast.copiedUrl") : t(state.lang, "toast.couldNotCopyUrl"));
   };
 
   $("#btn-export").onclick = (e) => {
@@ -4427,7 +4586,7 @@ function bindStaticEvents() {
       const res = await api().rescan_library(null, false);
       if (res && res.scan && res.scan.queued === 0) {
         const empty = Number(res.scan.discovered || 0) === 0 && Number(state.counts.albums || 0) === 0;
-        showToast(empty ? "No library folders or albums to scan" : "Library already up to date");
+        showToast(t(state.lang, empty ? "toast.noFoldersToScan" : "toast.libraryUpToDateToast"));
       }
     }
   };
@@ -4439,12 +4598,12 @@ function bindStaticEvents() {
   $("#btn-reverify-flagged").onclick = async () => {
     if (!api()) return;
     const res = await api().rescan_outdated(true);
-    if (res.ok) showToast(`Queued ${res.queued} flagged album(s) for Engine ${state.engineVersion}`);
+    if (res.ok) showToast(t(state.lang, "toast.queuedFlaggedOutdated", { n: res.queued, ver: state.engineVersion }));
   };
   $("#btn-reverify-all").onclick = async () => {
     if (!api()) return;
     const res = await api().rescan_outdated(false);
-    if (res.ok) showToast(`Queued ${res.queued} album(s) for Engine ${state.engineVersion}`);
+    if (res.ok) showToast(t(state.lang, "toast.queuedAllOutdated", { n: res.queued, ver: state.engineVersion }));
   };
   $("#btn-dismiss-banner").onclick = () => {
     state.bannerDismissed = true;
@@ -4584,12 +4743,90 @@ function bindStaticEvents() {
 }
 
 /* ==========================================================================
-   INITIALIZATION
+   I18N STATIC SYNC, LIVE LANGUAGE SWITCH & INITIALIZATION
    ========================================================================== */
+function applyStaticI18n(lang) {
+  if (typeof document === "undefined") return;
+  document.documentElement.lang = lang;
+  document.title = t(lang, "app.title");
+
+  $$("[data-i18n]").forEach((el) => {
+    el.textContent = t(lang, el.dataset.i18n);
+  });
+  $$("[data-i18n-placeholder]").forEach((el) => {
+    el.placeholder = t(lang, el.dataset.i18nPlaceholder);
+  });
+  $$("[data-i18n-title]").forEach((el) => {
+    el.title = t(lang, el.dataset.i18nTitle);
+  });
+  $$("[data-i18n-aria]").forEach((el) => {
+    el.setAttribute("aria-label", t(lang, el.dataset.i18nAria));
+  });
+}
+
+function refreshOpenModalsForLanguage() {
+  if ($("#settings-modal")?.classList.contains("open")) renderSettingsModal();
+  if ($("#add-root-modal")?.classList.contains("open")) renderAddRootModal();
+  if ($("#activity-modal")?.classList.contains("open")) renderScanActivityModal();
+  if ($("#spec-modal")?.classList.contains("open")) {
+    if (state.selectedTrack) updateLightboxHeaderMeta(state.selectedTrack);
+    drawLightboxSpectrogram();
+    const lbLoad = $("#lb-spec-loading");
+    if (lbLoad && !lbLoad.hidden) lbLoad.textContent = t(state.lang, "insp.renderingSpec");
+  }
+  if ($("#remove-album-modal")?.classList.contains("open")) refreshRemoveAlbumModalI18n();
+  if ($("#report-verdict-modal")?.classList.contains("open")) refreshReportVerdictModalI18n();
+  if ($("#cmd-modal")?.classList.contains("open")) renderCmd($("#cmd-input")?.value || "");
+}
+
+function applyLanguage(lang, { persist = true, render = true } = {}) {
+  const next = normalizeLang(lang);
+  state.lang = next;
+  state.settings.language = next;
+  applyStaticI18n(next);
+  const langSel = $("#sel-settings-language");
+  if (langSel) langSel.value = next;
+
+  if (persist) {
+    persistLang(next);
+    if (api() && typeof api().save_preferences === "function") {
+      api().save_preferences({ language: next });
+    }
+  }
+
+  if (!render) return next;
+
+  renderSidebarChrome();
+  updateAlbumsViewToggleUI();
+  updateAlbumSelectBar();
+  updateTrackSelectBar();
+  updateInspectorPdfButton();
+  updateViewHeaderFromState();
+
+  if (state.view === "drop") {
+    renderQuickDrop();
+  } else if (isEmptyWelcomeState()) {
+    renderWelcomeEmptyState();
+  } else if (state.view === "albums") {
+    renderAlbumsView();
+  } else if (state.view === "album_detail" && state.activeAlbum) {
+    renderAlbumDetail({ preserveScroll: true });
+  } else if (isTrackTableView()) {
+    renderVirtualizedTrackTable(state.tracks, true, "", { preserveScroll: true });
+  }
+
+  if (state.selectedTrack) {
+    renderInspector(state.selectedTrack);
+  }
+  refreshOpenModalsForLanguage();
+  return next;
+}
+
 async function initApp() {
   bindStaticEvents();
   bindGlobalTooltips();
 
+  let hasBootSettingsLang = false;
   if (api()) {
     const boot = await api().bootstrap();
     if (boot && boot.ok) {
@@ -4598,6 +4835,7 @@ async function initApp() {
       state.portable = Boolean(boot.portable);
       state.cpuCount = Number(boot.cpu_count || 8);
       state.settings = { ...state.settings, ...(boot.settings || {}) };
+      hasBootSettingsLang = Boolean(boot.settings && typeof boot.settings.language === "string" && boot.settings.language.trim() !== "");
       state.counts = boot.counts || state.counts;
       state.roots = boot.roots || [];
       state.outdated = boot.outdated || state.outdated;
@@ -4623,12 +4861,20 @@ async function initApp() {
       }
 
       applyThemeUI(boot.theme || "dark");
+      const initialLang = detectInitialLang({
+        settingsLanguage: hasBootSettingsLang ? state.settings.language : undefined,
+      });
+      applyLanguage(initialLang, { persist: false, render: false });
 
       if (boot.initial_path) {
         await launchQuickDrop(boot.initial_path);
         return;
       }
     }
+  }
+
+  if (!hasBootSettingsLang) {
+    applyLanguage(detectInitialLang(), { persist: false, render: false });
   }
 
   // Optional deep-link query params for deterministic inspection/audits
@@ -4691,8 +4937,37 @@ async function initApp() {
   }
 }
 
-if (window.pywebview && window.pywebview.api) {
-  initApp();
-} else {
-  window.addEventListener("pywebviewready", initApp, { once: true });
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  if (window.pywebview && window.pywebview.api) {
+    initApp();
+  } else {
+    window.addEventListener("pywebviewready", initApp, { once: true });
+  }
 }
+
+export {
+  state,
+  initApp,
+  applyLanguage,
+  bindStaticEvents,
+  renderSidebarChrome,
+  renderSettingsModal,
+  renderInspector,
+  renderVirtualizedTrackTable,
+  renderAlbumsGrid,
+  renderAlbumsList,
+  renderAlbumDetail,
+  renderQuickDrop,
+  renderWelcomeEmptyState,
+  openSettings,
+  openAddRootModal,
+  openScanActivityModal,
+  openRemoveAlbumsModal,
+  openReportVerdictModal,
+  openSpectrogramLightbox,
+  openCmd,
+  enterAlbumSelectMode,
+  enterTrackSelectMode,
+  exitTrackSelectMode,
+  refreshCurrentView,
+};

@@ -2,6 +2,8 @@
    live kHz · dBFS · mm:ss crosshair, Engine 17.6 forensic markers, and full
    Spek-style Lightbox axes + dBFS color bar). */
 
+import { translateSpecMarkerLabel } from "./i18n.js";
+
 const MAGMA_STOPS = [
   [0.00, [8, 8, 14]],
   [0.22, [34, 17, 68]],
@@ -92,6 +94,14 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
   const zoom = options.zoom === "high" ? "high" : "full";
   const showMarkers = Boolean(options.overlay);
   const showAxes = Boolean(options.axes);
+  const activeLang = options.lang || (
+    typeof document !== "undefined" ? String(document.documentElement?.lang || "en") : "en"
+  );
+  const idlePrompt = options.idlePrompt || (
+    activeLang.toLowerCase().startsWith("es")
+      ? "Pasa el cursor para inspeccionar Hz / dBFS"
+      : "Hover to inspect Hz / dBFS"
+  );
   const markers = Array.isArray(specData.markers) ? specData.markers : [];
 
   const dpr = Math.min(3, window.devicePixelRatio || 1);
@@ -278,7 +288,7 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
           m,
           my,
           subtle: Boolean(m.subtle || m.kind === "reference"),
-          text: String(m.label || ""),
+          text: translateSpecMarkerLabel(activeLang, String(m.label || "")),
         });
       }
 
@@ -400,7 +410,7 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
     const px = Math.round(sx - padL);
     const py = Math.round(sy - padT);
     if (px < 0 || px >= plotW || py < 0 || py >= plotH) {
-      if (readoutEl) readoutEl.textContent = "Hover to inspect Hz / dBFS";
+      if (readoutEl) readoutEl.textContent = idlePrompt;
       scheduleHoverDraw(null, null);
       return;
     }
@@ -415,7 +425,7 @@ export function renderInteractiveSpectrogram(canvas, readoutEl, rangeEl, specDat
 
   canvas.onmouseleave = () => {
     if (readoutEl) {
-      readoutEl.textContent = "Hover to inspect Hz / dBFS";
+      readoutEl.textContent = idlePrompt;
     }
     scheduleHoverDraw(null, null);
   };
