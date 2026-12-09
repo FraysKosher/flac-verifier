@@ -8,9 +8,10 @@
 mod common;
 
 use flac_verifier_desktop::updater::{
-    check_for_update, compute_file_sha256, is_newer_version, launch_installer, parse_semver,
-    validate_release_page_url, validate_release_url, validate_sha256_hex, GITHUB_API_LATEST_URL,
-    LATEST_JSON_URL, RELEASES_BASE_URL,
+    build_powershell_launch_script, check_for_update, compute_file_sha256, is_newer_version,
+    launch_installer, parse_semver, validate_release_page_url, validate_release_url,
+    validate_sha256_hex, windows_installer_filename, windows_portable_filename, APP_VERSION,
+    GITHUB_API_LATEST_URL, INNO_SILENT_UPDATE_ARGS, LATEST_JSON_URL, RELEASES_BASE_URL,
 };
 
 use common::TempTestDir;
@@ -240,4 +241,74 @@ fn windows_powershell_launcher_executes_script_with_spaces_in_path() {
     );
     let written = fs::read_to_string(&marker).expect("read marker");
     assert_eq!(written, expected_sha);
+}
+
+#[test]
+fn installer_autorelaunch_and_release_contract_alignment() {
+    use std::fs;
+    use std::path::Path;
+
+    assert!(
+        INNO_SILENT_UPDATE_ARGS.contains(&"/AUTORELAUNCH"),
+        "INNO_SILENT_UPDATE_ARGS must pass /AUTORELAUNCH: {INNO_SILENT_UPDATE_ARGS:?}"
+    );
+    let ps_script = build_powershell_launch_script(4242);
+    assert!(
+        ps_script.contains("'/AUTORELAUNCH'"),
+        "PowerShell launcher script must pass '/AUTORELAUNCH': {ps_script}"
+    );
+    assert!(
+        ps_script.contains(
+            "@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/SP-','/AUTORELAUNCH')"
+        ),
+        "PowerShell launcher ArgumentList must match INNO_SILENT_UPDATE_ARGS: {ps_script}"
+    );
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+
+    let iss = fs::read_to_string(repo_root.join("installer").join("flac_verifier.iss"))
+        .expect("read installer/flac_verifier.iss");
+    assert!(
+        iss.contains("OutputBaseFilename=FLAC_Verifier_Setup_{#MyAppVersion}-win64"),
+        "installer OutputBaseFilename contract changed"
+    );
+    assert!(
+        iss.contains("Flags: nowait skipifnotsilent; Check: ShouldAutoRelaunch"),
+        "silent [Run] entry must be gated by Check: ShouldAutoRelaunch"
+    );
+    assert!(
+        !iss.lines()
+            .any(|line| line.trim().ends_with("Flags: nowait skipifnotsilent")),
+        "ungated skipifnotsilent [Run] entry must not exist"
+    );
+    assert!(
+        iss.contains("function ShouldAutoRelaunch: Boolean;"),
+        "ShouldAutoRelaunch helper missing from [Code]"
+    );
+    assert!(
+        iss.contains("CompareText(ParamStr(I), '/AUTORELAUNCH') = 0"),
+        "ShouldAutoRelaunch must check /AUTORELAUNCH"
+    );
+    assert!(
+        iss.contains("ie4uinit.exe") && iss.contains("'-show'"),
+        "CurStepChanged must preserve ie4uinit.exe -show icon cache refresh"
+    );
+
+    let workflow = fs::read_to_string(repo_root.join(".github").join("workflows").join("release.yml"))
+        .expect("read .github/workflows/release.yml");
+    assert!(workflow.contains("FLAC_Verifier_Setup_${ver}-win64.exe"));
+    assert!(workflow.contains("FLAC_Verifier_${ver}-win64-portable.zip"));
+    assert!(workflow.contains(r"installer\flac_verifier.iss"));
+
+    assert_eq!(
+        windows_installer_filename(APP_VERSION),
+        format!("FLAC_Verifier_Setup_{APP_VERSION}-win64.exe")
+    );
+    assert_eq!(
+        windows_portable_filename(APP_VERSION),
+        format!("FLAC_Verifier_{APP_VERSION}-win64-portable.zip")
+    );
 }
