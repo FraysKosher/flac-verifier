@@ -809,7 +809,7 @@ test('R1 Shift+Click range selection & R3 live EN -> ES -> EN re-render in Deskt
         async bootstrap() {
           return {
             ok: true,
-            app_version: '4.2.2',
+            app_version: '4.2.3',
             engine_version: '17.6',
             portable: false,
             cpu_count: 8,

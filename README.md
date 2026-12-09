@@ -9,21 +9,21 @@
 # FLAC VERIFIER
 
 [![CI](https://github.com/FraysKosher/flac-verifier/actions/workflows/ci.yml/badge.svg)](https://github.com/FraysKosher/flac-verifier/actions/workflows/ci.yml)
-[![Version: 4.2.2](https://img.shields.io/badge/version-4.2.2-blue)](CHANGELOG.md)
+[![Version: 4.2.3](https://img.shields.io/badge/version-4.2.3-blue)](CHANGELOG.md)
 [![Engine: 17.6 Rust](https://img.shields.io/badge/engine-17.6_pure_Rust-orange)](docs/REFERENCE.md)
 [![License: AGPL v3+](https://img.shields.io/badge/license-AGPL_v3%2B-blue)](LICENSE)
-[![Tests: 175 Rust + 43 Web](https://img.shields.io/badge/tests-175_Rust_%2B_43_Web-brightgreen)](#tests--building)
+[![Tests: 182 Rust + 52 Web](https://img.shields.io/badge/tests-182_Rust_%2B_52_Web-brightgreen)](#tests--building)
 
-**FLAC VERIFIER v4.2.2** is a free, open-source **fake FLAC detector** and lossless audio verifier written in pure Rust (**Engine 17.6**, zero external DSP/C dependencies, native RFC 9639 8/16/24/32-bit FLAC streaming, runtime AVX2 / ARM64 NEON / WebAssembly SIMD128). It detects lossy transcodes (MP3 128-320 kbps including `--lowpass -1` fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural bandwidth extensions, and inflated bit-depth/sample-rate containers (16-in-24/32 zero-padding, dither/gain-comb, 44.1/48 to 96/192 kHz upscales) while separating `STREAMINFO MD5` container integrity from spectral origin analysis. Every analysis runs 100% locally in your browser, desktop library, or CLI with zero uploads.
+**FLAC VERIFIER v4.2.3** is a free, open-source **fake FLAC detector** and lossless audio verifier written in pure Rust (**Engine 17.6**, zero external DSP/C dependencies, native RFC 9639 8/16/24/32-bit FLAC streaming, runtime AVX2 / ARM64 NEON / WebAssembly SIMD128). It detects lossy transcodes (MP3 128-320 kbps including `--lowpass -1` fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural bandwidth extensions, and inflated bit-depth/sample-rate containers (16-in-24/32 zero-padding, dither/gain-comb, 44.1/48 to 96/192 kHz upscales) while separating `STREAMINFO MD5` container integrity from spectral origin analysis. Every analysis runs 100% locally in your browser, desktop library, or CLI with zero uploads.
 
 | Get Started in Seconds | Where to Launch / Download | Highlights |
 |---|---|---|
-| **Live Web Demo (zero install)** | [Launch at frayskosher.github.io/flac-verifier](https://frayskosher.github.io/flac-verifier/) | **1-click CC0 comparison** (`Try an example` inside Quick Drop), `~391 KB` gzip Rust/WASM SIMD128, zero uploads. Guides: [How to tell if a FLAC is fake (EN)](https://frayskosher.github.io/flac-verifier/guides/how-to-tell-if-a-flac-is-fake.html) / [Guia en espanol (ES)](https://frayskosher.github.io/flac-verifier/guides/como-saber-si-un-flac-viene-de-un-mp3.html) |
-| **Desktop Studio v4.2.2** | [GitHub Releases (latest)](https://github.com/FraysKosher/flac-verifier/releases/latest) | Windows (`FLAC_Verifier_Setup_4.2.2-win64.exe` / portable ZIP), macOS Universal (`.dmg`), Linux (`FLAC_Verifier_4.2.2-x86_64.AppImage`, `.deb`, Arch AUR `yay -S flac-verifier-bin`) |
+| **Live Web Demo (zero install)** | [Launch at frayskosher.github.io/flac-verifier](https://frayskosher.github.io/flac-verifier/) | **1-click CC0 comparison** (`Try an example` inside Quick Drop), **EN / ES live language switch**, `~391 KB` gzip Rust/WASM SIMD128, zero uploads. Guides: [How to tell if a FLAC is fake (EN)](https://frayskosher.github.io/flac-verifier/guides/how-to-tell-if-a-flac-is-fake.html) / [Guia en espanol (ES)](https://frayskosher.github.io/flac-verifier/guides/como-saber-si-un-flac-viene-de-un-mp3.html) |
+| **Desktop Studio v4.2.3** | [GitHub Releases (latest)](https://github.com/FraysKosher/flac-verifier/releases/latest) | Windows (`FLAC_Verifier_Setup_4.2.3-win64.exe` / portable ZIP), macOS Universal (`.dmg`), Linux (`FLAC_Verifier_4.2.3-x86_64.AppImage`, `.deb`, Arch AUR `yay -S flac-verifier-bin`) |
 | **Standalone CLI (`flac-verifier-rs`)** | [GitHub Releases (CLI archives)](https://github.com/FraysKosher/flac-verifier/releases/latest) | `~2.7 MB` single binary for Windows, macOS (`aarch64` / `x86_64`), and Linux `glibc` & static `musl` (`x86_64` & `aarch64` for Docker/NAS/Pi) |
 
 <p align="center">
-  <img src="docs/screenshots/web_demo_comparison.gif" alt="FLAC Verifier v4.2.2 1-click CC0 Web Demo comparing demo_lossless_reference.flac vs demo_mp3_320_transcode.flac with 2-axis Stream Integrity vs Origin Analysis clarity and Magma spectrogram cliff" width="900">
+  <img src="docs/screenshots/web_demo_comparison.gif" alt="FLAC Verifier v4.2.3 1-click CC0 Web Demo comparing demo_lossless_reference.flac vs demo_mp3_320_transcode.flac with 2-axis Stream Integrity vs Origin Analysis clarity and Magma spectrogram cliff" width="900">
 </p>
 
 > **Honest limitations:**
@@ -32,42 +32,31 @@
 
 ---
 
-## What's new in v4.2.2
+## What's new in v4.2.3
 
-- **FLAC Decoder Resilience & Actionable Decode Diagnostics (fixes [#32](https://github.com/FraysKosher/flac-verifier/issues/32), `Engine 17.6` unchanged):**
-  non-standard leading ID3v2 headers (including footer flags and a 64 MiB syncsafe cap)
-  and trailing 128-byte ID3v1 `TAG` trailers around FLAC streams are now skipped cleanly
-  via virtual stream bounds without penalizing `STREAMINFO MD5` or forensic scores
-  (surfacing an informational wrapper notice in `notes`); mid-stream `claxon`
-  `Unsupported` frames (such as Rice escape `11111` verbatim partitions) now fall back
-  into the pure-Rust RFC 9639 decoder with zero sample double-counting across both
-  interleaved and planar pipelines as well as WebAssembly SIMD128; and decode errors
-  now clearly distinguish truncated streams from damaged bitstream/CRC frames.
-- **Desktop Review Queue Bulk Actions, Multi-Selection & Scroll Preservation (fixes [#33](https://github.com/FraysKosher/flac-verifier/issues/33)):**
-  added atomic SQLite bulk review transitions (`set_tracks_reviewed`), `Ctrl+Click` /
-  `Shift+Click` track range selection, right-click context menu (`#track-ctx-menu`),
-  and a subtle multi-select action bar across `Needs Review`, `All Tracks`, and
-  `Album Detail`, while preserving `#viewport.scrollTop` and advancing cleanly to the
-  next unreviewed track when reviewing inside `Needs Review`.
-- **2-Axis Visual Clarity (`Stream Integrity (MD5)` vs `Origin Analysis`):**
-  separated container integrity (`Verified (MD5 match)`, `Corrupt (MD5 mismatch)`,
-  `Not embedded (no MD5)`, `Not verifiable at bit depth`) from forensic origin
-  analysis (`No lossy evidence detected`, `Lossy or upscale evidence detected`,
-  `Review recommended`, `Inconclusive`) across the Web Inspector, Web FAQ, Desktop
-  Track Inspector, and pure-Rust PDF 1.4 reports, with an explicit provenance and
-  transparent-master caveat.
-- **1-Click CC0 Web Demo Comparison:**
-  added a **Try an example** button inside the Web Quick Drop hero card (`#dropzone`)
-  that analyzes a bundled 12-second 16-bit / 44.1 kHz CC0 lossless reference alongside
-  an MP3 320k round-trip transcode locally in WASM SIMD128, demonstrating how both pass
-  `STREAMINFO MD5` while only the transcode triggers `PROBABLE UPSCALE`
-  (`PQMF-576 (MP3)` + `20 kHz` shelf).
+- **Client-Side English & Spanish Localization (`EN` / `ES`, Desktop Studio & Web):**
+  added persistent, live-updating client-side `i18n` dictionaries across Desktop Studio
+  (`ui_v3/i18n.js`, language selector in Settings) and the Web app (`web/i18n.js`,
+  `EN`/`ES` selector in the topbar), defaulting to English, updating `<html lang>`, and
+  re-rendering active tables, modals, forensic evidence, album coherence summaries, and
+  interactive spectrogram markers without losing scan state or reloading. `crates/flac-verifier-core`
+  (`Engine 17.6`), forensic finding codes, and public JSON/NDJSON keys remain completely untouched.
+- **WebKitGTK / WKWebView `Shift+Click` Selection Polish (fixes [#33](https://github.com/FraysKosher/flac-verifier/issues/33)):**
+  added `-webkit-user-select: none;` alongside `user-select: none;` on `html, body` and
+  selectable track/album rows and lists, plus `e.preventDefault()` on `Shift+mousedown`
+  and `window.getSelection()?.removeAllRanges()` in `Shift+Click` handlers, eliminating
+  native blue text selection overlays on Linux WebKitGTK and macOS WKWebView while
+  keeping inputs, textareas, and evidence text selectable.
+- **Windows Silent Installer `/AUTORELAUNCH` Gating for WinGet (`installer/flac_verifier.iss`, `updater.rs`):**
+  gated silent GUI relaunch behind `/AUTORELAUNCH` so unattended package-manager
+  installs (`winget install --silent`) stay headless while preserving `ie4uinit.exe -show`
+  icon cache refresh and keeping 1-click auto-updater relaunch intact.
 - **Verified Regression Suite (`Engine 17.6` intact):**
-  expanded to **175 native Rust tests** (Windows; 174 Unix) and **43 passing Web
-  Node/WASM tests** (`37` core/WASM/scheduler/UI + `6` bilingual SEO/guide checks,
-  plus `1` skipped optional corpus parity test), building on the `v4.2.1`
-  Mega-Arena 2.0 `Engine 17.6` performance architecture (`11.87 min` / `16.15 trk/s`
-  across `11,508` timed archive FLACs on GCP `n2-highcpu-32` Debian 12).
+  expanded to **182 native Rust tests** (Windows; 181 Unix) and **52 passing Web
+  Node/WASM tests** (`46` core/WASM/scheduler/UI/i18n + `6` bilingual SEO/guide checks,
+  plus `1` skipped optional corpus parity test), preserving the `v4.2.2` decoder
+  resilience, bulk review UX, and `v4.2.1` Mega-Arena 2.0 `Engine 17.6` throughput
+  (`11.87 min` / `16.15 trk/s` across `11,508` timed archive FLACs on GCP `n2-highcpu-32` Debian 12).
 
 ---
 
@@ -116,20 +105,20 @@
 
 | Platform | Deliverables | Status & Auto-Updater |
 |---|---|---|
-| **Windows x64** | `FLAC_Verifier_Setup_4.2.2-win64.exe` (~6 MB installer / ~15 MB single binary, per-user Inno Setup 6), `FLAC_Verifier_4.2.2-win64-portable.zip`, `flac-verifier-cli-4.2.2-x86_64-pc-windows-msvc.zip` | **Primary tested platform.** Built-in 1-click **automatic WinHTTP + SHA-256 updates** against `latest.json` (with *Offline mode* toggle). |
-| **macOS Universal** (Apple Silicon + Intel) | `FLAC_Verifier_4.2.2-macos-universal.dmg`, `flac-verifier-cli-4.2.2-{aarch64,x86_64}-apple-darwin.tar.gz` | **CI-built, unsigned, community-tested.** Manual updates via GitHub Releases (no automatic Windows updater). |
-| **Linux (`x86_64` & `aarch64`)** | `FLAC_Verifier_4.2.2-x86_64.AppImage`, `FLAC_Verifier_4.2.2-x86_64-linux.deb`, `flac-verifier-cli-4.2.2-x86_64-unknown-linux-gnu.tar.gz`, static `flac-verifier-cli-4.2.2-{x86_64,aarch64}-unknown-linux-musl.tar.gz` | **CI-built, unsigned, community-tested.** Desktop is `x86_64` (listed on AppImageHub via `AppImage/appimage.github.io` #13121); static `musl` CLIs run on `x86_64` and `aarch64` (Docker Debian/Alpine, NAS, Raspberry Pi). Manual updates via GitHub Releases, or AUR updates with [`flac-verifier-bin`](https://aur.archlinux.org/packages/flac-verifier-bin) (`yay -S flac-verifier-bin`) on Arch Linux. |
-| **Web (Browser)** | [frayskosher.github.io/flac-verifier/](https://frayskosher.github.io/flac-verifier/) (`FLAC_Verifier_4.2.2-web-wasm.tar.gz`) | **100% local Rust/WASM SIMD128** (~391 KB gzip, zero uploads). Modern Chrome, Edge, Firefox, or Safari with SIMD128. |
+| **Windows x64** | `FLAC_Verifier_Setup_4.2.3-win64.exe` (~6 MB installer / ~15 MB single binary, per-user Inno Setup 6), `FLAC_Verifier_4.2.3-win64-portable.zip`, `flac-verifier-cli-4.2.3-x86_64-pc-windows-msvc.zip` | **Primary tested platform.** Built-in 1-click **automatic WinHTTP + SHA-256 updates** against `latest.json` (with *Offline mode* toggle). |
+| **macOS Universal** (Apple Silicon + Intel) | `FLAC_Verifier_4.2.3-macos-universal.dmg`, `flac-verifier-cli-4.2.3-{aarch64,x86_64}-apple-darwin.tar.gz` | **CI-built, unsigned, community-tested.** Manual updates via GitHub Releases (no automatic Windows updater). |
+| **Linux (`x86_64` & `aarch64`)** | `FLAC_Verifier_4.2.3-x86_64.AppImage`, `FLAC_Verifier_4.2.3-x86_64-linux.deb`, `flac-verifier-cli-4.2.3-x86_64-unknown-linux-gnu.tar.gz`, static `flac-verifier-cli-4.2.3-{x86_64,aarch64}-unknown-linux-musl.tar.gz` | **CI-built, unsigned, community-tested.** Desktop is `x86_64` (listed on AppImageHub via `AppImage/appimage.github.io` #13121); static `musl` CLIs run on `x86_64` and `aarch64` (Docker Debian/Alpine, NAS, Raspberry Pi). Manual updates via GitHub Releases, or AUR updates with [`flac-verifier-bin`](https://aur.archlinux.org/packages/flac-verifier-bin) (`yay -S flac-verifier-bin`) on Arch Linux. |
+| **Web (Browser)** | [frayskosher.github.io/flac-verifier/](https://frayskosher.github.io/flac-verifier/) (`FLAC_Verifier_4.2.3-web-wasm.tar.gz`) | **100% local Rust/WASM SIMD128** (~391 KB gzip, zero uploads). Modern Chrome, Edge, Firefox, or Safari with SIMD128. |
 
 ### Windows (Installer or Portable ZIP)
 
 - **Installer (recommended, no admin rights required):** download
-  `FLAC_Verifier_Setup_4.2.2-win64.exe` from [GitHub Releases](https://github.com/FraysKosher/flac-verifier/releases/latest).
+  `FLAC_Verifier_Setup_4.2.3-win64.exe` from [GitHub Releases](https://github.com/FraysKosher/flac-verifier/releases/latest).
   It installs into `%LOCALAPPDATA%\Programs\FLAC Verifier`, cleans up obsolete
   v3.0.x PyInstaller runtime files automatically on upgrade, preserves
   `%APPDATA%\FLAC Verifier\library.db`, and supports **1-click SHA-256 verified
   updates** via native WinHTTP (with an *Offline mode* toggle in Settings).
-- **Portable ZIP:** download `FLAC_Verifier_4.2.2-win64-portable.zip`, extract,
+- **Portable ZIP:** download `FLAC_Verifier_4.2.3-win64-portable.zip`, extract,
   and run `FLAC_Verifier.exe`. The archive includes `portable.flag`, storing
   `library.db`, cached covers, and settings in `./data/`.
 
@@ -142,7 +131,7 @@
 
 ### macOS Universal (CI-built, unsigned, community-tested)
 
-1. Download `FLAC_Verifier_4.2.2-macos-universal.dmg` from [GitHub Releases](https://github.com/FraysKosher/flac-verifier/releases/latest)
+1. Download `FLAC_Verifier_4.2.3-macos-universal.dmg` from [GitHub Releases](https://github.com/FraysKosher/flac-verifier/releases/latest)
    and drag **FLAC Verifier.app** into `/Applications`.
 2. Because macOS builds are **unsigned (no Apple Developer notarization)**,
    Gatekeeper will quarantine the app on first launch. Clear the quarantine
@@ -157,19 +146,19 @@
 
 ### Linux (CI-built, unsigned, community-tested)
 
-- **Desktop AppImage (`x86_64`, listed on AppImageHub):** `chmod +x FLAC_Verifier_4.2.2-x86_64.AppImage && ./FLAC_Verifier_4.2.2-x86_64.AppImage`
-- **Desktop Debian / Ubuntu (`.deb`, `x86_64`):** `sudo apt install ./FLAC_Verifier_4.2.2-x86_64-linux.deb`
+- **Desktop AppImage (`x86_64`, listed on AppImageHub):** `chmod +x FLAC_Verifier_4.2.3-x86_64.AppImage && ./FLAC_Verifier_4.2.3-x86_64.AppImage`
+- **Desktop Debian / Ubuntu (`.deb`, `x86_64`):** `sudo apt install ./FLAC_Verifier_4.2.3-x86_64-linux.deb`
 - **Arch Linux (AUR, `x86_64`):** [`flac-verifier-bin`](https://aur.archlinux.org/packages/flac-verifier-bin) installs the desktop app and the CLI from the release assets: `yay -S flac-verifier-bin`
-- **Standalone CLI (`x86_64` glibc):** `flac-verifier-cli-4.2.2-x86_64-unknown-linux-gnu.tar.gz`
+- **Standalone CLI (`x86_64` glibc):** `flac-verifier-cli-4.2.3-x86_64-unknown-linux-gnu.tar.gz`
 - **Static portable CLI (`x86_64` & `aarch64` `musl`, ideal for Docker Debian/Alpine, NAS, and Raspberry Pi):**
-  download `flac-verifier-cli-4.2.2-x86_64-unknown-linux-musl.tar.gz` (Intel/AMD 64-bit) or
-  `flac-verifier-cli-4.2.2-aarch64-unknown-linux-musl.tar.gz` (ARM64 / Raspberry Pi / ARM NAS)
+  download `flac-verifier-cli-4.2.3-x86_64-unknown-linux-musl.tar.gz` (Intel/AMD 64-bit) or
+  `flac-verifier-cli-4.2.3-aarch64-unknown-linux-musl.tar.gz` (ARM64 / Raspberry Pi / ARM NAS)
   from [GitHub Releases](https://github.com/FraysKosher/flac-verifier/releases/latest).
   Both archives contain a fully statically linked, zero-dependency `flac-verifier-rs` binary and `LICENSE`:
 
   ```bash
   # Example (Docker Debian/Alpine, NAS, or Raspberry Pi)
-  tar -xzf flac-verifier-cli-4.2.2-x86_64-unknown-linux-musl.tar.gz
+  tar -xzf flac-verifier-cli-4.2.3-x86_64-unknown-linux-musl.tar.gz
   ./flac-verifier-rs --version
   ```
 
@@ -181,8 +170,8 @@ Every release publishes a single unified `SHA256SUMS.txt`:
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\FLAC_Verifier_Setup_4.2.2-win64.exe -Algorithm SHA256
-Get-FileHash .\FLAC_Verifier_4.2.2-win64-portable.zip -Algorithm SHA256
+Get-FileHash .\FLAC_Verifier_Setup_4.2.3-win64.exe -Algorithm SHA256
+Get-FileHash .\FLAC_Verifier_4.2.3-win64-portable.zip -Algorithm SHA256
 ```
 
 ```bash
@@ -200,7 +189,7 @@ single-pass 16/24/32-bit RFC 9639 decoding, album coherence, and Magma Canvas
 spectrograms. Nothing is uploaded.
 
 <p align="center">
-  <img src="docs/screenshots/web_wasm.png" alt="FLAC Verifier v4.2.2 local browser WebAssembly SIMD128 1-click CC0 comparison demo" width="900">
+  <img src="docs/screenshots/web_wasm.png" alt="FLAC Verifier v4.2.3 local browser WebAssembly SIMD128 1-click CC0 comparison demo" width="900">
 </p>
 
 ---
@@ -298,7 +287,7 @@ flac-verifier-rs --version
 | `--hide-folder-names` | - | Omit folder names from the PDF cover and footer (shows album tag or filename only) |
 | `--output-dir` | path | Destination folder for generated PDF reports |
 | `--no-cache` | - | Bypass reading and writing the `cache_rs` per-track cache |
-| `--version` | - | Print `flac-verifier-rs 4.2.2 (engine 17.6)` |
+| `--version` | - | Print `flac-verifier-rs 4.2.3 (engine 17.6)` |
 
 ---
 
@@ -322,7 +311,7 @@ For full scoring weights, detector definitions, and the NDJSON event schema, see
 Four CLI engines were evaluated head-to-head on identical frozen splits on
 Google Cloud `n2-highcpu-32` (32 vCPUs, 32 GB RAM, Linux `x86_64`):
 **FLAC VERIFIER `v4.1.2` (`Engine 17.5`)** for canonical Ubuntu 22.04 accuracy
-(with **`v4.2.1` (`Engine 17.6`, unchanged in `v4.2.2`)** timed on Debian 12),
+(with **`v4.2.1` (`Engine 17.6`, unchanged in `v4.2.3`)** timed on Debian 12),
 **FLAC Detective `2.6.1 (+ML)`**, **Lossless Audio Checker (`LAC 2.0.5`)**, and
 **auCDtect `0.8.2 (-m0)`** (maximum accuracy mode, restricted to its supported
 `16-bit / 44.1 kHz` subset).
@@ -347,7 +336,7 @@ MP3 320 is tested in Round 3 across all 4 engines.)*
 | **Peak RSS RAM (30 workers)** | 11,508 | **`1,833 MiB`** (`v4.1.2` Ubuntu 22.04) / **`1,991 MiB`** (`v4.2.1` Debian 12, `0` OOM) | OOM @ 24w (16w/12w) | 0.20 GB + `3.77 GB` shm | 1.49 GB + `3.92 GB` shm |
 
 *Highlights & transparency:*
-- **Engine `17.3` -> `17.5` (`v4.1.2`) -> `17.6` (`v4.2.1`, unchanged in `v4.2.2`) efficiency:**
+- **Engine `17.3` -> `17.5` (`v4.1.2`) -> `17.6` (`v4.2.1`, unchanged in `v4.2.3`) efficiency:**
   `v4.1.2` (`Engine 17.5`) recorded `98.83%` Balanced Accuracy across `n = 10,885`
   unique frozen FLACs at `10.44 trk/s` (`18.38 min`, `1,833 MiB` Peak RSS on
   Ubuntu 22.04); **`v4.2.1` (`Engine 17.6`)** accelerated the `11,508`-track
@@ -356,7 +345,7 @@ MP3 320 is tested in Round 3 across all 4 engines.)*
   R2, `6.03x` faster than LAC, and `16.8x` higher per-track throughput than
   `auCDtect -m0`)** while cutting Debian 12 Peak RSS by **`-35.5%`** (`3,089 ->
   1,991 MiB`) and preserving **`0` forensic diffs across `8,407` local tracks**
-  (regression parity vs `v4.2.0`, not ground-truth accuracy). `v4.2.2` keeps
+  (regression parity vs `v4.2.0`, not ground-truth accuracy). `v4.2.3` keeps
   `Engine 17.6` unchanged.
 - **Specificity & Round 3 trade-offs:** FLAC Detective's conservative thresholds
   achieve lower global FPR (`1.20%` vs `1.89%` for FV `v4.1.2` on `n = 10,885`,
@@ -387,7 +376,7 @@ Arena (`Engine 9.0` to `17.6`, Python vs Pure Rust across `5,299` evaluation fil
 
 ```text
 FLAC VERIFIER/
-├── Cargo.toml                           Cargo workspace (v4.2.2, AGPL-3.0-or-later)
+├── Cargo.toml                           Cargo workspace (v4.2.3, AGPL-3.0-or-later)
 ├── Cargo.lock                           Locked dependency graph
 ├── crates/
 │   ├── flac-verifier-core/              Pure-Rust Engine 17.6 (DSP, RFC 9639 FLAC, MD5, lattice, SBR, AI, PDF, PNG, batch, cache_rs)
@@ -405,13 +394,13 @@ FLAC VERIFIER/
 ## Tests & building
 
 ```bash
-# Run all 175 native Rust unit & integration tests (174 on Unix; zero external audio required)
+# Run all 182 native Rust unit & integration tests (181 on Unix; zero external audio required)
 cargo test --workspace --release
 
 # Run strict Clippy across every workspace crate and target
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Build SIMD128 WebAssembly module and run all 43 Web Node/WASM tests (+ 1 skipped optional corpus parity)
+# Build SIMD128 WebAssembly module and run all 52 Web Node/WASM tests (+ 1 skipped optional corpus parity)
 RUSTFLAGS="-C target-feature=+simd128" \
   cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
 bash web/tools/assemble.sh
@@ -425,9 +414,9 @@ cargo build --release -p flac-verifier-cli
 | Test suite | Count | Coverage |
 |---|---:|---|
 | `flac-verifier-core` unit & integration tests | 133 | RFC 9639 8/16/24/32-bit planar FLAC streaming, ID3v2/ID3v1 virtual stream slicing & Rice-escape fallback, slicing-by-8 CRC-8/16/32 & `16 MiB` frame guard, MD5 & AccurateRip CRCs, 24/32-bit algebraic lattice & DoP, runtime AVX2 / ARM64 NEON / WASM SIMD128 FFT/RFFT/DCT4/batch4 & polyphase FIR numerical parity + release bounds safety, filterbank/SBR/neural/Hi-Res/DSD detectors, multi-block `spectral_folding_bwe` guards, scoring, forensic evidence coherence & tag-aware album coherence, `cache_rs` invalidation, LPT work-stealing batching, sparse spectrograms, pure-Rust PNG & parallel PDF 1.4 privacy/generation/cancellation, English-only & UI-separation hygiene |
-| `flac-verifier-desktop` unit & integration tests | 38 (Win) / 37 (Unix) | SQLite WAL schema v1→v2 zero-loss migration, idempotent covering indexes & flat multi-album folder splitting, bulk review transactions & multi-disc sorting, full-library search, Quick Drop history remove/clear, CSV/JSON path privacy exports, Windows/POSIX path normalization & Unicode/UNC safety, `.jpg`/`.webp` cover cache & orphan pruning, `ScanManager` multi-album work-stealing / pause / resume / cancel orchestration, `720×320` `.specz` spectrogram bridge, WinHTTP URL allowlist / SSRF / SemVer / `offline_mode` / mandatory SHA-256 updater & real Windows PowerShell launcher security |
+| `flac-verifier-desktop` unit & integration tests | 45 (Win) / 44 (Unix) | SQLite WAL schema v1→v2 zero-loss migration, idempotent covering indexes & flat multi-album folder splitting, bulk review transactions & multi-disc sorting, full-library search, Quick Drop history remove/clear, CSV/JSON path privacy exports, Windows/POSIX path normalization & Unicode/UNC safety, `.jpg`/`.webp` cover cache & orphan pruning, `ScanManager` multi-album work-stealing / pause / resume / cancel orchestration, `720×320` `.specz` spectrogram bridge, persistent `EN`/`ES` settings & embedded `ui_v3/` asset verification, WinHTTP URL allowlist / SSRF / SemVer / `offline_mode` / mandatory SHA-256 updater, `/AUTORELAUNCH` Inno contract & real Windows PowerShell launcher security |
 | `flac-verifier-cli` unit tests | 4 | CLI argument parsing, strict `--mode` validation, and PDF privacy flags |
-| `web/tests/*.test.js` (Node + live SIMD128 WASM) | 43 (+ 1 skipped) | `37` core/WASM/scheduler/UI tests (folder/file intake, 2-axis display formatters, album-aware LPT worker scheduler & crash/timeout recovery, bounded WASM input buffer, live SIMD128 WASM verification on 16-bit, 24/96, 32-bit RFC 9639, ID3v2/ID3v1-wrapped FLACs, CC0 demo samples, album coherence, spectrogram grid) + `6` bilingual SEO/guide & `_site/` parity checks + `1` skipped optional local corpus parity test |
+| `web/tests/*.test.js` (Node + live SIMD128 WASM) | 52 (+ 1 skipped) | `46` core/WASM/scheduler/UI/i18n tests (folder/file intake, 2-axis display formatters, EN/ES live i18n parity & persistence, Desktop `ui_v3/` `Shift+Click` selection & i18n harness, album-aware LPT worker scheduler & crash/timeout recovery, bounded WASM input buffer, live SIMD128 WASM verification on 16-bit, 24/96, 32-bit RFC 9639, ID3v2/ID3v1-wrapped FLACs, CC0 demo samples, album coherence, spectrogram grid) + `6` bilingual SEO/guide & `_site/` parity checks + `1` skipped optional local corpus parity test |
 
 ---
 
@@ -435,7 +424,7 @@ cargo build --release -p flac-verifier-cli
 
 | Tool | License & cost | Fullband 320k MP3 / AAC / Opus / WMA | AI / neural upscales | Fake 24-bit (dither / gain-comb) | Hi-Res / DSD & album coherence | Desktop, CLI & Browser |
 |---|---|---|---|---|---|---|
-| **FLAC VERIFIER (`v4.2.2` current / `v4.1.2` acc / `v4.2.1` timed)** | Open-source (`AGPLv3+`), free | **Yes** (`PQMF-576`, `MDCT-1024/2048/512`, `CELT-960`, `PQMF-32`, `SBR`; `99.91%` R3 `n=1,074` in `v4.1.2`) | **Yes** (`97.60%` blind `n=1,000` in `v4.1.2`) | **Yes** (`100%` zero-pad, comb, micro-dither, noise-shaped `n=1,869` R2 in `v4.1.2`) | **Yes** (`100%` 96k `n=623` R2 + analogue/DSD + album coherence + MD5/AccurateRip) | **Yes** (Tri-OS Tauri v2 ~15 MB, ~2.7 MB CLI, ~391 KB gzip WASM; `16.15 trk/s` `v4.2.1` on `11,508`) |
+| **FLAC VERIFIER (`v4.2.3` current / `v4.1.2` acc / `v4.2.1` timed)** | Open-source (`AGPLv3+`), free | **Yes** (`PQMF-576`, `MDCT-1024/2048/512`, `CELT-960`, `PQMF-32`, `SBR`; `99.91%` R3 `n=1,074` in `v4.1.2`) | **Yes** (`97.60%` blind `n=1,000` in `v4.1.2`) | **Yes** (`100%` zero-pad, comb, micro-dither, noise-shaped `n=1,869` R2 in `v4.1.2`) | **Yes** (`100%` 96k `n=623` R2 + analogue/DSD + album coherence + MD5/AccurateRip) | **Yes** (Tri-OS Tauri v2 ~15 MB, ~2.7 MB CLI, ~391 KB gzip WASM; `16.15 trk/s` `v4.2.1` on `11,508`) |
 | **Spek** | Open-source (`GPLv3`), free | Manual visual reading only | Manual only | No | Manual only | Single-track viewer |
 | **Fakin' The Funk** *(default)* | Closed-source, paid | Partial (`63.6%` R2 / `68.0%` R3 strict in `n=174` sample; `81.8%` / `80.0%` generous clipping; `0/5` AAC 320 FB) | Partial (`62.5%` in `n=174`) | No (`0/16` in `n=174`) | Limited (`33.3%` 96k in `n=174`) | Desktop batch (GUI only) |
 | **Lossless Audio Checker (LAC `2.0.5`)** | Closed-source, free | Cutoff / legacy heuristics (`30.8%` R2 Classic Lossy `n=6,230`; `42.6%` R3 `n=1,074`) | Partial (`32.7%` blind `n=1,000`, high acoustic FPR) | Zero-pad only (`100%` 0-pad, `0%` comb/dither `n=1,869`) | Limited (`52.5%` 96k R2 `n=623`) | Desktop / CLI |
@@ -447,7 +436,7 @@ cargo build --release -p flac-verifier-cli
 ## Documentation
 
 - **[`docs/REFERENCE.md`](docs/REFERENCE.md)** - Full NDJSON protocol contract, scoring weights, known physical limits, `cache_rs` architecture, and Tri-OS packaging internals.
-- **[`CHANGELOG.md`](CHANGELOG.md)** - Release history (`current: 4.2.2`).
+- **[`CHANGELOG.md`](CHANGELOG.md)** - Release history (`current: 4.2.3`).
 - **[`docs/VALIDATION.md`](docs/VALIDATION.md)** - 340-track real-encoder & adversarial benchmark report (41 families) with Wilson 95% confidence intervals and SHA-256 manifest digest.
 - **[`docs/COMPARISON.md`](docs/COMPARISON.md)** - Mega-Arena 2.0 4-engine CLI evaluation (`n = 10,885` unique + `n = 1,074` Round 3) plus the `n = 174` stratified 5-engine Fakin' The Funk benchmark.
 - **[`docs/EVOLUTION.md`](docs/EVOLUTION.md)** - 12-chapter Evolution Arena (`Engine 9.0` to `17.6`) tracking forensic accuracy, throughput, and memory from `v1.0.0` Python to `v4.1.4` Pure Rust (`5,299` evaluation files).

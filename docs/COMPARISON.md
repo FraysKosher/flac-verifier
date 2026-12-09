@@ -33,7 +33,7 @@ the longitudinal evolution of FLAC VERIFIER itself across 12 releases from `Engi
 
 ## Side by side: FLAC VERIFIER vs FLAC Detective
 
-| Dimension | FLAC Detective (`v2.6.0` / `v2.6.1`) | FLAC VERIFIER (`v4.1.2` accuracy / `v4.2.1` timed / `v4.2.2` current, `Engine 17.6` unchanged) |
+| Dimension | FLAC Detective (`v2.6.0` / `v2.6.1`) | FLAC VERIFIER (`v4.1.2` accuracy / `v4.2.1` timed / `v4.2.3` current, `Engine 17.6` unchanged) |
 |---|---|---|
 | **Primary shape** | Python library + CLI + `beets` plugin + optional PySide6 GUI | Tri-OS Tauri v2 Desktop Studio (Windows, macOS Universal, Linux, ~15 MB single binary), ~2.7 MB standalone CLI (`flac-verifier-rs`, glibc + static `musl`), and ~391 KB gzip local WebAssembly SIMD128 web app |
 | **Installation** | `pip install flac-detective` (`[gui]`, `[ml]`, `[beets]`), Docker (`amd64`/`arm64`), built-in `--update` | Windows per-user Inno Setup installer (~14 MB, SHA-256 verified 1-click updates), Portable Windows ZIP, macOS Universal `.dmg` (CI-built, unsigned), Linux `.AppImage` / `.deb` (CI-built, unsigned), Multi-OS CLI, or local browser app |
@@ -94,7 +94,7 @@ Cloud **`n2-highcpu-32`** (32 vCPUs, Intel Xeon @ 2.80 GHz, 32 GB RAM, Ubuntu
   `n = 10,885` accuracy tables below keep the frozen Ubuntu 22.04 (`ffmpeg 4.4.2`)
   evaluation from **FLAC VERIFIER `v4.1.2` (`Engine 17.5`, commit `7374109`)** so
   all 4 CLI engines share identical FFmpeg-generated Round 2 transcodes. Release
-  **`v4.2.1`** (`Engine 17.6`, preserved unchanged in current release **`v4.2.2`**)
+  **`v4.2.1`** (`Engine 17.6`, preserved unchanged in current release **`v4.2.3`**)
   keeps `Engine 17.6` bit-for-bit across
   `8,407` real local tracks (`0` verdict, score, finding-code, MD5, or AccurateRip
   diffs vs `v4.2.0`) and was timed standalone over the full `11,508`-track archive
@@ -394,7 +394,7 @@ Each tool reflects different engineering priorities and trade-offs:
   128, but missed > 90% of high-bitrate MP3/AAC/Vorbis/Opus transcodes and
   produced high false-positive rates on acoustic/orchestral recordings (`0/140`
   on `MAESTRO v3`).
-- **FLAC VERIFIER (`v4.1.2` accuracy / `v4.2.1` timed / `v4.2.2` current, `Engine 17.6` unchanged)**: built for
+- **FLAC VERIFIER (`v4.1.2` accuracy / `v4.2.1` timed / `v4.2.3` current, `Engine 17.6` unchanged)**: built for
   **high-recall pure-Rust forensics across modern fullband codecs, AI/neural
   upscales, and 24-bit/Hi-Res containers with zero ML weights, bounded
   streaming RAM, and bit-exact `STREAMINFO MD5` checks**. Across `10,885` unique

@@ -18,7 +18,7 @@ body:
     attributes:
       label: Version
       description: App & engine version (shown in Settings or `flac-verifier-rs --version`).
-      placeholder: FLAC VERIFIER 4.2.2 (Engine 17.6)
+      placeholder: FLAC VERIFIER 4.2.3 (Engine 17.6)
     validations:
       required: true
 

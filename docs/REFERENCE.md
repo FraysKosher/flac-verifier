@@ -374,12 +374,12 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm \
   upgrade while preserving `%APPDATA%\FLAC Verifier\library.db`. Automatic
   updates use native Windows WinHTTP + strict GitHub Releases allowlist +
   constant-time SHA-256 verification against `latest.json`. macOS Universal
-  (`.dmg`) and Linux (`FLAC_Verifier_4.2.2-x86_64.AppImage`,
-  `FLAC_Verifier_4.2.2-x86_64-linux.deb`, plus Arch Linux AUR `yay -S flac-verifier-bin`)
+  (`.dmg`) and Linux (`FLAC_Verifier_4.2.3-x86_64.AppImage`,
+  `FLAC_Verifier_4.2.3-x86_64-linux.deb`, plus Arch Linux AUR `yay -S flac-verifier-bin`)
   desktop builds are CI-built, unsigned, and community-tested; Linux also ships
-  standalone `flac-verifier-cli-4.2.2-x86_64-unknown-linux-gnu.tar.gz` and fully
-  static `flac-verifier-cli-4.2.2-x86_64-unknown-linux-musl.tar.gz` /
-  `flac-verifier-cli-4.2.2-aarch64-unknown-linux-musl.tar.gz` CLI tarballs (for
+  standalone `flac-verifier-cli-4.2.3-x86_64-unknown-linux-gnu.tar.gz` and fully
+  static `flac-verifier-cli-4.2.3-x86_64-unknown-linux-musl.tar.gz` /
+  `flac-verifier-cli-4.2.3-aarch64-unknown-linux-musl.tar.gz` CLI tarballs (for
   Docker Debian/Alpine, NAS, and Raspberry Pi). Updates on macOS/Linux link to
   GitHub Releases (or update via an AUR helper such as `yay -Syu` on Arch Linux).
 
