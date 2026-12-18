@@ -277,7 +277,7 @@ never aborts the analysis.
    while transposed-convolution neural vocoders (HiFi-GAN / BigVGAN comb + phase
    lock, plus exact `1,200 Hz` EnCodec 48 kHz stride combs), time-domain
    spectral-folding BWE, and AI-spliced lossy bases (`3.5–14.8 kHz` `MDCT-1024`)
-   are detected in Engine `17.6`, a **pure full-track `iSTFT` neural vocoder
+   are detected in Engine `18.0`, a **pure full-track `iSTFT` neural vocoder
    without transposed convolutions** (which synthesizes fresh incoherent
    high-frequency phase directly in the STFT domain and re-synthesizes the entire
    lower band so no lossy MDCT lattice or spectral folding survives) remains an
@@ -324,8 +324,8 @@ An entry is reused only if all three fingerprints match:
 | Key component | Fields checked |
 |---|---|
 | File identity | Size + modification time (`mtime_ns`) + **STREAMINFO MD5** |
-| Analysis parameters | `ENGINE_VERSION` (`"17.6"`), `CACHE_SCHEMA_VERSION`, analysis window parameters |
-| Render fingerprint | `render_fingerprint()` (`v17.6-rust`) and on-disk PNG existence |
+| Analysis parameters | `ENGINE_VERSION` (`"18.0"`), `CACHE_SCHEMA_VERSION`, analysis window parameters |
+| Render fingerprint | `render_fingerprint()` (`v18.0-rust`) and on-disk PNG existence |
 
 ---
 
@@ -374,12 +374,12 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm \
   upgrade while preserving `%APPDATA%\FLAC Verifier\library.db`. Automatic
   updates use native Windows WinHTTP + strict GitHub Releases allowlist +
   constant-time SHA-256 verification against `latest.json`. macOS Universal
-  (`.dmg`) and Linux (`FLAC_Verifier_4.2.3-x86_64.AppImage`,
-  `FLAC_Verifier_4.2.3-x86_64-linux.deb`, plus Arch Linux AUR `yay -S flac-verifier-bin`)
+  (`.dmg`) and Linux (`FLAC_Verifier_4.3.0-x86_64.AppImage`,
+  `FLAC_Verifier_4.3.0-x86_64-linux.deb`, plus Arch Linux AUR `yay -S flac-verifier-bin`)
   desktop builds are CI-built, unsigned, and community-tested; Linux also ships
-  standalone `flac-verifier-cli-4.2.3-x86_64-unknown-linux-gnu.tar.gz` and fully
-  static `flac-verifier-cli-4.2.3-x86_64-unknown-linux-musl.tar.gz` /
-  `flac-verifier-cli-4.2.3-aarch64-unknown-linux-musl.tar.gz` CLI tarballs (for
+  standalone `flac-verifier-cli-4.3.0-x86_64-unknown-linux-gnu.tar.gz` and fully
+  static `flac-verifier-cli-4.3.0-x86_64-unknown-linux-musl.tar.gz` /
+  `flac-verifier-cli-4.3.0-aarch64-unknown-linux-musl.tar.gz` CLI tarballs (for
   Docker Debian/Alpine, NAS, and Raspberry Pi). Updates on macOS/Linux link to
   GitHub Releases (or update via an AUR helper such as `yay -Syu` on Arch Linux).
 

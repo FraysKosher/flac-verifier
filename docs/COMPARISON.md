@@ -394,7 +394,7 @@ Each tool reflects different engineering priorities and trade-offs:
   128, but missed > 90% of high-bitrate MP3/AAC/Vorbis/Opus transcodes and
   produced high false-positive rates on acoustic/orchestral recordings (`0/140`
   on `MAESTRO v3`).
-- **FLAC VERIFIER (`v4.1.2` accuracy / `v4.2.1` timed / `v4.2.3` current, `Engine 17.6` unchanged)**: built for
+- **FLAC VERIFIER (`v4.1.2` accuracy / `v4.2.1` timed / `v4.3.0` current `Engine 18.0`)**: built for
   **high-recall pure-Rust forensics across modern fullband codecs, AI/neural
   upscales, and 24-bit/Hi-Res containers with zero ML weights, bounded
   streaming RAM, and bit-exact `STREAMINFO MD5` checks**. Across `10,885` unique

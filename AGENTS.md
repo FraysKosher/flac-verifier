@@ -9,7 +9,7 @@ code, comments, docstrings, docs, workflows, commit messages - is **English**.
 
 ## Project
 
-FLAC VERIFIER (`v4.2.3`, `ENGINE_VERSION = "17.6"`): a pure-Rust forensic audio tool
+FLAC VERIFIER (`v4.3.0`, `ENGINE_VERSION = "18.0"`): a pure-Rust forensic audio tool
 (core engine + Tri-OS Tauri v2 desktop studio + multi-OS CLI + WebAssembly SIMD128 web
 app) that decides whether a FLAC file is genuine lossless or a lossy transcode / fake
 Hi-Res / fake 24-bit container.
@@ -18,17 +18,19 @@ The legacy Python `v3.0.2` codebase is archived untouched on the `v3-python-lega
 
 | Crate / Directory | Responsibility |
 |---|---|
-| `crates/flac-verifier-core` | Pure-Rust Engine `17.6` library (zero C/DSP deps, native 8/16/24/32-bit planar RFC 9639 FLAC streaming, runtime AVX2 / ARM64 NEON / WASM SIMD128 FFT/STFT/DCT4, filterbank/SBR/neural/Hi-Res/DSD detectors, scoring, album coherence, LPT work-stealing parallel pool, `cache_rs` per-track cache, pure-Rust PDF 1.4 & Magma PNG generators) |
+| `crates/flac-verifier-core` | Pure-Rust Engine `18.0` library (zero C/DSP deps, native 8/16/24/32-bit planar RFC 9639 FLAC streaming, runtime AVX2 / ARM64 NEON / WASM SIMD128 FFT/STFT/DCT4, filterbank/SBR/neural/Hi-Res/DSD detectors with `H02.1` Stage 0.1/0.2 V1 protection and `NH1.1` non-finite hardening, scoring, album coherence, LPT work-stealing parallel pool, `cache_rs` per-track cache, pure-Rust PDF 1.4 & Magma PNG generators) |
 | `crates/flac-verifier-cli` | Multi-OS standalone CLI (`flac-verifier-rs`, ~2.7 MB) implementing the `motor_flac.py`-compatible NDJSON protocol (`--path`, `--analyze`, `--batch`, `--pdf`, `--png`, `--version`) |
-| `crates/flac-verifier-wasm` | `wasm32-unknown-unknown` SIMD128 engine binding (~391 KB gzip) over in-memory byte slices for `web/` |
+| `crates/flac-verifier-wasm` | `wasm32-unknown-unknown` SIMD128 engine binding (~402 KB gzip) over in-memory byte slices for `web/` |
 | `crates/flac-verifier-desktop` | Tri-OS Tauri v2 desktop studio (`ui_v3/` presentation, SQLite WAL `library_db.rs`, `.jpg`/`.webp` `covers.rs`, `scan_manager.rs`, `spectrogram_bridge.rs`, strict WinHTTP + SHA-256 `updater.rs`) |
+| `fuzz/` | Cargo-fuzz targets covering bitstream, bits, FFT, Hi-Res, and diagnostic/PDF paths |
 | `web/` | 100% static GitHub Pages frontend hosting `flac_verifier_wasm.wasm` (SIMD128), Web Workers, Canvas Magma spectrograms, and SEO metadata |
 | `installer/` | Inno Setup 6 per-user Windows installer (`flac_verifier.iss`) packaging the single `FLAC_Verifier.exe` binary |
 
 ## Commands
 
 ```bash
-cargo test --workspace --release                          # 182 native Rust tests on Windows / 181 on Unix (run first)
+cargo test --workspace --release                          # 235 native Rust tests on Windows / 234 on Unix (run first)
+cargo test -p flac-verifier-core --features lab-telemetry --release # 192 core tests with opt-in telemetry
 cargo clippy --workspace --all-targets -- -D warnings     # strict zero-warning lint gate
 RUSTFLAGS="-C target-feature=+simd128" cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
 RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
@@ -44,7 +46,7 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 1. **Analysis logic lives only in `crates/flac-verifier-core`.** Never reimplement a
    measurement, score, or threshold in `ui_v3/`, `web/`, or the desktop shell.
    `crates/flac-verifier-core/tests/architecture_and_hygiene.rs` catches it.
-2. **Raise `ENGINE_VERSION`** (currently `"17.6"` in `crates/flac-verifier-core/src/lib.rs`)
+2. **Raise `ENGINE_VERSION`** (currently `"18.0"` in `crates/flac-verifier-core/src/lib.rs`)
    whenever any forensic calculation changes: it is what invalidates existing caches and
    triggers library re-verification prompts.
 3. **Zero heavy external C/DSP dependencies.** `flac-verifier-core` must compile cleanly
@@ -91,6 +93,8 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 
 ## Known state
 
-- App version is **`4.2.3`**, `ENGINE_VERSION = "17.6"`, native Rust test suite is
-  **182 tests** on Windows / **181 tests** on Unix (`cargo test --workspace --release`),
-  and the Web test suite is **52 passing Node/WASM tests** (`46` core/WASM/scheduler/UI/i18n + `6` guide/SEO, plus `1` optional skipped corpus parity test via `npm --prefix web test`).
+- App version is **`4.3.0`**, `ENGINE_VERSION = "18.0"`, native Rust test suite is
+  **235 tests** on Windows / **234 tests** on Unix (`cargo test --workspace --release`,
+  plus **192 core tests** with `--features lab-telemetry`), and the Web test suite is
+  **52 passing Node/WASM tests** (`46` core/WASM/scheduler/UI/i18n + `6` guide/SEO, plus
+  `1` optional skipped corpus parity test via `npm --prefix web test`).
