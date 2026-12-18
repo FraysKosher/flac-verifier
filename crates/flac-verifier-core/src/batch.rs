@@ -29,6 +29,8 @@ use crate::spectral::SpectralMode;
 use crate::spectrogram::SpectrogramGrid;
 use crate::verdict::{apply_album_coherence, classify_batch_disposition, BatchDisposition};
 use crate::{analyze_file_full_with_options, FileAnalysisOptions};
+#[cfg(feature = "lab-telemetry")]
+use crate::analyze_file_full_with_options_lab;
 
 pub const MIN_FILES_PARALLEL: usize = 2;
 pub const MAX_WORKERS: usize = 16;
@@ -360,6 +362,72 @@ where
     )
 }
 
+/// Lab-telemetry variant of `run_batch_two_phase` populating `esp._lab`
+/// with disk caching forced off so `cache_rs` is never read or polluted.
+#[cfg(feature = "lab-telemetry")]
+#[allow(clippy::too_many_arguments)]
+pub fn run_batch_two_phase_lab<F>(
+    files: &[PathBuf],
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    requested_workers: usize,
+    _use_cache: bool,
+    on_start: impl FnMut(usize, usize, bool),
+    on_result: F,
+) -> BatchSummary
+where
+    F: FnMut(&Value),
+{
+    run_batch_two_phase_with_options_impl(
+        files,
+        mode,
+        seconds,
+        requested_workers,
+        false,
+        None,
+        &BatchOptions::default(),
+        on_start,
+        on_result,
+        |_, _| {},
+        true,
+    )
+}
+
+/// Lab-telemetry variant of `run_batch_two_phase_with_options` populating `esp._lab`
+/// with disk caching forced off so `cache_rs` is never read or polluted.
+#[cfg(feature = "lab-telemetry")]
+#[allow(clippy::too_many_arguments)]
+pub fn run_batch_two_phase_with_options_lab<F, E>(
+    files: &[PathBuf],
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    requested_workers: usize,
+    _use_cache: bool,
+    cancel: Option<&AtomicBool>,
+    options: &BatchOptions,
+    on_start: impl FnMut(usize, usize, bool),
+    on_result: F,
+    on_extra: E,
+) -> BatchSummary
+where
+    F: FnMut(&Value),
+    E: FnMut(usize, BatchTrackExtra),
+{
+    run_batch_two_phase_with_options_impl(
+        files,
+        mode,
+        seconds,
+        requested_workers,
+        false,
+        cancel,
+        options,
+        on_start,
+        on_result,
+        on_extra,
+        true,
+    )
+}
+
 /// Options-driven LPT-scheduled batch runner emitting per-track `BatchTrackExtra`
 /// (single-open header bundle/cover and single-pass `SpectrogramGrid`) alongside
 /// standard two-phase verdict streaming.
@@ -372,9 +440,42 @@ pub fn run_batch_two_phase_with_options<F, E>(
     use_cache: bool,
     cancel: Option<&AtomicBool>,
     options: &BatchOptions,
+    on_start: impl FnMut(usize, usize, bool),
+    on_result: F,
+    on_extra: E,
+) -> BatchSummary
+where
+    F: FnMut(&Value),
+    E: FnMut(usize, BatchTrackExtra),
+{
+    run_batch_two_phase_with_options_impl(
+        files,
+        mode,
+        seconds,
+        requested_workers,
+        use_cache,
+        cancel,
+        options,
+        on_start,
+        on_result,
+        on_extra,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batch_two_phase_with_options_impl<F, E>(
+    files: &[PathBuf],
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    requested_workers: usize,
+    use_cache: bool,
+    cancel: Option<&AtomicBool>,
+    options: &BatchOptions,
     mut on_start: impl FnMut(usize, usize, bool),
     mut on_result: F,
     mut on_extra: E,
+    lab_telemetry: bool,
 ) -> BatchSummary
 where
     F: FnMut(&Value),
@@ -542,7 +643,17 @@ where
                 capture_picture: options.capture_picture,
                 parallel_finalize: max_budget >= 2,
             };
-            let mut out = analyze_file_full_with_options(path, mode, seconds, cancel, &file_opts);
+            #[cfg(feature = "lab-telemetry")]
+            let mut out = if lab_telemetry {
+                analyze_file_full_with_options_lab(path, mode, seconds, cancel, &file_opts)
+            } else {
+                analyze_file_full_with_options(path, mode, seconds, cancel, &file_opts)
+            };
+            #[cfg(not(feature = "lab-telemetry"))]
+            let mut out = {
+                let _ = lab_telemetry;
+                analyze_file_full_with_options(path, mode, seconds, cancel, &file_opts)
+            };
             if is_cancelled()
                 || out
                     .result
@@ -628,6 +739,13 @@ where
                         capture_picture: options.capture_picture,
                         parallel_finalize: can_par_fin,
                     };
+                    #[cfg(feature = "lab-telemetry")]
+                    let mut out = if lab_telemetry {
+                        analyze_file_full_with_options_lab(path, mode, seconds, cancel, &file_opts)
+                    } else {
+                        analyze_file_full_with_options(path, mode, seconds, cancel, &file_opts)
+                    };
+                    #[cfg(not(feature = "lab-telemetry"))]
                     let mut out =
                         analyze_file_full_with_options(path, mode, seconds, cancel, &file_opts);
                     active_ref.fetch_sub(1, Ordering::AcqRel);
@@ -744,6 +862,27 @@ pub fn analyze_files_parallel(
     seconds: Option<f64>,
     requested_workers: usize,
 ) -> Vec<Value> {
+    analyze_files_parallel_impl(files, mode, seconds, requested_workers, false)
+}
+
+/// Lab-telemetry variant of `analyze_files_parallel` populating `esp._lab`.
+#[cfg(feature = "lab-telemetry")]
+pub fn analyze_files_parallel_lab(
+    files: &[PathBuf],
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    requested_workers: usize,
+) -> Vec<Value> {
+    analyze_files_parallel_impl(files, mode, seconds, requested_workers, true)
+}
+
+fn analyze_files_parallel_impl(
+    files: &[PathBuf],
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    requested_workers: usize,
+    lab_telemetry: bool,
+) -> Vec<Value> {
     let total = files.len();
     if total == 0 {
         return Vec::new();
@@ -764,9 +903,18 @@ pub fn analyze_files_parallel(
             capture_picture: false,
             parallel_finalize: max_budget >= 2,
         };
+        #[cfg(not(feature = "lab-telemetry"))]
+        let _ = lab_telemetry;
         return files
             .iter()
-            .map(|p| analyze_file_full_with_options(p, mode, seconds, None, &opts).result)
+            .map(|p| {
+                #[cfg(feature = "lab-telemetry")]
+                if lab_telemetry {
+                    return analyze_file_full_with_options_lab(p, mode, seconds, None, &opts)
+                        .result;
+                }
+                analyze_file_full_with_options(p, mode, seconds, None, &opts).result
+            })
             .collect();
     }
 
@@ -808,6 +956,15 @@ pub fn analyze_files_parallel(
                     capture_picture: false,
                     parallel_finalize: can_par_fin,
                 };
+                #[cfg(feature = "lab-telemetry")]
+                let res = if lab_telemetry {
+                    analyze_file_full_with_options_lab(&files[orig_idx], mode, seconds, None, &opts)
+                        .result
+                } else {
+                    analyze_file_full_with_options(&files[orig_idx], mode, seconds, None, &opts)
+                        .result
+                };
+                #[cfg(not(feature = "lab-telemetry"))]
                 let res =
                     analyze_file_full_with_options(&files[orig_idx], mode, seconds, None, &opts)
                         .result;
@@ -1013,6 +1170,112 @@ mod tests {
         for (i, res) in s2.results.iter().enumerate() {
             assert_eq!(res["indice_original"].as_u64().unwrap() as usize, i);
         }
+
+        if let Some(prev) = prev_env {
+            std::env::set_var(CACHE_ENV_VAR, prev);
+        } else {
+            std::env::remove_var(CACHE_ENV_VAR);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "lab-telemetry")]
+    #[test]
+    fn batch_lab_populates_lab_and_never_reads_or_writes_cache() {
+        let _guard = crate::cache::TEST_CACHE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("fv_batch_lab_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let prev_env = std::env::var_os(CACHE_ENV_VAR);
+        std::env::set_var(CACHE_ENV_VAR, &cache_dir);
+
+        let p0 = dir.join("01_lab.flac");
+        fs::write(&p0, make_verbatim_flac(16384, "Lab Album", 1000.0)).unwrap();
+        let files = vec![p0.clone()];
+
+        // 1. Cold lab run: must force cache off and write 0 cache files.
+        let sum = run_batch_two_phase_lab(
+            &files,
+            SpectralMode::Full,
+            None,
+            1,
+            true,
+            |_, _, cache_enabled| assert!(!cache_enabled, "lab batch must force cache off"),
+            |v| assert!(v["esp"].get("_lab").is_some()),
+        );
+        assert_eq!(sum.from_cache, 0);
+        assert!(sum.results[0]["esp"].get("_lab").is_some());
+        assert_eq!(
+            fs::read_dir(&cache_dir).unwrap().count(),
+            0,
+            "lab batch must never write cache files"
+        );
+
+        // 2. Seed a normal cache entry, then run lab again: must neither read nor overwrite it.
+        let seed_sum = run_batch_two_phase(
+            &files,
+            SpectralMode::Full,
+            None,
+            1,
+            true,
+            |_, _, cache_enabled| assert!(cache_enabled),
+            |v| assert!(v["esp"].get("_lab").is_none()),
+        );
+        assert_eq!(seed_sum.from_cache, 0);
+        fn collect_files_rec(root: &Path, out: &mut Vec<PathBuf>) {
+            for e in fs::read_dir(root).unwrap().filter_map(Result::ok) {
+                let p = e.path();
+                if p.is_dir() {
+                    collect_files_rec(&p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+            out.sort();
+        }
+        let mut entries = Vec::new();
+        collect_files_rec(&cache_dir, &mut entries);
+        assert_eq!(entries.len(), 1, "expected 1 seeded cache file");
+        let cached_bytes_before = fs::read(&entries[0]).unwrap();
+
+        let lab_after_seed = run_batch_two_phase_lab(
+            &files,
+            SpectralMode::Full,
+            None,
+            1,
+            true,
+            |_, _, cache_enabled| assert!(!cache_enabled, "lab batch must force cache off"),
+            |v| assert!(v["esp"].get("_lab").is_some()),
+        );
+        assert_eq!(lab_after_seed.from_cache, 0);
+        assert!(lab_after_seed.results[0]["esp"].get("_lab").is_some());
+        let mut entries_after = Vec::new();
+        collect_files_rec(&cache_dir, &mut entries_after);
+        assert_eq!(entries_after, entries, "lab batch must not add cache files");
+        assert_eq!(
+            fs::read(&entries[0]).unwrap(),
+            cached_bytes_before,
+            "lab batch must not overwrite pre-existing cache entries"
+        );
+
+        // 3. Subsequent normal run still hits the untouched normal cache entry without `_lab`.
+        let hit_sum = run_batch_two_phase(
+            &files,
+            SpectralMode::Full,
+            None,
+            1,
+            true,
+            |_, _, _| {},
+            |v| assert!(v["esp"].get("_lab").is_none()),
+        );
+        assert_eq!(hit_sum.from_cache, 1);
+        assert!(hit_sum.results[0]["esp"].get("_lab").is_none());
+
+        let par = analyze_files_parallel_lab(&files, SpectralMode::Full, None, 1);
+        assert!(par[0]["esp"].get("_lab").is_some());
 
         if let Some(prev) = prev_env {
             std::env::set_var(CACHE_ENV_VAR, prev);

@@ -766,20 +766,20 @@ test('R1 Shift+Click range selection & R3 live EN -> ES -> EN re-render in Deskt
       id: 101, album_id: 2, track_number: '01', title: 'Lossless Reference', artist: 'Artist Two', album_title: 'Album Beta',
       verdict: 'GENUINE LOSSLESS', verdict_class: 'ok', score: 98, bit_depth: 24, sample_rate: 96000, dr: 12,
       ceiling_hz: 44100, primary_finding: 'Clean', md5_status: 'match', file_path: 'C:\\Music\\01.flac',
-      evidence: [], album_coherence: 'All tracks verified lossless', engine_version: '17.6', reviewed: false,
+      evidence: [], album_coherence: 'All tracks verified lossless', engine_version: '18.0', reviewed: false,
     },
     {
       id: 102, album_id: 2, track_number: '02', title: 'MP3 320 Transcode', artist: 'Artist Two', album_title: 'Album Beta',
       verdict: 'PROBABLE UPSCALE', verdict_class: 'bad', score: 14, bit_depth: 16, sample_rate: 44100, dr: 8,
       ceiling_hz: 20000, primary_finding: '20 kHz shelf', md5_status: 'match', file_path: 'C:\\Music\\02.flac',
       evidence: [{ level: 'bad', text: 'Full-bandwidth lossy transcode signature: phase-locked lapped transform quantization lattice detected (PQMF-576, Z = 5.40 sigma)' }],
-      album_coherence: 'Lossy album quorum · 1 of 3 track(s) flagged', engine_version: '17.6', reviewed: false,
+      album_coherence: 'Lossy album quorum · 1 of 3 track(s) flagged', engine_version: '18.0', reviewed: false,
     },
     {
       id: 103, album_id: 2, track_number: '03', title: 'Opus Shelf', artist: 'Artist Two', album_title: 'Album Beta',
       verdict: 'SUSPICIOUS', verdict_class: 'warn', score: 52, bit_depth: 16, sample_rate: 44100, dr: 9,
       ceiling_hz: 20000, primary_finding: 'Cut-off 20.0 kHz', md5_status: 'match', file_path: 'C:\\Music\\03.flac',
-      evidence: [], album_coherence: '', engine_version: '17.6', reviewed: false,
+      evidence: [], album_coherence: '', engine_version: '18.0', reviewed: false,
     },
   ];
 
@@ -809,8 +809,8 @@ test('R1 Shift+Click range selection & R3 live EN -> ES -> EN re-render in Deskt
         async bootstrap() {
           return {
             ok: true,
-            app_version: '4.2.3',
-            engine_version: '17.6',
+            app_version: '4.3.0',
+            engine_version: '18.0',
             portable: false,
             cpu_count: 8,
             theme: 'dark',

@@ -1112,3 +1112,112 @@ fn native_24bit_analog_floor_exempts_clean_analog_tape_and_blocks_adversarial_at
     assert!(!ev_soft.corroborated);
     assert!((ev_soft.score - 0.50).abs() < 1e-9);
 }
+
+#[test]
+fn stage01_unverified_ultrasonic_abstains_cleanly_without_fraud_or_favorable_bias() {
+    let meta_96 = hires_meta(96000, 24);
+
+    // 1. Insufficient support with high ceiling -> abstains as Indeterminate (never GENUINE LOSSLESS).
+    for state in ["insufficient_support", "not_evaluable"] {
+        let mut esp_hi = clean_spectrum(96000);
+        esp_hi.insert("techo_hz".into(), json!(46000.0));
+        esp_hi.insert("ultrasonic_support_state".into(), json!(state));
+        let ev_hi = calculate_score(&meta_96, &mut esp_hi, &bdi_active_24());
+        assert_eq!(ev_hi.verdict, Verdict::Indeterminate, "state={state}: {ev_hi:?}");
+        assert_eq!(ev_hi.score, 0.0);
+        assert!(ev_hi.problems.is_empty(), "state={state}: {ev_hi:?}");
+        assert!(ev_hi.finding_codes.is_empty(), "state={state}: {ev_hi:?}");
+        assert!(ev_hi.families.is_empty(), "state={state}: {ev_hi:?}");
+        assert!(ev_hi.notes.iter().any(|n| n.contains("abstained")));
+
+        // 2. Insufficient support with low ceiling (< 22.05 kHz) -> abstains as Indeterminate
+        //    (never fabricates hires_no_ultrasonic or hires_below_cd penalty).
+        let mut esp_lo = clean_spectrum(96000);
+        esp_lo.insert("techo_hz".into(), json!(15800.0));
+        esp_lo.insert("techo_rel_nyquist".into(), json!(15800.0 / 48000.0));
+        esp_lo.insert("ultrasonic_support_state".into(), json!(state));
+        let ev_lo = calculate_score(&meta_96, &mut esp_lo, &bdi_active_24());
+        assert_eq!(ev_lo.verdict, Verdict::Indeterminate, "low ceiling state={state}: {ev_lo:?}");
+        assert!(ev_lo.problems.is_empty(), "low ceiling state={state}: {ev_lo:?}");
+        assert!(ev_lo.finding_codes.is_empty(), "low ceiling state={state}: {ev_lo:?}");
+
+        // 2b. Unverified Hi-Res source-Nyquist cutoff (20.5-24.8 kHz) without lossy proof
+        //     must also abstain rather than fabricating HardProof hires_upscale_cutoff.
+        let mut esp_nyq = clean_spectrum(96000);
+        esp_nyq.insert("techo_hz".into(), json!(15800.0));
+        esp_nyq.insert("clase_corte".into(), json!("far_cutoff"));
+        esp_nyq.insert("frecuencia_corte".into(), json!(22050.0));
+        esp_nyq.insert("distancia_nyquist".into(), json!(22050.0 / 48000.0));
+        esp_nyq.insert("ultrasonic_support_state".into(), json!(state));
+        let ev_nyq = calculate_score(&meta_96, &mut esp_nyq, &bdi_active_24());
+        assert_eq!(ev_nyq.verdict, Verdict::Indeterminate, "nyq cut state={state}: {ev_nyq:?}");
+        assert!(ev_nyq.finding_codes.is_empty(), "nyq cut state={state}: {ev_nyq:?}");
+    }
+
+    // 3. Valid ultrasonic support keeps normal Engine 17.7 scoring untouched.
+    let mut esp_valid = clean_spectrum(96000);
+    esp_valid.insert("techo_hz".into(), json!(38000.0));
+    esp_valid.insert("ultrasonic_support_state".into(), json!("valid"));
+    let ev_valid = calculate_score(&meta_96, &mut esp_valid, &bdi_active_24());
+    assert_eq!(ev_valid.verdict, Verdict::GenuineLossless);
+    assert!(ev_valid.problems.is_empty());
+
+    // 4. Independent non-ultrasonic HardProof (dither_16_in_24) still blocks and flags
+    //    even when ultrasonic support is insufficient (active LSBs -> 0.40 penalty -> Suspicious;
+    //    empty LSBs -> 0.80 penalty -> ProbableUpscale).
+    let mut esp_bdi = clean_spectrum(96000);
+    esp_bdi.insert("ultrasonic_support_state".into(), json!("insufficient_support"));
+    let mut bdi_dither = bdi_active_24();
+    bdi_dither["forense_bits"]
+        .as_object_mut()
+        .unwrap()
+        .insert("es_16bit_dither_en_24".into(), json!(true));
+    let ev_bdi = calculate_score(&meta_96, &mut esp_bdi, &bdi_dither);
+    assert_eq!(ev_bdi.verdict, Verdict::Suspicious);
+    assert!(ev_bdi.corroborated);
+    assert!(ev_bdi
+        .finding_codes
+        .contains(&FindingCode::Dither16In24.as_str().to_string()));
+
+    let mut esp_bdi_empty = clean_spectrum(96000);
+    esp_bdi_empty.insert("ultrasonic_support_state".into(), json!("insufficient_support"));
+    let mut bdi_dither_empty = bdi_dither.clone();
+    bdi_dither_empty.insert("lsbs".into(), json!("empty"));
+    let ev_bdi_empty = calculate_score(&meta_96, &mut esp_bdi_empty, &bdi_dither_empty);
+    assert_eq!(ev_bdi_empty.verdict, Verdict::ProbableUpscale);
+    assert!(ev_bdi_empty.corroborated);
+    assert!(ev_bdi_empty
+        .finding_codes
+        .contains(&FindingCode::Dither16In24.as_str().to_string()));
+
+    // 5. Unverified ultrasonic abstention with low high/mid energy balance and ZERO
+    //    identifiable adverse findings (Organ Donors Kaiser12 pattern) must resolve to
+    //    Indeterminate (0.0) rather than an unmotivated zero-code Suspicious verdict.
+    let mut esp_unmotivated = clean_spectrum(96000);
+    esp_unmotivated.insert("ultrasonic_support_state".into(), json!("insufficient_support"));
+    esp_unmotivated.insert("ratio".into(), json!(0.0001));
+    esp_unmotivated.insert("var_alta_db".into(), json!(0.5));
+    let ev_unmotivated = calculate_score(&meta_96, &mut esp_unmotivated, &bdi_active_24());
+    assert_eq!(
+        ev_unmotivated.verdict,
+        Verdict::Indeterminate,
+        "zero-finding abstention must not emit unmotivated Suspicious: {ev_unmotivated:?}"
+    );
+    assert_eq!(ev_unmotivated.score, 0.0);
+    assert!(ev_unmotivated.finding_codes.is_empty());
+    assert!(ev_unmotivated.problems.is_empty());
+
+    // 6. Audible-band lossy cutoff (< 20.5 kHz) must NEVER be suppressed or hidden
+    //    behind Indeterminate even when ultrasonic support is insufficient.
+    let mut esp_aud = clean_spectrum(96000);
+    esp_aud.insert("ultrasonic_support_state".into(), json!("insufficient_support"));
+    esp_aud.insert("techo_hz".into(), json!(15500.0));
+    esp_aud.insert("clase_corte".into(), json!("far_cutoff"));
+    esp_aud.insert("frecuencia_corte".into(), json!(15500.0));
+    esp_aud.insert("distancia_nyquist".into(), json!(15500.0 / 48000.0));
+    let ev_aud = calculate_score(&meta_96, &mut esp_aud, &bdi_active_24());
+    assert_eq!(ev_aud.verdict, Verdict::ProbableUpscale);
+    assert!(ev_aud
+        .finding_codes
+        .contains(&FindingCode::ArtificialCutoff.as_str().to_string()));
+}

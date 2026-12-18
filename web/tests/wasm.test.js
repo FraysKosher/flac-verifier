@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FLAC VERIFIER Contributors
-// Native Node.js integration tests for the Rust/WASM SIMD128 Engine 17.6 module:
+// Native Node.js integration tests for the Rust/WASM SIMD128 Engine 18.0 module:
 // verifies SIMD128 detection, 16-bit, 24-bit/96 kHz, and 32-bit (RFC 9639) FLAC
 // decoding, album coherence, and spectrogram grid generation.
 
@@ -147,11 +147,11 @@ function makeSyntheticFlac({ sampleRate = 44100, bitsPerSample = 16, channels = 
   return out;
 }
 
-test('WASM SIMD128 is supported and loads Engine 17.6 cleanly', async () => {
+test('WASM SIMD128 is supported and loads Engine 18.0 cleanly', async () => {
   assert.equal(supportsWasmSimd128(), true);
   assert.ok(fs.existsSync(wasmPath), 'web/flac_verifier_wasm.wasm must exist');
   const engine = await loadFlacVerifierWasm(fs.readFileSync(wasmPath));
-  assert.equal(engine.engineVersion, '17.6');
+  assert.equal(engine.engineVersion, '18.0');
 });
 
 test('WASM analyzes 16-bit, 24-bit/96kHz, and 32-bit RFC 9639 FLACs plus coherence and spectrogram', async () => {
@@ -421,7 +421,7 @@ test('scheduler skips disposition RPC when attached, bounds prefetch, and orders
     postMessage(m) {
       if (this.terminated) return;
       const reply = (d, delay = 1) => setTimeout(() => !this.terminated && this.onmessage({ data: d }), delay);
-      if (m.type === 'init') return reply({ type: 'ready', engineVersion: '17.6' });
+      if (m.type === 'init') return reply({ type: 'ready', engineVersion: '18.0' });
       if (m.type === 'analyze') {
         // Make AlbumA slower than AlbumB to exercise overlapping completion order.
         const delay = m.vpath.includes('AlbumA') ? 12 : 2;

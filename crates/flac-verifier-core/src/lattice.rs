@@ -30,7 +30,12 @@ use crate::fft::{
     cached_dct4_plan, cached_rfft_plan, Complex32, Dct4Batch8Scratch, Dct4Plan, Dct4Scratch,
     RealFftPlan, RealFftScratch,
 };
-use crate::pillars::{decimate_int_f32, dot_f32, kaiser_window_f64, robust_z_peak, sinc_norm};
+#[cfg(feature = "lab-telemetry")]
+use crate::hires::opt_finite;
+use crate::pillars::{
+    canonical_channel_order, decimate_int_f32, diff_energy_f64, dot_f32, kaiser_window_f64,
+    robust_z_peak, sinc_norm,
+};
 use crate::spectral::{median_f64, percentile_linear, SelectedBlock};
 
 const FAM_MDCT_1024: &str = "MDCT-1024 (Vorbis/AAC)";
@@ -621,27 +626,44 @@ fn select_aligned_subwindow(
     &mono[best_s0..best_s0 + needed]
 }
 
+fn exact_resampling_check(sr: u32, target_sr: u32, l_bank: usize, m_bank: usize) -> bool {
+    if l_bank == 0 || m_bank == 0 {
+        return false;
+    }
+    match (
+        (sr as u64).checked_mul(l_bank as u64),
+        (target_sr as u64).checked_mul(m_bank as u64),
+    ) {
+        (Some(lhs), Some(rhs)) => lhs == rhs,
+        _ => false,
+    }
+}
+
 fn decimate_hires_to_target(
     mono_blk: &[f32],
     sr: u32,
     target_sr: u32,
     block_start: u64,
 ) -> Vec<f32> {
-    if mono_blk.len() < 32768 || sr < 88200 {
+    if mono_blk.len() < 32768 || sr < 88200 || !matches!(target_sr, 44100 | 48000) {
         return Vec::new();
     }
-    if sr.is_multiple_of(48000) {
-        let ratio_96 = (sr / 96000) as usize;
-        if ratio_96 < 1 || !ratio_96.is_power_of_two() {
-            return Vec::new();
-        }
-        let target_slice = mono_blk.len().min(98304 * ratio_96);
-        if target_sr == 48000 {
-            let factor = 2 * ratio_96;
+    if sr.is_multiple_of(target_sr) {
+        let factor = (sr / target_sr) as usize;
+        if matches!(factor, 2..=4) && exact_resampling_check(sr, target_sr, 1, factor) {
+            let target_slice = mono_blk.len().min(49152 * factor);
             let seg = select_aligned_subwindow(mono_blk, target_slice, block_start, factor);
             return decimate_int_f32(seg, factor, true);
         }
-        if target_sr == 44100 {
+        return Vec::new();
+    }
+    if target_sr == 44100 && sr.is_multiple_of(96000) {
+        let ratio_96 = (sr / 96000) as usize;
+        if ratio_96 >= 1
+            && ratio_96.is_power_of_two()
+            && exact_resampling_check(sr, target_sr, 147, 320 * ratio_96)
+        {
+            let target_slice = mono_blk.len().min(98304 * ratio_96);
             let align_m = 320 * ratio_96;
             let seg = select_aligned_subwindow(mono_blk, target_slice, block_start, align_m);
             let seg96_owned;
@@ -659,18 +681,12 @@ fn decimate_hires_to_target(
         }
         return Vec::new();
     }
-    if sr.is_multiple_of(44100) {
-        let ratio_88 = (sr / 88200) as usize;
-        if ratio_88 < 1 || !ratio_88.is_power_of_two() {
-            return Vec::new();
-        }
-        let target_slice = mono_blk.len().min(98304 * ratio_88);
-        let factor = 2 * ratio_88;
-        if target_sr == 44100 {
-            let seg = select_aligned_subwindow(mono_blk, target_slice, block_start, factor);
-            return decimate_int_f32(seg, factor, true);
-        }
-        if target_sr == 48000 {
+    if target_sr == 48000 && sr.is_multiple_of(44100) {
+        let factor = (sr / 44100) as usize;
+        if matches!(factor, 2..=4)
+            && exact_resampling_check(sr, target_sr, 160, 147 * factor)
+        {
+            let target_slice = mono_blk.len().min(49152 * factor);
             let align_m = 147 * factor;
             let seg = select_aligned_subwindow(mono_blk, target_slice, block_start, align_m);
             let mut seg44 = decimate_int_f32(seg, factor, false);
@@ -683,11 +699,144 @@ fn decimate_hires_to_target(
             }
             return resample_celt_44k_to_48k_slice(&seg44, 16, n_out - 32);
         }
+        return Vec::new();
     }
     Vec::new()
 }
 
 // ─── INTERNAL LATTICE RESULT & SCORING HELPERS ───────────────────────────────
+
+#[cfg(feature = "lab-telemetry")]
+pub(crate) const LAT_FAM_NAMES: [&str; 6] = [
+    "MDCT-1024",
+    "PQMF-576",
+    "PQMF-32",
+    "MDCT-512",
+    "CELT-960",
+    "MDCT-2048",
+];
+
+#[cfg(feature = "lab-telemetry")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LatticeLabTelemetry {
+    pub state: &'static str,
+    pub skip_reason: Option<&'static str>,
+    pub probe_count: u64,
+    pub effective_blocks: u64,
+    pub candidate_evals: u64,
+    pub families_attempted_mask: u8,
+    pub unsupported_rate_count: u64,
+    pub insufficient_len_count: u64,
+    pub early_return: bool,
+    pub early_return_family: Option<&'static str>,
+    pub best_z_unclipped: Option<f64>,
+    pub wma_ran: bool,
+    pub wma_z: Option<f64>,
+    pub wma_raw_z: Option<f64>,
+    pub wma_eligible: bool,
+    pub wma_guard_passed: Option<bool>,
+    pub celt_raw_z: Option<f64>,
+    pub celt_reported_z: Option<f64>,
+    pub celt_coarse_gate_passed: Option<bool>,
+    pub non_finite_count: u64,
+}
+
+#[cfg(feature = "lab-telemetry")]
+impl Default for LatticeLabTelemetry {
+    fn default() -> Self {
+        Self {
+            state: "not_run",
+            skip_reason: None,
+            probe_count: 0,
+            effective_blocks: 0,
+            candidate_evals: 0,
+            families_attempted_mask: 0,
+            unsupported_rate_count: 0,
+            insufficient_len_count: 0,
+            early_return: false,
+            early_return_family: None,
+            best_z_unclipped: None,
+            wma_ran: false,
+            wma_z: None,
+            wma_raw_z: None,
+            wma_eligible: false,
+            wma_guard_passed: None,
+            celt_raw_z: None,
+            celt_reported_z: None,
+            celt_coarse_gate_passed: None,
+            non_finite_count: 0,
+        }
+    }
+}
+
+#[cfg(feature = "lab-telemetry")]
+#[inline]
+fn max_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+#[cfg(feature = "lab-telemetry")]
+impl LatticeLabTelemetry {
+    pub(crate) fn families_attempted(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for (i, &name) in LAT_FAM_NAMES.iter().enumerate() {
+            if (self.families_attempted_mask & (1u8 << i)) != 0 {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    fn record_best_z(&mut self, v: f64) {
+        if let Some(fv) = opt_finite(v, &mut self.non_finite_count) {
+            self.best_z_unclipped = max_opt_f64(self.best_z_unclipped, Some(fv));
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.probe_count += other.probe_count;
+        self.effective_blocks += other.effective_blocks;
+        self.candidate_evals += other.candidate_evals;
+        self.families_attempted_mask |= other.families_attempted_mask;
+        self.unsupported_rate_count += other.unsupported_rate_count;
+        self.insufficient_len_count += other.insufficient_len_count;
+        self.early_return |= other.early_return;
+        if self.early_return_family.is_none() {
+            self.early_return_family = other.early_return_family;
+        }
+        self.best_z_unclipped = max_opt_f64(self.best_z_unclipped, other.best_z_unclipped);
+        self.wma_ran |= other.wma_ran;
+        self.wma_z = max_opt_f64(self.wma_z, other.wma_z);
+        self.wma_raw_z = max_opt_f64(self.wma_raw_z, other.wma_raw_z);
+        self.wma_eligible |= other.wma_eligible;
+        self.wma_guard_passed = match (self.wma_guard_passed, other.wma_guard_passed) {
+            (Some(a), Some(b)) => Some(a || b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.celt_raw_z = max_opt_f64(self.celt_raw_z, other.celt_raw_z);
+        self.celt_reported_z = max_opt_f64(self.celt_reported_z, other.celt_reported_z);
+        self.celt_coarse_gate_passed =
+            match (self.celt_coarse_gate_passed, other.celt_coarse_gate_passed) {
+                (Some(a), Some(b)) => Some(a || b),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+        self.non_finite_count += other.non_finite_count;
+    }
+}
+
+#[cfg(not(feature = "lab-telemetry"))]
+type LatticeLabOut = ();
+#[cfg(feature = "lab-telemetry")]
+type LatticeLabOut = LatticeLabTelemetry;
 
 #[derive(Debug, Clone)]
 struct LatticeResult {
@@ -1863,12 +2012,30 @@ fn eval_lapped_codec_grid(
     allow_half_probe: bool,
     allow_wma: bool,
     ws: &mut LatticeWorkspace,
-) -> LatticeResult {
+) -> (LatticeResult, LatticeLabOut) {
+    #[cfg(feature = "lab-telemetry")]
+    let mut lab = LatticeLabTelemetry {
+        probe_count: 1,
+        ..Default::default()
+    };
+
     if !(41000..=48000).contains(&sr) {
-        return LatticeResult::neutral();
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab.unsupported_rate_count = 1;
+            return (LatticeResult::neutral(), lab);
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::neutral(), ());
     }
     if mono.len() < 24576 || std_ddof0_f32(mono) < 1e-4 {
-        return LatticeResult::neutral();
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab.insufficient_len_count = 1;
+            return (LatticeResult::neutral(), lab);
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::neutral(), ());
     }
 
     let nyq = (sr as f64) * 0.5;
@@ -1887,10 +2054,16 @@ fn eval_lapped_codec_grid(
                 ),
             ]
         } else {
-            return LatticeResult::neutral();
+            #[cfg(feature = "lab-telemetry")]
+            return (LatticeResult::neutral(), lab);
+            #[cfg(not(feature = "lab-telemetry"))]
+            return (LatticeResult::neutral(), ());
         }
     } else {
-        return LatticeResult::neutral();
+        #[cfg(feature = "lab-telemetry")]
+        return (LatticeResult::neutral(), lab);
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::neutral(), ());
     };
 
     // 1. MDCT-1024 (Vorbis / AAC Sine & KBD alpha=4)
@@ -1926,6 +2099,10 @@ fn eval_lapped_codec_grid(
         let has_sub_slice = fullband_mode && k_hi_sub > k_lo_sub + 8;
 
         if !valid_slices_1024.is_empty() {
+            #[cfg(feature = "lab-telemetry")]
+            {
+                lab.families_attempted_mask |= 1 << 0;
+            }
             let plan_1024 = dct4_plan_1024();
             let n_bands_1024 = valid_slices_1024.len();
             for b_idx in 0..n_bands_1024 {
@@ -1957,6 +2134,10 @@ fn eval_lapped_codec_grid(
                 }
 
                 for b_idx in 0..n_bands_1024 {
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab.candidate_evals += 1;
+                    }
                     let scores_1024 =
                         fold_subgrid_scores(&ws.sp_bufs[b_idx][..n_all_1024], n_blocks_1024, 8, 128);
                     let (z_cand, med_c, mx_c) = robust_z_peak(&scores_1024, 1e-3);
@@ -1989,6 +2170,10 @@ fn eval_lapped_codec_grid(
                     break;
                 }
                 if has_mid_slice {
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab.candidate_evals += 1;
+                    }
                     let scores_mid =
                         fold_subgrid_scores(&ws.sp_bufs[2][..n_all_1024], n_blocks_1024, 8, 128);
                     let (z_m, med_m, mx_m) = robust_z_peak(&scores_mid, 1e-3);
@@ -2015,6 +2200,10 @@ fn eval_lapped_codec_grid(
                     }
                 }
                 if has_sub_slice {
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab.candidate_evals += 1;
+                    }
                     let scores_sub =
                         fold_subgrid_scores(&ws.sp_bufs[3][..n_all_1024], n_blocks_1024, 8, 128);
                     let (z_s, med_s, mx_s) = robust_z_peak(&scores_sub, 1e-3);
@@ -2026,14 +2215,41 @@ fn eval_lapped_codec_grid(
         }
     }
 
+    #[cfg(feature = "lab-telemetry")]
+    if (lab.families_attempted_mask & (1 << 0)) != 0 {
+        lab.record_best_z(z1024);
+        lab.record_best_z(z1024_mid);
+        lab.record_best_z(z1024_lo);
+    }
     if z1024 >= 10.0 {
-        return LatticeResult::detected(z1024, FAM_MDCT_1024, 0.0);
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab.early_return = true;
+            lab.early_return_family = Some("MDCT-1024");
+            return (LatticeResult::detected(z1024, FAM_MDCT_1024, 0.0), lab);
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::detected(z1024, FAM_MDCT_1024, 0.0), ());
     }
     if z1024_mid >= 10.5 {
-        return LatticeResult::detected(z1024_mid, FAM_MDCT_1024, 0.0);
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab.early_return = true;
+            lab.early_return_family = Some("MDCT-1024");
+            return (LatticeResult::detected(z1024_mid, FAM_MDCT_1024, 0.0), lab);
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::detected(z1024_mid, FAM_MDCT_1024, 0.0), ());
     }
     if z1024_lo >= 11.5 {
-        return LatticeResult::detected(z1024_lo, FAM_MDCT_1024, 0.0);
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab.early_return = true;
+            lab.early_return_family = Some("MDCT-1024");
+            return (LatticeResult::detected(z1024_lo, FAM_MDCT_1024, 0.0), lab);
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::detected(z1024_lo, FAM_MDCT_1024, 0.0), ());
     }
 
     // 2. PQMF-576 (MP3 hybrid filterbank) & PQMF-32 (Musepack subband frames)
@@ -2123,6 +2339,11 @@ fn eval_lapped_codec_grid(
             };
 
             if let Some(m_frames) = m_frames_opt {
+                #[cfg(feature = "lab-telemetry")]
+                {
+                    lab.families_attempted_mask |= 1 << 1;
+                    lab.candidate_evals += 1;
+                }
                 for &sb_id in mp3_sbs {
                     if !ws.sb_mdct_valid[sb_id] {
                         compute_pqmf_576_subband_into(
@@ -2169,6 +2390,10 @@ fn eval_lapped_codec_grid(
                         .filter(|&s| (sub_rms[s] as f64) >= thr)
                         .collect();
                     if active_sbs.len() >= 4 && active_sbs.len() < 8 {
+                        #[cfg(feature = "lab-telemetry")]
+                        {
+                            lab.candidate_evals += 1;
+                        }
                         let (z_cur_act, z_tr_act, _, _) =
                             score_pqmf_576_subbands(&sb_refs, &active_sbs, m_frames);
                         z576 = z576.max(z_cur_act);
@@ -2196,6 +2421,11 @@ fn eval_lapped_codec_grid(
                 let n_frames_36 = nf_mpc / 36;
                 let half_36 = n_frames_36 / 2;
                 if n_frames_36 >= 8 && half_36 >= 4 {
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab.families_attempted_mask |= 1 << 2;
+                        lab.candidate_evals += 1;
+                    }
                     // `rms_m` laid out `[s][idx][phase]` so all 32 phases are unit-stride contiguous.
                     let n_fo = n_frames_36 * 36;
                     let sb_rms_stride = n_fo * 32;
@@ -2415,8 +2645,24 @@ fn eval_lapped_codec_grid(
         n_fft_576 = n_fft;
     }
 
+    #[cfg(feature = "lab-telemetry")]
+    {
+        if (lab.families_attempted_mask & (1 << 1)) != 0 {
+            lab.record_best_z(z576);
+        }
+        if (lab.families_attempted_mask & (1 << 2)) != 0 {
+            lab.record_best_z(z_mpc);
+        }
+    }
     if z576 >= 12.0 {
-        return LatticeResult::detected(z576, FAM_PQMF_576, 0.0);
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab.early_return = true;
+            lab.early_return_family = Some("PQMF-576");
+            return (LatticeResult::detected(z576, FAM_PQMF_576, 0.0), lab);
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::detected(z576, FAM_PQMF_576, 0.0), ());
     }
 
     // 2b. MDCT-512 (ATSC A/52 AC-3 / E-AC-3, KBD alpha=5, 256-sample hop).
@@ -2445,6 +2691,10 @@ fn eval_lapped_codec_grid(
             }
         }
         if !valid_slices_512.is_empty() {
+            #[cfg(feature = "lab-telemetry")]
+            {
+                lab.families_attempted_mask |= 1 << 3;
+            }
             let seg = select_continuous_subwindow(mono, needed_512);
             seg_512_ref = Some(seg);
             let n_all_512 = n_blocks_512 * 256;
@@ -2465,6 +2715,10 @@ fn eval_lapped_codec_grid(
             let inv_b = 1.0_f32 / (n_blocks_512 as f32);
             let mut scores_512 = [0.0_f64; 256];
             for b_idx in 0..n_b5 {
+                #[cfg(feature = "lab-telemetry")]
+                {
+                    lab.candidate_evals += 1;
+                }
                 let sp_all_5 = &ws.sp_bufs[b_idx][..n_all_512];
                 for o in 0..256 {
                     let mut sum = 0.0_f32;
@@ -2502,12 +2756,30 @@ fn eval_lapped_codec_grid(
         }
     }
 
+    #[cfg(feature = "lab-telemetry")]
+    if (lab.families_attempted_mask & (1 << 3)) != 0 {
+        lab.record_best_z(z512);
+    }
     if z512 >= 10.0 {
-        return LatticeResult::detected(z512, FAM_MDCT_512_AC3, 0.0);
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab.early_return = true;
+            lab.early_return_family = Some("MDCT-512");
+            return (LatticeResult::detected(z512, FAM_MDCT_512_AC3, 0.0), lab);
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::detected(z512, FAM_MDCT_512_AC3, 0.0), ());
     }
 
     if z_mpc >= 7.5 {
-        return LatticeResult::detected(z_mpc, FAM_PQMF_32, 0.0);
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab.early_return = true;
+            lab.early_return_family = Some("PQMF-32");
+            return (LatticeResult::detected(z_mpc, FAM_PQMF_32, 0.0), lab);
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::detected(z_mpc, FAM_PQMF_32, 0.0), ());
     }
 
     // 3. CELT-960 (Opus 20.00 kHz TDAC stopband boundary cancellation)
@@ -2537,6 +2809,14 @@ fn eval_lapped_codec_grid(
             };
             if mono_48.len() < req_len {
                 continue;
+            }
+            #[cfg(feature = "lab-telemetry")]
+            {
+                lab.families_attempted_mask |= 1 << 4;
+                lab.candidate_evals += 1;
+                if lab.celt_coarse_gate_passed.is_none() {
+                    lab.celt_coarse_gate_passed = Some(false);
+                }
             }
             ws.pre_celt.resize(mono_48.len(), 0.0_f32);
             ws.pre_celt[0] = mono_48[0];
@@ -2573,6 +2853,10 @@ fn eval_lapped_codec_grid(
             let emid0 = (emid0_sum / ((n_blocks_opus * (440 - 160)) as f32)) as f64 + 1e-28;
 
             if 10.0 * (ep0 / es0).log10() >= 15.0 && ep0 > emid0 * 1e-4 && ep0 > 1e-9 {
+                #[cfg(feature = "lab-telemetry")]
+                {
+                    lab.celt_coarse_gate_passed = Some(true);
+                }
                 let n_all = n_blocks_opus * 960;
                 ws.drops_all.resize(n_all, 0.0_f32);
                 let inv_pass = 1.0_f32 / ((796 - 704) as f32);
@@ -2604,6 +2888,13 @@ fn eval_lapped_codec_grid(
                 }
                 let grid_d = fold_subgrid_scores(&ws.drops_all[..n_all], n_blocks_opus, 8, 120);
                 let (z_cand_opus, med_d, mx_d) = robust_z_peak(&grid_d, 0.25);
+                #[cfg(feature = "lab-telemetry")]
+                {
+                    if let Some(zc) = opt_finite(z_cand_opus, &mut lab.non_finite_count) {
+                        lab.celt_raw_z = max_opt_f64(lab.celt_raw_z, Some(zc));
+                        lab.best_z_unclipped = max_opt_f64(lab.best_z_unclipped, Some(zc));
+                    }
+                }
                 if (mx_d >= 38.0 && (mx_d - med_d) >= 6.0)
                     || (mx_d >= 26.0 && (mx_d - med_d) >= 2.6 && z_cand_opus >= 6.2)
                 {
@@ -2618,8 +2909,23 @@ fn eval_lapped_codec_grid(
         }
     }
 
+    #[cfg(feature = "lab-telemetry")]
+    if lab.celt_coarse_gate_passed.is_some() {
+        let celt_z_cur = z_opus.max(z_opus_sub);
+        if let Some(cz) = opt_finite(celt_z_cur, &mut lab.non_finite_count) {
+            lab.celt_reported_z = max_opt_f64(lab.celt_reported_z, Some(round_half_even(cz, 2)));
+        }
+    }
+
     if z_opus >= 6.2 {
-        return LatticeResult::detected(z_opus, FAM_CELT_960, z_opus);
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab.early_return = true;
+            lab.early_return_family = Some("CELT-960");
+            return (LatticeResult::detected(z_opus, FAM_CELT_960, z_opus), lab);
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::detected(z_opus, FAM_CELT_960, z_opus), ());
     }
 
     let celt_now = z_opus.max(z_opus_sub);
@@ -2655,6 +2961,12 @@ fn eval_lapped_codec_grid(
                 }
             }
             if !valid_slices_2048.is_empty() {
+                #[cfg(feature = "lab-telemetry")]
+                {
+                    lab.families_attempted_mask |= 1 << 5;
+                    lab.wma_eligible = true;
+                    lab.wma_ran = true;
+                }
                 let seg_2048 = select_continuous_subwindow(mono, needed_2048);
                 let n_all_2048 = n_blocks_2048 * 2048;
                 let w_2048 = sine_4096();
@@ -2673,14 +2985,28 @@ fn eval_lapped_codec_grid(
                 }
 
                 let mut z2048 = 0.0_f64;
+                #[cfg(feature = "lab-telemetry")]
+                let mut wma_guard_acc = false;
                 let inv_b = 1.0_f32 / (n_blocks_2048 as f32);
                 let mut sc_raw = vec![0.0_f64; 2048];
                 for b_idx in 0..n_bw {
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab.candidate_evals += 1;
+                    }
                     let sp_all_w = &ws.sp_bufs[b_idx][..n_all_2048];
                     let sc_128 = fold_subgrid_scores(sp_all_w, n_blocks_2048, 16, 128);
                     let (z_w128, med_w128, mx_w128) = robust_z_peak(&sc_128, 1e-3);
+                    #[cfg(feature = "lab-telemetry")]
+                    if let Some(zw) = opt_finite(z_w128, &mut lab.non_finite_count) {
+                        lab.wma_raw_z = max_opt_f64(lab.wma_raw_z, Some(zw));
+                    }
                     if med_w128 < 0.55 && (mx_w128 - med_w128) >= 0.018 {
                         z2048 = z2048.max(z_w128);
+                        #[cfg(feature = "lab-telemetry")]
+                        {
+                            wma_guard_acc = true;
+                        }
                     }
                     for o in 0..2048 {
                         let mut sum = 0.0_f32;
@@ -2690,11 +3016,38 @@ fn eval_lapped_codec_grid(
                         sc_raw[o] = (sum * inv_b) as f64;
                     }
                     let (z_wraw, med_wraw, mx_wraw) = robust_z_peak(&sc_raw, 1e-3);
+                    #[cfg(feature = "lab-telemetry")]
+                    if let Some(zw) = opt_finite(z_wraw, &mut lab.non_finite_count) {
+                        lab.wma_raw_z = max_opt_f64(lab.wma_raw_z, Some(zw));
+                    }
                     if med_wraw < 0.55 && (mx_wraw - med_wraw) >= 0.025 {
                         z2048 = z2048.max(z_wraw);
+                        #[cfg(feature = "lab-telemetry")]
+                        {
+                            wma_guard_acc = true;
+                        }
+                    }
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab.wma_guard_passed =
+                            Some(lab.wma_guard_passed.unwrap_or(false) || wma_guard_acc);
+                        if let Some(zw) = opt_finite(z2048, &mut lab.non_finite_count) {
+                            lab.wma_z = max_opt_f64(lab.wma_z, Some(zw));
+                            lab.best_z_unclipped = max_opt_f64(lab.best_z_unclipped, Some(zw));
+                        }
                     }
                     if z2048 >= 12.0 {
-                        return LatticeResult::detected(z2048, FAM_MDCT_2048_WMA, celt_now);
+                        #[cfg(feature = "lab-telemetry")]
+                        {
+                            lab.early_return = true;
+                            lab.early_return_family = Some("MDCT-2048");
+                            return (
+                                LatticeResult::detected(z2048, FAM_MDCT_2048_WMA, celt_now),
+                                lab,
+                            );
+                        }
+                        #[cfg(not(feature = "lab-telemetry"))]
+                        return (LatticeResult::detected(z2048, FAM_MDCT_2048_WMA, celt_now), ());
                     }
                 }
             }
@@ -2743,8 +3096,20 @@ fn eval_lapped_codec_grid(
                     n_blk_ref,
                     ws,
                 );
+                #[cfg(feature = "lab-telemetry")]
+                {
+                    lab.candidate_evals += 1;
+                    lab.record_best_z(z_half);
+                }
                 if z_half >= 10.5 {
-                    return LatticeResult::detected(z_half, FAM_MDCT_1024, celt_now);
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab.early_return = true;
+                        lab.early_return_family = Some("MDCT-1024");
+                        return (LatticeResult::detected(z_half, FAM_MDCT_1024, celt_now), lab);
+                    }
+                    #[cfg(not(feature = "lab-telemetry"))]
+                    return (LatticeResult::detected(z_half, FAM_MDCT_1024, celt_now), ());
                 }
                 z1024_ref = z1024_ref.max(z_half);
                 if (6.0..10.5).contains(&z_half) {
@@ -2759,8 +3124,23 @@ fn eval_lapped_codec_grid(
                         );
                         z_half_trig = z_half_trig.max(z_alt_trig);
                         z1024_ref = z1024_ref.max(z_alt);
+                        #[cfg(feature = "lab-telemetry")]
+                        {
+                            lab.candidate_evals += 1;
+                            lab.record_best_z(z1024_ref);
+                        }
                         if z1024_ref >= 10.5 {
-                            return LatticeResult::detected(z1024_ref, FAM_MDCT_1024, celt_now);
+                            #[cfg(feature = "lab-telemetry")]
+                            {
+                                lab.early_return = true;
+                                lab.early_return_family = Some("MDCT-1024");
+                                return (
+                                    LatticeResult::detected(z1024_ref, FAM_MDCT_1024, celt_now),
+                                    lab,
+                                );
+                            }
+                            #[cfg(not(feature = "lab-telemetry"))]
+                            return (LatticeResult::detected(z1024_ref, FAM_MDCT_1024, celt_now), ());
                         }
                     }
                 }
@@ -2797,11 +3177,25 @@ fn eval_lapped_codec_grid(
                                 best_sh_sig = Some(s_sh.clone());
                             }
                             z1024_ref = z1024_ref.max(z_sh);
+                            #[cfg(feature = "lab-telemetry")]
+                            {
+                                lab.candidate_evals += 1;
+                                lab.record_best_z(z1024_ref);
+                            }
                             if z1024_ref >= 10.5 {
-                                return LatticeResult::detected(
-                                    z1024_ref,
-                                    FAM_MDCT_1024,
-                                    celt_now,
+                                #[cfg(feature = "lab-telemetry")]
+                                {
+                                    lab.early_return = true;
+                                    lab.early_return_family = Some("MDCT-1024");
+                                    return (
+                                        LatticeResult::detected(z1024_ref, FAM_MDCT_1024, celt_now),
+                                        lab,
+                                    );
+                                }
+                                #[cfg(not(feature = "lab-telemetry"))]
+                                return (
+                                    LatticeResult::detected(z1024_ref, FAM_MDCT_1024, celt_now),
+                                    (),
                                 );
                             }
                         }
@@ -2823,11 +3217,33 @@ fn eval_lapped_codec_grid(
                                     ws,
                                 );
                                 z1024_ref = z1024_ref.max(z_sh);
+                                #[cfg(feature = "lab-telemetry")]
+                                {
+                                    lab.candidate_evals += 1;
+                                    lab.record_best_z(z1024_ref);
+                                }
                                 if z1024_ref >= 10.5 {
-                                    return LatticeResult::detected(
-                                        z1024_ref,
-                                        FAM_MDCT_1024,
-                                        celt_now,
+                                    #[cfg(feature = "lab-telemetry")]
+                                    {
+                                        lab.early_return = true;
+                                        lab.early_return_family = Some("MDCT-1024");
+                                        return (
+                                            LatticeResult::detected(
+                                                z1024_ref,
+                                                FAM_MDCT_1024,
+                                                celt_now,
+                                            ),
+                                            lab,
+                                        );
+                                    }
+                                    #[cfg(not(feature = "lab-telemetry"))]
+                                    return (
+                                        LatticeResult::detected(
+                                            z1024_ref,
+                                            FAM_MDCT_1024,
+                                            celt_now,
+                                        ),
+                                        (),
                                     );
                                 }
                             }
@@ -2859,8 +3275,23 @@ fn eval_lapped_codec_grid(
                         z1024_ref = z_sh;
                         best_sh_sig = Some(s_sh);
                     }
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab.candidate_evals += 1;
+                        lab.record_best_z(z1024_ref);
+                    }
                     if z1024_ref >= 10.5 {
-                        return LatticeResult::detected(z1024_ref, FAM_MDCT_1024, celt_now);
+                        #[cfg(feature = "lab-telemetry")]
+                        {
+                            lab.early_return = true;
+                            lab.early_return_family = Some("MDCT-1024");
+                            return (
+                                LatticeResult::detected(z1024_ref, FAM_MDCT_1024, celt_now),
+                                lab,
+                            );
+                        }
+                        #[cfg(not(feature = "lab-telemetry"))]
+                        return (LatticeResult::detected(z1024_ref, FAM_MDCT_1024, celt_now), ());
                     }
                 }
                 if let Some(ref b_sig) = best_sh_sig {
@@ -2878,8 +3309,34 @@ fn eval_lapped_codec_grid(
                                 ws,
                             );
                             z1024_ref = z1024_ref.max(z_sh);
+                            #[cfg(feature = "lab-telemetry")]
+                            {
+                                lab.candidate_evals += 1;
+                                lab.record_best_z(z1024_ref);
+                            }
                             if z1024_ref >= 10.5 {
-                                return LatticeResult::detected(z1024_ref, FAM_MDCT_1024, celt_now);
+                                #[cfg(feature = "lab-telemetry")]
+                                {
+                                    lab.early_return = true;
+                                    lab.early_return_family = Some("MDCT-1024");
+                                    return (
+                                        LatticeResult::detected(
+                                            z1024_ref,
+                                            FAM_MDCT_1024,
+                                            celt_now,
+                                        ),
+                                        lab,
+                                    );
+                                }
+                                #[cfg(not(feature = "lab-telemetry"))]
+                                return (
+                                    LatticeResult::detected(
+                                        z1024_ref,
+                                        FAM_MDCT_1024,
+                                        celt_now,
+                                    ),
+                                    (),
+                                );
                             }
                         }
                     }
@@ -2935,8 +3392,20 @@ fn eval_lapped_codec_grid(
                     n_blk_mref,
                     ws,
                 );
+                #[cfg(feature = "lab-telemetry")]
+                {
+                    lab.candidate_evals += 1;
+                    lab.record_best_z(z_msh);
+                }
                 if z_msh >= 11.0 {
-                    return LatticeResult::detected(z_msh, FAM_MDCT_1024, celt_now);
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab.early_return = true;
+                        lab.early_return_family = Some("MDCT-1024");
+                        return (LatticeResult::detected(z_msh, FAM_MDCT_1024, celt_now), lab);
+                    }
+                    #[cfg(not(feature = "lab-telemetry"))]
+                    return (LatticeResult::detected(z_msh, FAM_MDCT_1024, celt_now), ());
                 }
             }
         }
@@ -3000,10 +3469,28 @@ fn eval_lapped_codec_grid(
                     let sb_refs: Vec<&[f32]> =
                         ws.sb_sh_mdct[..n_mp3].iter().map(Vec::as_slice).collect();
                     let (z_sh5, _, _, _) = score_pqmf_576_subbands(&sb_refs, &all_sbs, mf_sh);
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab.candidate_evals += 1;
+                    }
                     if z_sh5 > 0.0 {
                         z576_ref = z576_ref.max(z_sh5);
+                        #[cfg(feature = "lab-telemetry")]
+                        {
+                            lab.record_best_z(z576_ref);
+                        }
                         if z576_ref >= 12.5 {
-                            return LatticeResult::detected(z576_ref, FAM_PQMF_576, celt_now);
+                            #[cfg(feature = "lab-telemetry")]
+                            {
+                                lab.early_return = true;
+                                lab.early_return_family = Some("PQMF-576");
+                                return (
+                                    LatticeResult::detected(z576_ref, FAM_PQMF_576, celt_now),
+                                    lab,
+                                );
+                            }
+                            #[cfg(not(feature = "lab-telemetry"))]
+                            return (LatticeResult::detected(z576_ref, FAM_PQMF_576, celt_now), ());
                         }
                     }
                 }
@@ -3062,10 +3549,31 @@ fn eval_lapped_codec_grid(
                     sc5_sh[o] = (sum * inv_b) as f64;
                 }
                 let (z5_sh, med5_sh, mx5_sh) = robust_z_peak(&sc5_sh, 1e-3);
+                #[cfg(feature = "lab-telemetry")]
+                {
+                    lab.candidate_evals += 1;
+                }
                 if med5_sh < 0.65 && (mx5_sh - med5_sh) >= 0.008 {
                     z512_ref = z512_ref.max(z5_sh);
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab.record_best_z(z512_ref);
+                    }
                     if z512_ref >= 11.0 {
-                        return LatticeResult::detected(z512_ref, FAM_MDCT_512_AC3, celt_now);
+                        #[cfg(feature = "lab-telemetry")]
+                        {
+                            lab.early_return = true;
+                            lab.early_return_family = Some("MDCT-512");
+                            return (
+                                LatticeResult::detected(z512_ref, FAM_MDCT_512_AC3, celt_now),
+                                lab,
+                            );
+                        }
+                        #[cfg(not(feature = "lab-telemetry"))]
+                        return (
+                            LatticeResult::detected(z512_ref, FAM_MDCT_512_AC3, celt_now),
+                            (),
+                        );
                     }
                 }
             }
@@ -3080,20 +3588,31 @@ fn eval_lapped_codec_grid(
         .max(z_opus)
         .max(z_opus_sub);
     let celt_z = z_opus.max(z_opus_sub);
-    LatticeResult {
-        detected: false,
-        snr: if best_z.is_finite() {
-            round_half_even(best_z, 2)
-        } else {
-            0.0
-        },
-        family: None,
-        celt_snr: if celt_z.is_finite() {
-            round_half_even(celt_z, 2)
-        } else {
-            0.0
-        },
+    #[cfg(feature = "lab-telemetry")]
+    {
+        if lab.candidate_evals > 0 {
+            lab.record_best_z(best_z);
+        }
     }
+    #[cfg(not(feature = "lab-telemetry"))]
+    let lab = ();
+    (
+        LatticeResult {
+            detected: false,
+            snr: if best_z.is_finite() {
+                round_half_even(best_z, 2)
+            } else {
+                0.0
+            },
+            family: None,
+            celt_snr: if celt_z.is_finite() {
+                round_half_even(celt_z, 2)
+            } else {
+                0.0
+            },
+        },
+        lab,
+    )
 }
 
 fn detect_lapped_codec_grid(
@@ -3104,12 +3623,33 @@ fn detect_lapped_codec_grid(
     allow_half_probe: bool,
     allow_wma: bool,
     ws: &mut LatticeWorkspace,
-) -> LatticeResult {
+) -> (LatticeResult, LatticeLabOut) {
     if !(41000..=48000).contains(&sr) {
-        return LatticeResult::neutral();
+        #[cfg(feature = "lab-telemetry")]
+        return (
+            LatticeResult::neutral(),
+            LatticeLabTelemetry {
+                state: "not_run",
+                skip_reason: Some("unsupported_sample_rate"),
+                unsupported_rate_count: 1,
+                ..Default::default()
+            },
+        );
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::neutral(), ());
     }
     if ceiling_hz.is_some_and(|c| c < 4500.0) {
-        return LatticeResult::neutral();
+        #[cfg(feature = "lab-telemetry")]
+        return (
+            LatticeResult::neutral(),
+            LatticeLabTelemetry {
+                state: "not_run",
+                skip_reason: Some("low_ceiling"),
+                ..Default::default()
+            },
+        );
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::neutral(), ());
     }
     if ceiling_hz.is_none_or(|c| c >= 17500.0) {
         return eval_lapped_codec_grid(
@@ -3123,7 +3663,8 @@ fn detect_lapped_codec_grid(
         );
     }
     let eff_ceil = 9500.0_f64.max(ceiling_hz.unwrap_or(9500.0));
-    let mut res_adapt = eval_lapped_codec_grid(
+    #[allow(unused_mut)]
+    let (mut res_adapt, mut lab_adapt) = eval_lapped_codec_grid(
         mono,
         sr,
         Some(eff_ceil),
@@ -3133,17 +3674,21 @@ fn detect_lapped_codec_grid(
         ws,
     );
     if res_adapt.detected {
-        return res_adapt;
+        return (res_adapt, lab_adapt);
     }
-    let res_fb = eval_lapped_codec_grid(mono, sr, None, skip_celt, false, false, ws);
+    let (res_fb, lab_fb) = eval_lapped_codec_grid(mono, sr, None, skip_celt, false, false, ws);
+    #[cfg(feature = "lab-telemetry")]
+    lab_adapt.merge(&lab_fb);
+    #[cfg(not(feature = "lab-telemetry"))]
+    let _ = &lab_fb;
     if res_fb.detected {
-        return res_fb;
+        return (res_fb, lab_adapt);
     }
     let celt_best = res_adapt.celt_snr.max(res_fb.celt_snr);
     if celt_best > res_adapt.celt_snr {
         res_adapt.celt_snr = round_half_even(celt_best, 2);
     }
-    res_adapt
+    (res_adapt, lab_adapt)
 }
 
 // ─── CHANNEL EXTRACTION & POST-STFT PROBES ───────────────────────────────────
@@ -3156,18 +3701,6 @@ fn extract_channel_into(blk: &SelectedBlock, ch: usize, dst: &mut Vec<f32>) {
     }
 }
 
-fn diff_energy(sig: &[f32]) -> f64 {
-    if sig.len() < 2 {
-        return 0.0;
-    }
-    let mut e = 0.0_f64;
-    for i in 0..sig.len() - 1 {
-        let d = (sig[i + 1] - sig[i]) as f64;
-        e += d * d;
-    }
-    e
-}
-
 fn dot_f64(sig: &[f32]) -> f64 {
     let mut s = 0.0_f64;
     for &v in sig {
@@ -3177,7 +3710,7 @@ fn dot_f64(sig: &[f32]) -> f64 {
     s
 }
 
-/// Post-STFT stage 2: multi-channel / multi-block lapped codec lattice probe (41–48 kHz).
+/// Post-STFT stage 2: multi-channel / multi-block lapped codec lattice probe (41-48 kHz).
 pub(crate) fn probe_lapped_codec_lattice(
     chosen: &[SelectedBlock],
     mc_pair: &[usize],
@@ -3185,8 +3718,39 @@ pub(crate) fn probe_lapped_codec_lattice(
     ceiling_val: i64,
     unclipped_block: Option<(&[f32], usize)>,
 ) -> Map<String, Value> {
+    probe_lapped_codec_lattice_impl(chosen, mc_pair, sr, ceiling_val, unclipped_block).0
+}
+
+#[cfg(feature = "lab-telemetry")]
+pub(crate) fn probe_lapped_codec_lattice_with_lab(
+    chosen: &[SelectedBlock],
+    mc_pair: &[usize],
+    sr: u32,
+    ceiling_val: i64,
+    unclipped_block: Option<(&[f32], usize)>,
+) -> (Map<String, Value>, LatticeLabTelemetry) {
+    probe_lapped_codec_lattice_impl(chosen, mc_pair, sr, ceiling_val, unclipped_block)
+}
+
+fn probe_lapped_codec_lattice_impl(
+    chosen: &[SelectedBlock],
+    mc_pair: &[usize],
+    sr: u32,
+    ceiling_val: i64,
+    unclipped_block: Option<(&[f32], usize)>,
+) -> (Map<String, Value>, LatticeLabOut) {
     if chosen.is_empty() {
-        return LatticeResult::neutral().to_map(true);
+        #[cfg(feature = "lab-telemetry")]
+        return (
+            LatticeResult::neutral().to_map(true),
+            LatticeLabTelemetry {
+                state: "insufficient_data",
+                skip_reason: Some("no_chosen_blocks"),
+                ..Default::default()
+            },
+        );
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::neutral().to_map(true), ());
     }
     let mut ranked: Vec<&SelectedBlock> = chosen.iter().collect();
     ranked.sort_by(|a, b| {
@@ -3199,19 +3763,19 @@ pub(crate) fn probe_lapped_codec_lattice(
 
     let mut ws = LatticeWorkspace::new();
     let mut has_opp = false;
-    let mut swapped_ch = false;
     let asym_ch;
+    let mut el = 0.0_f64;
+    let mut er = 0.0_f64;
     if best_blk.channels > 1 && mc_pair.len() >= 2 {
         let c0 = mc_pair[0];
         let c1 = mc_pair[1];
         extract_channel_into(best_blk, c0, &mut ws.mono_blk);
         extract_channel_into(best_blk, c1, &mut ws.opp_blk);
-        let el = diff_energy(&ws.mono_blk);
-        let er = diff_energy(&ws.opp_blk);
+        el = diff_energy_f64(&ws.mono_blk);
+        er = diff_energy_f64(&ws.opp_blk);
         asym_ch = (el - er).abs() > 0.25 * el.max(er).max(1e-12);
-        if el < er {
+        if canonical_channel_order(&ws.mono_blk, &ws.opp_blk) == std::cmp::Ordering::Less {
             std::mem::swap(&mut ws.mono_blk, &mut ws.opp_blk);
-            swapped_ch = true;
         }
         has_opp = true;
     } else {
@@ -3232,13 +3796,27 @@ pub(crate) fn probe_lapped_codec_lattice(
     };
 
     let mono_slice = std::mem::take(&mut ws.mono_blk);
-    let mut lat = detect_lapped_codec_grid(&mono_slice, sr, ceil_opt, false, true, true, &mut ws);
+    let (mut lat, mut lab_agg) =
+        detect_lapped_codec_grid(&mono_slice, sr, ceil_opt, false, true, true, &mut ws);
+    #[cfg(feature = "lab-telemetry")]
+    {
+        lab_agg.effective_blocks += 1;
+    }
     ws.mono_blk = mono_slice;
     record(&lat);
 
-    if !lat.detected && (asym_ch || lat.snr >= 3.2) && has_opp {
+    let equal_energy = (el - er).abs() <= 1e-12 * el.max(er).max(1.0);
+    if !lat.detected && has_opp && (asym_ch || lat.snr >= 3.2 || equal_energy) {
         let opp_slice = std::mem::take(&mut ws.opp_blk);
-        let lat_opp = detect_lapped_codec_grid(&opp_slice, sr, ceil_opt, false, false, false, &mut ws);
+        let (lat_opp, lab_opp) =
+            detect_lapped_codec_grid(&opp_slice, sr, ceil_opt, false, false, false, &mut ws);
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab_agg.effective_blocks += 1;
+            lab_agg.merge(&lab_opp);
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
+        let _ = &lab_opp;
         ws.opp_blk = opp_slice;
         record(&lat_opp);
         if lat_opp.detected || lat_opp.snr > lat.snr {
@@ -3247,11 +3825,8 @@ pub(crate) fn probe_lapped_codec_lattice(
     }
 
     if !lat.detected && has_opp && (asym_ch || lat.snr >= 3.2) {
-        let (ch0_ref, ch1_ref): (&[f32], &[f32]) = if swapped_ch {
-            (&ws.opp_blk, &ws.mono_blk)
-        } else {
-            (&ws.mono_blk, &ws.opp_blk)
-        };
+        let ch0_ref = &ws.mono_blk;
+        let ch1_ref = &ws.opp_blk;
         ws.mid_blk.resize(ch0_ref.len(), 0.0_f32);
         for i in 0..ch0_ref.len() {
             ws.mid_blk[i] = 0.5_f32 * (ch0_ref[i] + ch1_ref[i]);
@@ -3263,7 +3838,15 @@ pub(crate) fn probe_lapped_codec_lattice(
             }
         }
         let mid_slice = std::mem::take(&mut ws.mid_blk);
-        let lat_mid = detect_lapped_codec_grid(&mid_slice, sr, ceil_opt, false, false, false, &mut ws);
+        let (lat_mid, lab_mid) =
+            detect_lapped_codec_grid(&mid_slice, sr, ceil_opt, false, false, false, &mut ws);
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab_agg.effective_blocks += 1;
+            lab_agg.merge(&lab_mid);
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
+        let _ = &lab_mid;
         ws.mid_blk = mid_slice;
         record(&lat_mid);
         if lat_mid.detected || lat_mid.snr > lat.snr {
@@ -3276,12 +3859,16 @@ pub(crate) fn probe_lapped_codec_lattice(
             break;
         }
         if sec_blk.n_frames() < 24576 {
+            #[cfg(feature = "lab-telemetry")]
+            {
+                lab_agg.insufficient_len_count += 1;
+            }
             continue;
         }
         if sec_blk.channels > 1 && mc_pair.len() >= 2 {
             extract_channel_into(sec_blk, mc_pair[0], &mut ws.sec_mono);
             extract_channel_into(sec_blk, mc_pair[1], &mut ws.mid_blk);
-            if diff_energy(&ws.sec_mono) < diff_energy(&ws.mid_blk) {
+            if canonical_channel_order(&ws.sec_mono, &ws.mid_blk) == std::cmp::Ordering::Less {
                 std::mem::swap(&mut ws.sec_mono, &mut ws.mid_blk);
             }
         } else {
@@ -3293,8 +3880,15 @@ pub(crate) fn probe_lapped_codec_lattice(
             extract_channel_into(sec_blk, ch0, &mut ws.sec_mono);
         }
         let sec_slice = std::mem::take(&mut ws.sec_mono);
-        let lat_sec =
+        let (lat_sec, lab_sec) =
             detect_lapped_codec_grid(&sec_slice, sr, ceil_opt, false, false, sec_idx == 0, &mut ws);
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab_agg.effective_blocks += 1;
+            lab_agg.merge(&lab_sec);
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
+        let _ = &lab_sec;
         ws.sec_mono = sec_slice;
         record(&lat_sec);
         if lat_sec.detected && (sec_idx == 0 || lat_sec.family == Some(FAM_CELT_960)) {
@@ -3306,21 +3900,83 @@ pub(crate) fn probe_lapped_codec_lattice(
         if let Some((u_audio, u_channels)) = unclipped_block {
             let u_frames = u_audio.len() / u_channels.max(1);
             if u_frames >= 24576 {
-                let ch_indices: &[usize] = if u_channels > 1 && mc_pair.len() >= 2 {
-                    &mc_pair[..2]
-                } else if u_channels > 1 && !mc_pair.is_empty() {
-                    &mc_pair[..1]
+                if u_channels > 1 && mc_pair.len() >= 2 {
+                    let c0 = mc_pair[0];
+                    let c1 = mc_pair[1];
+                    ws.sec_mono.clear();
+                    ws.sec_mono.reserve(u_frames);
+                    ws.mid_blk.clear();
+                    ws.mid_blk.reserve(u_frames);
+                    for f in u_audio.chunks_exact(u_channels) {
+                        ws.sec_mono.push(f[c0]);
+                        ws.mid_blk.push(f[c1]);
+                    }
+                    if canonical_channel_order(&ws.sec_mono, &ws.mid_blk)
+                        == std::cmp::Ordering::Less
+                    {
+                        std::mem::swap(&mut ws.sec_mono, &mut ws.mid_blk);
+                    }
+                    let u0_slice = std::mem::take(&mut ws.sec_mono);
+                    let (lat_u0, lab_u0) = detect_lapped_codec_grid(
+                        &u0_slice,
+                        sr,
+                        ceil_opt,
+                        false,
+                        false,
+                        false,
+                        &mut ws,
+                    );
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab_agg.effective_blocks += 1;
+                        lab_agg.merge(&lab_u0);
+                    }
+                    #[cfg(not(feature = "lab-telemetry"))]
+                    let _ = &lab_u0;
+                    ws.sec_mono = u0_slice;
+                    record(&lat_u0);
+                    if lat_u0.detected {
+                        lat = lat_u0;
+                    } else {
+                        if lat_u0.snr > lat.snr {
+                            lat = lat_u0;
+                        }
+                        let u1_slice = std::mem::take(&mut ws.mid_blk);
+                        let (lat_u1, lab_u1) = detect_lapped_codec_grid(
+                            &u1_slice,
+                            sr,
+                            ceil_opt,
+                            false,
+                            false,
+                            false,
+                            &mut ws,
+                        );
+                        #[cfg(feature = "lab-telemetry")]
+                        {
+                            lab_agg.effective_blocks += 1;
+                            lab_agg.merge(&lab_u1);
+                        }
+                        #[cfg(not(feature = "lab-telemetry"))]
+                        let _ = &lab_u1;
+                        ws.mid_blk = u1_slice;
+                        record(&lat_u1);
+                        if lat_u1.detected || lat_u1.snr > lat.snr {
+                            lat = lat_u1;
+                        }
+                    }
                 } else {
-                    &[0]
-                };
-                for &ch in ch_indices {
+                    let ch = if u_channels > 1 && !mc_pair.is_empty() {
+                        mc_pair[0]
+                    } else {
+                        0
+                    };
                     ws.sec_mono.clear();
                     ws.sec_mono.reserve(u_frames);
                     for f in u_audio.chunks_exact(u_channels) {
                         ws.sec_mono.push(f[ch]);
                     }
                     let u_slice = std::mem::take(&mut ws.sec_mono);
-                    let lat_u = detect_lapped_codec_grid(
+                    let (lat_u, lab_u) = detect_lapped_codec_grid(
                         &u_slice,
                         sr,
                         ceil_opt,
@@ -3329,15 +3985,23 @@ pub(crate) fn probe_lapped_codec_lattice(
                         false,
                         &mut ws,
                     );
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab_agg.effective_blocks += 1;
+                        lab_agg.merge(&lab_u);
+                    }
+                    #[cfg(not(feature = "lab-telemetry"))]
+                    let _ = &lab_u;
                     ws.sec_mono = u_slice;
                     record(&lat_u);
-                    if lat_u.detected {
-                        lat = lat_u;
-                        break;
-                    }
-                    if lat_u.snr > lat.snr {
+                    if lat_u.detected || lat_u.snr > lat.snr {
                         lat = lat_u;
                     }
+                }
+            } else {
+                #[cfg(feature = "lab-telemetry")]
+                {
+                    lab_agg.insufficient_len_count += 1;
                 }
             }
         }
@@ -3346,7 +4010,33 @@ pub(crate) fn probe_lapped_codec_lattice(
     if best_celt_snr > lat.celt_snr {
         lat.celt_snr = round_half_even(best_celt_snr, 2);
     }
-    lat.to_map(true)
+    #[cfg(feature = "lab-telemetry")]
+    {
+        if lab_agg.celt_reported_z.is_some() && lat.celt_snr.is_finite() {
+            lab_agg.celt_reported_z = max_opt_f64(lab_agg.celt_reported_z, Some(lat.celt_snr));
+        }
+        let (st, sr_reason) = if lab_agg.non_finite_count > 0 && lab_agg.best_z_unclipped.is_none()
+        {
+            ("invalid", Some("non_finite"))
+        } else if lat.detected {
+            ("positive", None)
+        } else if lab_agg.candidate_evals == 0 {
+            if lab_agg.insufficient_len_count > 0 {
+                ("insufficient_data", Some("insufficient_length_or_silent"))
+            } else if lab_agg.unsupported_rate_count > 0 {
+                ("not_run", Some("unsupported_sample_rate"))
+            } else {
+                ("insufficient_data", Some("insufficient_length_or_silent"))
+            }
+        } else {
+            ("negative", None)
+        };
+        lab_agg.state = st;
+        lab_agg.skip_reason = sr_reason;
+    }
+    #[cfg(not(feature = "lab-telemetry"))]
+    let _ = &mut lab_agg;
+    (lat.to_map(true), lab_agg)
 }
 
 fn is_high_selectivity_family(fam: Option<&str>) -> bool {
@@ -3384,18 +4074,58 @@ pub(crate) fn probe_hires_lapped_codec_lattice(
     sr: u32,
     ceiling_val: i64,
 ) -> Map<String, Value> {
+    probe_hires_lapped_codec_lattice_impl(chosen, mc_pair, sr, ceiling_val).0
+}
+
+#[cfg(feature = "lab-telemetry")]
+pub(crate) fn probe_hires_lapped_codec_lattice_with_lab(
+    chosen: &[SelectedBlock],
+    mc_pair: &[usize],
+    sr: u32,
+    ceiling_val: i64,
+) -> (Map<String, Value>, LatticeLabTelemetry) {
+    probe_hires_lapped_codec_lattice_impl(chosen, mc_pair, sr, ceiling_val)
+}
+
+fn probe_hires_lapped_codec_lattice_impl(
+    chosen: &[SelectedBlock],
+    mc_pair: &[usize],
+    sr: u32,
+    ceiling_val: i64,
+) -> (Map<String, Value>, LatticeLabOut) {
     if chosen.is_empty() {
-        return LatticeResult::neutral().to_map(false);
+        #[cfg(feature = "lab-telemetry")]
+        return (
+            LatticeResult::neutral().to_map(false),
+            LatticeLabTelemetry {
+                state: "insufficient_data",
+                skip_reason: Some("no_chosen_blocks"),
+                ..Default::default()
+            },
+        );
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::neutral().to_map(false), ());
     }
     let target_rates: [u32; 2] = if sr.is_multiple_of(48000) {
         [48000, 44100]
     } else if sr.is_multiple_of(44100) {
         [44100, 48000]
     } else {
-        return LatticeResult::neutral().to_map(false);
+        #[cfg(feature = "lab-telemetry")]
+        return (
+            LatticeResult::neutral().to_map(false),
+            LatticeLabTelemetry {
+                state: "not_run",
+                skip_reason: Some("rate_not_multiple_44100_48000"),
+                unsupported_rate_count: 1,
+                ..Default::default()
+            },
+        );
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (LatticeResult::neutral().to_map(false), ());
     };
 
-    let min_len = 65536 * ((sr / 88200).max(1) as usize);
+    let min_len = (65536u64 * (sr as u64)).div_ceil(48000) as usize;
     let mut ranked: Vec<&SelectedBlock> = chosen.iter().collect();
     ranked.sort_by(|a, b| {
         let ka = a.n_frames() >= min_len;
@@ -3413,10 +4143,10 @@ pub(crate) fn probe_hires_lapped_codec_lattice(
         let c1 = mc_pair[1];
         extract_channel_into(best_blk, c0, &mut ws.mono_blk);
         extract_channel_into(best_blk, c1, &mut ws.opp_blk);
-        let el = diff_energy(&ws.mono_blk);
-        let er = diff_energy(&ws.opp_blk);
+        let el = diff_energy_f64(&ws.mono_blk);
+        let er = diff_energy_f64(&ws.opp_blk);
         asym_ch = el.min(er) < 0.25 * el.max(er).max(1e-12);
-        if el < er {
+        if canonical_channel_order(&ws.mono_blk, &ws.opp_blk) == std::cmp::Ordering::Less {
             std::mem::swap(&mut ws.mono_blk, &mut ws.opp_blk);
         }
         has_opp = true;
@@ -3436,35 +4166,50 @@ pub(crate) fn probe_hires_lapped_codec_lattice(
         Some(ceiling_val as f64)
     };
 
-    let probe_channel = |ch_blk: &[f32], ws: &mut LatticeWorkspace| -> LatticeResult {
-        let mut best_res = LatticeResult::neutral();
-        for &tgt_sr in &target_rates {
-            let sig_dec = decimate_hires_to_target(ch_blk, sr, tgt_sr, best_start);
-            if sig_dec.len() < 24576 {
-                continue;
+    #[allow(unused_mut, clippy::let_unit_value)]
+    let mut lab_agg: LatticeLabOut = Default::default();
+    let probe_channel =
+        |ch_blk: &[f32], ws: &mut LatticeWorkspace, lab_agg: &mut LatticeLabOut| -> LatticeResult {
+            #[cfg(feature = "lab-telemetry")]
+            {
+                lab_agg.effective_blocks += 1;
             }
-            let skip_celt = tgt_sr == 44100 && target_rates.contains(&48000);
-            let cand =
-                detect_lapped_codec_grid(&sig_dec, tgt_sr, eff_ceil, skip_celt, false, true, ws);
-            if better_hires_lattice(&cand, &best_res) {
-                best_res = cand.clone();
+            let mut best_res = LatticeResult::neutral();
+            for &tgt_sr in &target_rates {
+                let sig_dec = decimate_hires_to_target(ch_blk, sr, tgt_sr, best_start);
+                if sig_dec.len() < 24576 {
+                    #[cfg(feature = "lab-telemetry")]
+                    {
+                        lab_agg.insufficient_len_count += 1;
+                    }
+                    continue;
+                }
+                let skip_celt = tgt_sr == 44100 && target_rates.contains(&48000);
+                let (cand, lab_cand) =
+                    detect_lapped_codec_grid(&sig_dec, tgt_sr, eff_ceil, skip_celt, false, true, ws);
+                #[cfg(feature = "lab-telemetry")]
+                lab_agg.merge(&lab_cand);
+                #[cfg(not(feature = "lab-telemetry"))]
+                let _ = (&lab_cand, &*lab_agg);
+                if better_hires_lattice(&cand, &best_res) {
+                    best_res = cand.clone();
+                }
+                if cand.detected && is_high_selectivity_family(cand.family) {
+                    return cand;
+                }
             }
-            if cand.detected && is_high_selectivity_family(cand.family) {
-                return cand;
-            }
-        }
-        best_res
-    };
+            best_res
+        };
 
     let mono_slice = std::mem::take(&mut ws.mono_blk);
-    let mut lat = probe_channel(&mono_slice, &mut ws);
+    let mut lat = probe_channel(&mono_slice, &mut ws, &mut lab_agg);
     ws.mono_blk = mono_slice;
     if !(lat.detected && is_high_selectivity_family(lat.family))
         && (asym_ch || lat.snr >= 6.5)
         && has_opp
     {
         let opp_slice = std::mem::take(&mut ws.opp_blk);
-        let lat_opp = probe_channel(&opp_slice, &mut ws);
+        let lat_opp = probe_channel(&opp_slice, &mut ws, &mut lab_agg);
         ws.opp_blk = opp_slice;
         if better_hires_lattice(&lat_opp, &lat) {
             lat = lat_opp;
@@ -3473,7 +4218,25 @@ pub(crate) fn probe_hires_lapped_codec_lattice(
 
     // Match Python: Hi-Res returns celt_lattice_snr only when `detect_lapped_codec_grid` ran.
     let include_celt = lat.detected || lat.snr > 0.0 || lat.celt_snr > 0.0;
-    lat.to_map(include_celt)
+    #[cfg(feature = "lab-telemetry")]
+    {
+        if lab_agg.celt_reported_z.is_some() && lat.celt_snr.is_finite() {
+            lab_agg.celt_reported_z = max_opt_f64(lab_agg.celt_reported_z, Some(lat.celt_snr));
+        }
+        let (st, sr_reason) = if lab_agg.non_finite_count > 0 && lab_agg.best_z_unclipped.is_none()
+        {
+            ("invalid", Some("non_finite"))
+        } else if lat.detected {
+            ("positive", None)
+        } else if lab_agg.candidate_evals == 0 {
+            ("insufficient_data", Some("decimation_insufficient_length"))
+        } else {
+            ("negative", None)
+        };
+        lab_agg.state = st;
+        lab_agg.skip_reason = sr_reason;
+    }
+    (lat.to_map(include_celt), lab_agg)
 }
 
 #[cfg(test)]
@@ -3731,5 +4494,270 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn probe_lapped_codec_lattice_is_lr_swap_invariant() {
+        let interleave = |a: &[f32], b: &[f32]| -> (Vec<f32>, Vec<f32>) {
+            let mut lr = Vec::with_capacity(a.len() * 2);
+            let mut rl = Vec::with_capacity(a.len() * 2);
+            for (&va, &vb) in a.iter().zip(b.iter()) {
+                lr.push(va);
+                lr.push(vb);
+                rl.push(vb);
+                rl.push(va);
+            }
+            (lr, rl)
+        };
+        let mk_blk = |audio: Vec<f32>, index: usize| SelectedBlock {
+            e_diff: 1.0,
+            index,
+            start: 0,
+            channels: 2,
+            audio,
+        };
+
+        let mut seed = 0xCAFE_BABE_1234_5678_u64;
+        let mut next_f32 = || -> f32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * 0.25
+        };
+
+        // 1. 44.1 kHz asymmetric, equal-energy, and antiphase stereo blocks.
+        let n44 = 32768usize;
+        let sig_a: Vec<f32> = (0..n44).map(|_| next_f32()).collect();
+        let sig_b: Vec<f32> = (0..n44).map(|_| next_f32() * 0.15).collect();
+        let (asym_lr, asym_rl) = interleave(&sig_a, &sig_b);
+        assert_eq!(
+            probe_lapped_codec_lattice(
+                &[mk_blk(asym_lr.clone(), 0), mk_blk(asym_lr.clone(), 1)],
+                &[0, 1],
+                44100,
+                20000,
+                Some((&asym_lr, 2)),
+            ),
+            probe_lapped_codec_lattice(
+                &[mk_blk(asym_rl.clone(), 0), mk_blk(asym_rl.clone(), 1)],
+                &[0, 1],
+                44100,
+                20000,
+                Some((&asym_rl, 2)),
+            ),
+            "44.1 kHz asymmetric L/R swap mismatch"
+        );
+
+        // Equal diff_energy and dot_self_f64 on distinct halves.
+        let half = n44 / 2;
+        let mut eq_a = vec![0.0_f32; n44];
+        let mut eq_b = vec![0.0_f32; n44];
+        for i in 1..half - 1 {
+            let v = next_f32();
+            eq_a[i] = v;
+            eq_b[half + i] = v;
+        }
+        let (eq_lr, eq_rl) = interleave(&eq_a, &eq_b);
+        assert_eq!(
+            probe_lapped_codec_lattice(
+                &[mk_blk(eq_lr.clone(), 0)],
+                &[0, 1],
+                44100,
+                20000,
+                Some((&eq_lr, 2)),
+            ),
+            probe_lapped_codec_lattice(
+                &[mk_blk(eq_rl.clone(), 0)],
+                &[0, 1],
+                44100,
+                20000,
+                Some((&eq_rl, 2)),
+            ),
+            "44.1 kHz equal-energy L/R swap mismatch"
+        );
+
+        let sig_neg: Vec<f32> = sig_a.iter().map(|&v| -v).collect();
+        let (anti_lr, anti_rl) = interleave(&sig_a, &sig_neg);
+        assert_eq!(
+            probe_lapped_codec_lattice(
+                &[mk_blk(anti_lr.clone(), 0)],
+                &[0, 1],
+                44100,
+                20000,
+                Some((&anti_lr, 2)),
+            ),
+            probe_lapped_codec_lattice(
+                &[mk_blk(anti_rl.clone(), 0)],
+                &[0, 1],
+                44100,
+                20000,
+                Some((&anti_rl, 2)),
+            ),
+            "44.1 kHz antiphase L/R swap mismatch"
+        );
+
+        // 2. Hi-Res 96 kHz asymmetric, equal-energy, and antiphase stereo blocks.
+        let n96 = 131072usize;
+        let hr_a: Vec<f32> = (0..n96).map(|_| next_f32()).collect();
+        let hr_b: Vec<f32> = (0..n96).map(|_| next_f32() * 0.2).collect();
+        let (hr_asym_lr, hr_asym_rl) = interleave(&hr_a, &hr_b);
+        assert_eq!(
+            probe_hires_lapped_codec_lattice(&[mk_blk(hr_asym_lr, 0)], &[0, 1], 96000, 22000),
+            probe_hires_lapped_codec_lattice(&[mk_blk(hr_asym_rl, 0)], &[0, 1], 96000, 22000),
+            "96 kHz asymmetric L/R swap mismatch"
+        );
+
+        let hr_half = n96 / 2;
+        let mut hr_eq_a = vec![0.0_f32; n96];
+        let mut hr_eq_b = vec![0.0_f32; n96];
+        for i in 1..hr_half - 1 {
+            let v = next_f32();
+            hr_eq_a[i] = v;
+            hr_eq_b[hr_half + i] = v;
+        }
+        let (hr_eq_lr, hr_eq_rl) = interleave(&hr_eq_a, &hr_eq_b);
+        assert_eq!(
+            probe_hires_lapped_codec_lattice(&[mk_blk(hr_eq_lr, 0)], &[0, 1], 96000, 22000),
+            probe_hires_lapped_codec_lattice(&[mk_blk(hr_eq_rl, 0)], &[0, 1], 96000, 22000),
+            "96 kHz equal-energy L/R swap mismatch"
+        );
+
+        let hr_neg: Vec<f32> = hr_a.iter().map(|&v| -v).collect();
+        let (hr_anti_lr, hr_anti_rl) = interleave(&hr_a, &hr_neg);
+        assert_eq!(
+            probe_hires_lapped_codec_lattice(&[mk_blk(hr_anti_lr, 0)], &[0, 1], 96000, 22000),
+            probe_hires_lapped_codec_lattice(&[mk_blk(hr_anti_rl, 0)], &[0, 1], 96000, 22000),
+            "96 kHz antiphase L/R swap mismatch"
+        );
+    }
+}
+
+#[cfg(test)]
+mod audit_rates_176 {
+    #[test]
+    fn actual_decimation_ratio() {
+        // Engine 17.7 exact resampling ratio verification:
+        // All standard Hi-Res integer multiples (including 132.3 kHz -> 44.1 kHz
+        // and 144 kHz -> 48 kHz with factor=3) must decimate to exact target rate.
+        for sr in [88200u32, 96000, 132300, 144000, 176400, 192000] {
+            let target = if sr.is_multiple_of(48000) {
+                48000
+            } else {
+                44100
+            };
+            let n = 96000usize;
+            let mut x = vec![0.0_f32; n];
+            x[32000] = 1.0;
+            x[56000] = 1.0;
+            let y = super::decimate_hires_to_target(&x, sr, target, 0);
+            let peaks: Vec<usize> = (1..y.len() - 1)
+                .filter(|&i| y[i] > 0.15 && y[i] > y[i - 1] && y[i] > y[i + 1])
+                .collect();
+            assert_eq!(peaks.len(), 2, "sr={sr} target={target}");
+            let actual = ((sr as u64) * ((peaks[1] - peaks[0]) as u64) / 24000) as usize;
+            assert_eq!(actual, target as usize, "sr={sr} target={target}");
+        }
+
+        // Rational 132.3 kHz -> 48 kHz (factor=3 to 44.1 kHz, then 160/147 polyphase).
+        let n132 = 132300usize;
+        let mut x132 = vec![0.0_f32; n132];
+        x132[30000] = 1.0;
+        x132[74100] = 1.0;
+        let y132_48 = super::decimate_hires_to_target(&x132, 132300, 48000, 0);
+        let peaks_132: Vec<usize> = (1..y132_48.len() - 1)
+            .filter(|&i| y132_48[i] > 0.15 && y132_48[i] > y132_48[i - 1] && y132_48[i] > y132_48[i + 1])
+            .collect();
+        assert_eq!(peaks_132.len(), 2);
+        let actual_132_48 = ((132300u64 * ((peaks_132[1] - peaks_132[0]) as u64)) / 44100) as usize;
+        assert_eq!(actual_132_48, 48000);
+
+        // Unsupported cross-family and non-multiple rates must cleanly abstain.
+        assert!(super::decimate_hires_to_target(&x132, 144000, 44100, 0).is_empty());
+        assert!(super::decimate_hires_to_target(&x132, 100000, 48000, 0).is_empty());
+
+        // Factor=3 FIR stopband attenuation and passband preservation check (144 kHz -> 48 kHz).
+        let h3 = crate::pillars::decim_fir_f32(3);
+        let half = 16 * 3;
+        let resp_db = |f_hz: f64| -> f64 {
+            let g: f64 = h3
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| {
+                    (s as f64)
+                        * (2.0 * std::f64::consts::PI * ((i as f64) - (half as f64)) * f_hz
+                            / 144000.0)
+                            .cos()
+                })
+                .sum();
+            20.0 * g.abs().max(1e-12).log10()
+        };
+        assert!(resp_db(18000.0) > -0.5, "18 kHz passband droop: {}", resp_db(18000.0));
+        assert!(resp_db(32000.0) < -70.0, "32 kHz stopband leak: {}", resp_db(32000.0));
+
+        let sig_1k: Vec<f32> = (0..14400)
+            .map(|i| (2.0 * std::f64::consts::PI * 1000.0 * (i as f64) / 144000.0).sin() as f32)
+            .collect();
+        let dec_1k = crate::pillars::decimate_int_f32(&sig_1k, 3, false);
+        assert_eq!(dec_1k.len(), 4800);
+        for (i, &v) in dec_1k.iter().enumerate().take(4000).skip(64) {
+            let exp = (2.0 * std::f64::consts::PI * 1000.0 * (i as f64) / 48000.0).sin() as f32;
+            assert!((v - exp).abs() < 5e-3, "i={i}: got={v} exp={exp}");
+        }
+        let sig_36k: Vec<f32> = (0..14400)
+            .map(|i| (2.0 * std::f64::consts::PI * 36000.0 * (i as f64) / 144000.0).sin() as f32)
+            .collect();
+        let dec_36k = crate::pillars::decimate_int_f32(&sig_36k, 3, false);
+        let max_alias = dec_36k[64..4000]
+            .iter()
+            .fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+        assert!(max_alias < 1e-3, "36 kHz alias leakage={max_alias}");
+    }
+
+    #[cfg(feature = "lab-telemetry")]
+    #[test]
+    fn lab_lattice_tracks_wma_celt_families_and_probe_counts() {
+        use super::*;
+        let sr = 44100u32;
+        let n = 44100usize;
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_f32 = || -> f32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (((state >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        };
+        let mut stereo = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let t = (i as f64) / (sr as f64);
+            let s = (0.3 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()) as f32
+                + 0.1 * next_f32();
+            stereo.push(s);
+            stereo.push(s);
+        }
+        let blk = SelectedBlock {
+            e_diff: 1.0,
+            index: 0,
+            start: 0,
+            channels: 2,
+            audio: stereo,
+        };
+        let (lat_map, lat_lab) =
+            probe_lapped_codec_lattice_with_lab(&[blk], &[0, 1], sr, 20000, None);
+        assert_eq!(lat_map["mdct_lattice_detected"], json!(false));
+        assert_eq!(lat_lab.state, "negative");
+        assert!(lat_lab.probe_count >= 1);
+        assert!(lat_lab.effective_blocks >= 1);
+        assert!(lat_lab.candidate_evals >= 1);
+        let fams = lat_lab.families_attempted();
+        assert!(fams.contains(&"MDCT-1024"));
+        assert!(fams.contains(&"MDCT-2048"));
+        assert!(lat_lab.wma_ran);
+        assert!(lat_lab.wma_eligible);
+        assert!(lat_lab.wma_raw_z.is_some());
+        assert!(lat_lab.wma_z.is_some());
+        assert!(lat_lab.wma_guard_passed.is_some());
+        assert!(lat_lab.celt_coarse_gate_passed.is_some());
+        assert!(lat_lab.celt_reported_z.is_some());
     }
 }

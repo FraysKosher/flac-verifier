@@ -25,6 +25,10 @@ use flac_verifier_core::batch::{
     analyze_files_parallel, collect_flac_files, default_workers, run_batch_two_phase_with_options,
     BatchOptions,
 };
+#[cfg(feature = "lab-telemetry")]
+use flac_verifier_core::batch::{
+    analyze_files_parallel_lab, run_batch_two_phase_with_options_lab,
+};
 use flac_verifier_core::cache::to_json_line;
 use flac_verifier_core::report_pdf::{generate_pdf_report_with_options, PathPrivacyOptions};
 use flac_verifier_core::report_png::save_spectrogram_png;
@@ -33,6 +37,8 @@ use flac_verifier_core::spectrogram::{
     compute_spectrogram_grid_file, SpectrogramGrid, DEFAULT_GRID_HEIGHT, DEFAULT_GRID_WIDTH,
 };
 use flac_verifier_core::verdict::{apply_album_coherence, finalize_track_verdict};
+#[cfg(feature = "lab-telemetry")]
+use flac_verifier_core::analyze_file_phase3a_lab;
 use flac_verifier_core::{
     analyze_file_phase1, analyze_file_phase3a, RUST_PORT_PHASE,
 };
@@ -57,6 +63,7 @@ struct ParsedArgs {
     workers: usize,
     workers_explicit: bool,
     use_cache: bool,
+    lab_telemetry: bool,
     save_png: bool,
     generate_pdf: bool,
     pdf_privacy: PathPrivacyOptions,
@@ -90,6 +97,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, String> {
             workers: 0,
             workers_explicit: false,
             use_cache: true,
+            lab_telemetry: false,
             save_png: false,
             generate_pdf: false,
             pdf_privacy: PathPrivacyOptions::default(),
@@ -108,6 +116,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, String> {
             workers: 0,
             workers_explicit: false,
             use_cache: true,
+            lab_telemetry: false,
             save_png: false,
             generate_pdf: false,
             pdf_privacy: PathPrivacyOptions::default(),
@@ -126,6 +135,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut workers: usize = 0;
     let mut workers_explicit = false;
     let mut use_cache = true;
+    let mut lab_telemetry = false;
     let mut save_png = false;
     let mut generate_pdf = false;
     let mut pdf_privacy = PathPrivacyOptions::default();
@@ -215,6 +225,10 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, String> {
                 workers_explicit = true;
             }
             "--no-cache" => use_cache = false,
+            "--lab-telemetry" => {
+                lab_telemetry = true;
+                use_cache = false;
+            }
             "--png" => save_png = true,
             "--pdf" => generate_pdf = true,
             "--include-drive-path" => pdf_privacy.include_drive_path = true,
@@ -248,6 +262,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedArgs, String> {
         workers,
         workers_explicit,
         use_cache,
+        lab_telemetry,
         save_png,
         generate_pdf,
         pdf_privacy,
@@ -366,11 +381,16 @@ fn run_ndjson_path(
     seconds: Option<f64>,
     workers: usize,
     use_cache: bool,
+    lab_telemetry: bool,
     save_png: bool,
     generate_pdf: bool,
     pdf_privacy: PathPrivacyOptions,
     output_dir: Option<PathBuf>,
 ) -> ExitCode {
+    #[cfg(feature = "lab-telemetry")]
+    let use_cache = if lab_telemetry { false } else { use_cache };
+    #[cfg(not(feature = "lab-telemetry"))]
+    let _ = lab_telemetry;
     let files = match collect_flac_files(&target) {
         Ok(f) => f,
         Err(msg) => {
@@ -493,6 +513,71 @@ fn run_ndjson_path(
             }
 
             let pending_item: std::cell::RefCell<Option<Value>> = std::cell::RefCell::new(None);
+            #[cfg(feature = "lab-telemetry")]
+            let sum = if lab_telemetry {
+                run_batch_two_phase_with_options_lab(
+                    &files,
+                    mode,
+                    seconds,
+                    workers,
+                    false,
+                    None,
+                    &batch_opts,
+                    |n_total, eff_workers, cache_enabled| {
+                        out_ref.lock().unwrap().emit_immediate(json!({
+                            "tipo": "inicio",
+                            "total": n_total,
+                            "workers": eff_workers,
+                            "paralelo": eff_workers > 1,
+                            "cache": cache_enabled,
+                        }));
+                    },
+                    |res| {
+                        *pending_item.borrow_mut() = Some(res.clone());
+                    },
+                    |orig_idx, extra| {
+                        if let Some(item) = pending_item.borrow_mut().take() {
+                            let _ = png_tx.send(PngJob {
+                                orig_idx,
+                                item,
+                                grid: extra.spectrogram,
+                            });
+                        }
+                    },
+                )
+            } else {
+                run_batch_two_phase_with_options(
+                    &files,
+                    mode,
+                    seconds,
+                    workers,
+                    use_cache,
+                    None,
+                    &batch_opts,
+                    |n_total, eff_workers, cache_enabled| {
+                        out_ref.lock().unwrap().emit_immediate(json!({
+                            "tipo": "inicio",
+                            "total": n_total,
+                            "workers": eff_workers,
+                            "paralelo": eff_workers > 1,
+                            "cache": cache_enabled,
+                        }));
+                    },
+                    |res| {
+                        *pending_item.borrow_mut() = Some(res.clone());
+                    },
+                    |orig_idx, extra| {
+                        if let Some(item) = pending_item.borrow_mut().take() {
+                            let _ = png_tx.send(PngJob {
+                                orig_idx,
+                                item,
+                                grid: extra.spectrogram,
+                            });
+                        }
+                    },
+                )
+            };
+            #[cfg(not(feature = "lab-telemetry"))]
             let sum = run_batch_two_phase_with_options(
                 &files,
                 mode,
@@ -527,6 +612,73 @@ fn run_ndjson_path(
             sum
         })
     } else {
+        #[cfg(feature = "lab-telemetry")]
+        if lab_telemetry {
+            run_batch_two_phase_with_options_lab(
+                &files,
+                mode,
+                seconds,
+                workers,
+                false,
+                None,
+                &batch_opts,
+                |n_total, eff_workers, cache_enabled| {
+                    out_state.lock().unwrap().emit_immediate(json!({
+                        "tipo": "inicio",
+                        "total": n_total,
+                        "workers": eff_workers,
+                        "paralelo": eff_workers > 1,
+                        "cache": cache_enabled,
+                    }));
+                },
+                |res| {
+                    out_state.lock().unwrap().emit_result(res.clone(), total);
+                },
+                |orig_idx, extra| {
+                    if generate_pdf {
+                        if let Some(grid) = extra.spectrogram {
+                            let mut g_map = cached_grids.lock().unwrap();
+                            if g_map.len() < 128 {
+                                g_map.insert(orig_idx, grid);
+                            }
+                        }
+                    }
+                },
+            )
+        } else {
+            run_batch_two_phase_with_options(
+                &files,
+                mode,
+                seconds,
+                workers,
+                use_cache,
+                None,
+                &batch_opts,
+                |n_total, eff_workers, cache_enabled| {
+                    out_state.lock().unwrap().emit_immediate(json!({
+                        "tipo": "inicio",
+                        "total": n_total,
+                        "workers": eff_workers,
+                        "paralelo": eff_workers > 1,
+                        "cache": cache_enabled,
+                    }));
+                },
+                |res| {
+                    out_state.lock().unwrap().emit_result(res.clone(), total);
+                },
+                |orig_idx, extra| {
+                    if generate_pdf {
+                        if let Some(grid) = extra.spectrogram {
+                            let mut g_map = cached_grids.lock().unwrap();
+                            if g_map.len() < 128 {
+                                g_map.insert(orig_idx, grid);
+                            }
+                        }
+                    }
+                },
+            )
+        }
+        #[cfg(not(feature = "lab-telemetry"))]
         run_batch_two_phase_with_options(
             &files,
             mode,
@@ -605,7 +757,11 @@ fn run_ndjson_path(
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let parsed = match parse_cli_args(&args) {
+    run_cli(&args)
+}
+
+fn run_cli(args: &[String]) -> ExitCode {
+    let parsed = match parse_cli_args(args) {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -638,6 +794,14 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    #[cfg(not(feature = "lab-telemetry"))]
+    if parsed.lab_telemetry {
+        eprintln!(
+            "error: --lab-telemetry is not enabled in this build (recompile with `--features lab-telemetry`)"
+        );
+        return ExitCode::from(2);
+    }
+
     if parsed.cli_mode == CliMode::Phase2Score {
         return run_phase2_score();
     }
@@ -656,6 +820,7 @@ fn main() -> ExitCode {
             parsed.seconds,
             parsed.workers,
             parsed.use_cache,
+            parsed.lab_telemetry,
             parsed.save_png,
             parsed.generate_pdf,
             parsed.pdf_privacy,
@@ -672,6 +837,13 @@ fn main() -> ExitCode {
 
     match parsed.cli_mode {
         CliMode::FullBatch => {
+            #[cfg(feature = "lab-telemetry")]
+            let mut results = if parsed.lab_telemetry {
+                analyze_files_parallel_lab(&parsed.files, parsed.mode, parsed.seconds, req_workers)
+            } else {
+                analyze_files_parallel(&parsed.files, parsed.mode, parsed.seconds, req_workers)
+            };
+            #[cfg(not(feature = "lab-telemetry"))]
             let mut results =
                 analyze_files_parallel(&parsed.files, parsed.mode, parsed.seconds, req_workers);
             for (orig_idx, res) in results.iter_mut().enumerate() {
@@ -686,6 +858,13 @@ fn main() -> ExitCode {
             }));
         }
         CliMode::FullTrack => {
+            #[cfg(feature = "lab-telemetry")]
+            let results = if parsed.lab_telemetry {
+                analyze_files_parallel_lab(&parsed.files, parsed.mode, parsed.seconds, req_workers)
+            } else {
+                analyze_files_parallel(&parsed.files, parsed.mode, parsed.seconds, req_workers)
+            };
+            #[cfg(not(feature = "lab-telemetry"))]
             let results =
                 analyze_files_parallel(&parsed.files, parsed.mode, parsed.seconds, req_workers);
             let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
@@ -697,6 +876,13 @@ fn main() -> ExitCode {
         CliMode::Phase3Metrics => {
             let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
             for path in parsed.files {
+                #[cfg(feature = "lab-telemetry")]
+                let result = if parsed.lab_telemetry {
+                    analyze_file_phase3a_lab(&path, parsed.mode, parsed.seconds)
+                } else {
+                    analyze_file_phase3a(&path, parsed.mode, parsed.seconds)
+                };
+                #[cfg(not(feature = "lab-telemetry"))]
                 let result = analyze_file_phase3a(&path, parsed.mode, parsed.seconds);
                 write_line_buf(&mut out, result);
             }
@@ -789,5 +975,88 @@ mod tests {
         .unwrap();
         assert!(custom.pdf_privacy.include_drive_path);
         assert!(!custom.pdf_privacy.include_folder_names);
+    }
+
+    #[test]
+    fn lab_telemetry_flag_forces_no_cache_and_gates_on_feature() {
+        let p = parse_cli_args(&sv(&["--path", "/music/album", "--lab-telemetry"])).unwrap();
+        assert!(p.lab_telemetry);
+        assert!(!p.use_cache);
+
+        let p_def = parse_cli_args(&sv(&["--path", "/music/album"])).unwrap();
+        assert!(!p_def.lab_telemetry);
+        assert!(p_def.use_cache);
+
+        #[cfg(not(feature = "lab-telemetry"))]
+        {
+            let code = run_cli(&sv(&["--lab-telemetry", "--analyze", "missing.flac"]));
+            assert_eq!(code, ExitCode::from(2));
+        }
+
+        #[cfg(feature = "lab-telemetry")]
+        {
+            fn crc8(data: &[u8]) -> u8 {
+                let mut c = 0u8;
+                for &b in data {
+                    c ^= b;
+                    for _ in 0..8 {
+                        c = if (c & 0x80) != 0 { (c << 1) ^ 0x07 } else { c << 1 };
+                    }
+                }
+                c
+            }
+            fn crc16(data: &[u8]) -> u16 {
+                let mut c = 0u16;
+                for &b in data {
+                    c ^= (b as u16) << 8;
+                    for _ in 0..8 {
+                        c = if (c & 0x8000) != 0 { (c << 1) ^ 0x8005 } else { c << 1 };
+                    }
+                }
+                c
+            }
+            let sr = 44100u32;
+            let n_frames = 4096usize;
+            let mut out = Vec::new();
+            out.extend_from_slice(b"fLaC");
+            out.push(0x80); // last metadata block, STREAMINFO (0)
+            out.extend_from_slice(&34u32.to_be_bytes()[1..4]);
+            out.extend_from_slice(&4096u16.to_be_bytes());
+            out.extend_from_slice(&4096u16.to_be_bytes());
+            out.extend_from_slice(&[0u8; 6]);
+            let packed: u64 = ((sr as u64) << 44) | ((2u64 - 1) << 41) | ((16u64 - 1) << 36) | (n_frames as u64);
+            out.extend_from_slice(&packed.to_be_bytes());
+            out.extend_from_slice(&[0u8; 16]); // unset MD5
+
+            let f_start = out.len();
+            out.extend_from_slice(&[0xFF, 0xF8, (7u8 << 4) | 9u8, (1u8 << 4) | (4u8 << 1), 0x00]);
+            out.extend_from_slice(&((n_frames - 1) as u16).to_be_bytes());
+            let c8 = crc8(&out[f_start..]);
+            out.push(c8);
+            for ch in 0..2usize {
+                out.push(0x02); // verbatim subframe
+                for i in 0..n_frames {
+                    let t = (i as f64) / (sr as f64);
+                    let v = (12000.0 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()).round() as i16;
+                    let s = if ch == 0 { v } else { -v };
+                    out.extend_from_slice(&s.to_be_bytes());
+                }
+            }
+            let c16 = crc16(&out[f_start..]);
+            out.extend_from_slice(&c16.to_be_bytes());
+
+            let dir = std::env::temp_dir().join(format!("fv_cli_lab_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let flac_path = dir.join("tone.flac");
+            std::fs::write(&flac_path, out).unwrap();
+            let s_path = flac_path.to_string_lossy().into_owned();
+            assert_eq!(run_cli(&sv(&["--analyze", "--no-cache", &s_path])), ExitCode::SUCCESS);
+            assert_eq!(run_cli(&sv(&["--analyze", "--lab-telemetry", &s_path])), ExitCode::SUCCESS);
+            assert_eq!(run_cli(&sv(&["--batch", "--lab-telemetry", &s_path])), ExitCode::SUCCESS);
+            assert_eq!(run_cli(&sv(&["--phase3a", "--lab-telemetry", &s_path])), ExitCode::SUCCESS);
+            assert_eq!(run_cli(&sv(&["--path", &s_path, "--lab-telemetry"])), ExitCode::SUCCESS);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

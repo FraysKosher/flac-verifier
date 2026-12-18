@@ -3653,7 +3653,7 @@ mod tests {
                         "notes": [],
                     }),
                 ];
-                let ver = if a_idx < 3 { "17.5" } else { "17.6" };
+                let ver = if a_idx < 3 { "17.5" } else { "18.0" };
                 db.upsert_album_results(
                     &alb_dir.to_string_lossy(),
                     &results,
@@ -3695,9 +3695,9 @@ mod tests {
         }
 
         // 3. Verify `list_outdated_albums` (LEFT JOIN indeterminate_count) & `flagged_only`.
-        let outdated_all = db.list_outdated_albums("17.6", false);
+        let outdated_all = db.list_outdated_albums("18.0", false);
         assert_eq!(outdated_all.len(), 3);
-        let outdated_flagged = db.list_outdated_albums("17.6", true);
+        let outdated_flagged = db.list_outdated_albums("18.0", true);
         assert_eq!(outdated_flagged.len(), 1);
         assert_eq!(outdated_flagged[0]["flagged_count"], 1);
         assert_eq!(outdated_flagged[0]["indeterminate_count"], 1);
@@ -3855,7 +3855,7 @@ mod tests {
             .upsert_folder_results_with_bundles(
                 &alb_dir.to_string_lossy(),
                 &results,
-                "17.6",
+                "18.0",
                 None,
                 true,
                 true,

@@ -18,7 +18,7 @@ body:
     attributes:
       label: App version
       description: Shown in Settings or `flac-verifier-rs --version`.
-      placeholder: "4.2.3"
+      placeholder: "4.3.0"
     validations:
       required: true
 
@@ -27,7 +27,7 @@ body:
     attributes:
       label: Engine version
       description: Shown in Settings, PDF footer, or Diagnostic JSON.
-      placeholder: "17.6"
+      placeholder: "18.0"
     validations:
       required: true
 

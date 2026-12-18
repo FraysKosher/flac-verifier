@@ -9,11 +9,133 @@ use serde_json::{json, Map, Value};
 use crate::bits::round_half_even;
 use crate::fft::{cached_radix2_plan, cached_rfft_plan, Complex32};
 use crate::spectral::{
-    freq_slice, median_f64, percentile_in_place, percentile_linear, periodic_hann_f32,
-    white_noise_gain, FLOOR_F32,
+    freq_slice, is_valid_freq_grid, median_f64, percentile_in_place, percentile_linear,
+    periodic_hann_f32, white_noise_gain, FLOOR_F32,
 };
 
 const FLOOR_F64: f64 = 1e-28_f64;
+
+/// Minimum active STFT frame count required by Stage 0.1 ultrasonic DSP support gates.
+pub const STAGE01_MIN_VALID_FRAMES: u64 = 8;
+/// Minimum contiguous active STFT frame-pair count (`4-11 kHz > -52 dBFS`) required
+/// strictly by differential/temporal ultrasonic correlation estimators (`mod_corr_diff`).
+pub const STAGE01_MIN_DIFF_PAIRS: u64 = 8;
+
+/// Stage 0.1 basic DSP support state for Hi-Res (`>= 88.2 kHz`) ultrasonic evaluation.
+///
+/// Distinct from any spectral-leakage (`E*`) model or DSD classifier. Mean-spectrum
+/// observability (`evaluate_spectral`) and differential correlation support (`evaluate_diff`)
+/// are evaluated independently so lacking contiguous frame pairs never invalidates
+/// mathematically evaluable mean-spectrum features.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UltrasonicSupportState {
+    /// Evaluable Hi-Res ultrasonic domain with sufficient support for the target estimator.
+    Valid,
+    /// Evaluable Hi-Res ultrasonic domain with insufficient support for the target estimator.
+    InsufficientSupport,
+    /// Ultrasonic domain is not evaluable (`sr < 88.2 kHz`, missing band bins, or non-finite data).
+    NotEvaluable,
+}
+
+impl UltrasonicSupportState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            UltrasonicSupportState::Valid => "valid",
+            UltrasonicSupportState::InsufficientSupport => "insufficient_support",
+            UltrasonicSupportState::NotEvaluable => "not_evaluable",
+        }
+    }
+
+    /// Evaluates mean-spectrum Hi-Res ultrasonic observability (`hires.rs`, ceiling/cutoff).
+    ///
+    /// Depends only on sample rate, required frequency-band bins, finiteness, and observable
+    /// high-audible/passband active frame count (`>= 8`). Does NOT require contiguous
+    /// differential frame pairs (`diff_pairs`).
+    pub const fn evaluate_spectral(
+        sample_rate: u32,
+        slices_valid: bool,
+        data_finite: bool,
+        spectral_valid_frames: u64,
+    ) -> Self {
+        if sample_rate < 88200 || !slices_valid || !data_finite {
+            UltrasonicSupportState::NotEvaluable
+        } else if spectral_valid_frames < STAGE01_MIN_VALID_FRAMES {
+            UltrasonicSupportState::InsufficientSupport
+        } else {
+            UltrasonicSupportState::Valid
+        }
+    }
+
+    /// Evaluates differential/temporal ultrasonic correlation support (`mod_corr_diff`).
+    ///
+    /// Requires both `valid_frames >= 8` and `diff_pairs >= 8` contiguous active pairs
+    /// (`Q = F - R`, so `Q >= 8` implies `F >= 9` on any real signal with `R >= 1` runs).
+    pub const fn evaluate_diff(
+        sample_rate: u32,
+        slices_valid: bool,
+        data_finite: bool,
+        valid_frames: u64,
+        diff_pairs: u64,
+    ) -> Self {
+        if sample_rate < 88200 || !slices_valid || !data_finite {
+            UltrasonicSupportState::NotEvaluable
+        } else if valid_frames < STAGE01_MIN_VALID_FRAMES || diff_pairs < STAGE01_MIN_DIFF_PAIRS {
+            UltrasonicSupportState::InsufficientSupport
+        } else {
+            UltrasonicSupportState::Valid
+        }
+    }
+
+    /// Alias preserving the differential-support evaluator signature.
+    pub const fn evaluate(
+        sample_rate: u32,
+        slices_valid: bool,
+        data_finite: bool,
+        valid_frames: u64,
+        diff_pairs: u64,
+    ) -> Self {
+        Self::evaluate_diff(
+            sample_rate,
+            slices_valid,
+            data_finite,
+            valid_frames,
+            diff_pairs,
+        )
+    }
+}
+
+/// Summary of Stage 0.1 separated mean-spectrum and differential ultrasonic support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UltrasonicSupportReport {
+    /// Mean-spectrum Hi-Res observability state (`hires.rs` morphology and Hi-Res verdict blocks).
+    pub state: UltrasonicSupportState,
+    /// Differential temporal ultrasonic correlation support state (`mod_corr_diff`).
+    pub diff_state: UltrasonicSupportState,
+    /// Active frames with observable passband signal (`max(e_4_11k, e_11_20k8) > -52 dBFS`).
+    pub spectral_valid_frames: u64,
+    /// Active frames in `4-11 kHz > -52 dBFS`.
+    pub valid_frames: u64,
+    /// Contiguous active frame pairs in `4-11 kHz > -52 dBFS`.
+    pub diff_pairs: u64,
+}
+
+/// Minimum stopband level (dBFS relative to white-noise-gain reference) required
+/// by Stage 0.2 V1 for `ultrasonic_studio_rolloff`.
+pub const ROLLOFF_GUARD_V1_MIN_STOPBAND_DB: f64 = -115.0;
+/// Maximum passband-to-ultrasonic jump (dB) permitted by Stage 0.2 V1 for
+/// `ultrasonic_studio_rolloff`.
+pub const ROLLOFF_GUARD_V1_MAX_JUMP_DB: f64 = 30.0;
+
+/// Stage 0.2 V1 stopband/jump guard scoped exclusively to `ultrasonic_studio_rolloff`.
+///
+/// Fail-closed on non-finite values (`NaN`, `+inf`, `-inf`).
+#[inline]
+pub fn rolloff_guard_v1_passes(level_stopband_db: f64, jump_db: f64) -> bool {
+    level_stopband_db.is_finite()
+        && jump_db.is_finite()
+        && level_stopband_db >= ROLLOFF_GUARD_V1_MIN_STOPBAND_DB
+        && jump_db <= ROLLOFF_GUARD_V1_MAX_JUMP_DB
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DsdProfile {
@@ -240,6 +362,52 @@ fn non_decreasing_fraction(y: &[f64]) -> f64 {
     (non_dec as f64) / ((y.len() - 1) as f64)
 }
 
+#[cfg(feature = "lab-telemetry")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HiresLabTelemetry {
+    pub dsd_state: &'static str,
+    pub dsd_raw_profile: Option<&'static str>,
+    pub dsd_masked_by_jump: bool,
+    pub dsd_raw_slope_db_khz: Option<f64>,
+    pub dsd_raw_rise_db: Option<f64>,
+    pub dsd_raw_monotonic: Option<f64>,
+    pub hires_raw_jump_db: Option<f64>,
+    pub non_finite_count: u64,
+}
+
+#[cfg(feature = "lab-telemetry")]
+impl Default for HiresLabTelemetry {
+    fn default() -> Self {
+        Self {
+            dsd_state: "not_run",
+            dsd_raw_profile: None,
+            dsd_masked_by_jump: false,
+            dsd_raw_slope_db_khz: None,
+            dsd_raw_rise_db: None,
+            dsd_raw_monotonic: None,
+            hires_raw_jump_db: None,
+            non_finite_count: 0,
+        }
+    }
+}
+
+#[inline]
+#[cfg(feature = "lab-telemetry")]
+pub(crate) fn opt_finite(v: f64, non_finite_count: &mut u64) -> Option<f64> {
+    if v.is_finite() {
+        Some(v)
+    } else {
+        *non_finite_count += 1;
+        None
+    }
+}
+
+#[cfg(not(feature = "lab-telemetry"))]
+type HiresLabOut = ();
+
+#[cfg(feature = "lab-telemetry")]
+type HiresLabOut = HiresLabTelemetry;
+
 /// Vector 3: mutually exclusive morphology assessment for Hi-Res (>= 88.2 kHz).
 pub fn assess_hires_authenticity(
     freqs: &[f64],
@@ -248,18 +416,59 @@ pub fn assess_hires_authenticity(
     cutoff_hz: Option<f64>,
     ceiling_hz: Option<f64>,
 ) -> HiresAssessment {
-    if sample_rate < 88200 || freqs.len() < 8 || spectrum_mid_db.len() != freqs.len() {
-        return HiresAssessment::not_applicable();
-    }
-    if !spectrum_mid_db.iter().all(|v| v.is_finite()) {
-        return HiresAssessment::not_applicable();
-    }
+    assess_hires_authenticity_impl(freqs, spectrum_mid_db, sample_rate, cutoff_hz, ceiling_hz).0
+}
 
-    let df = if freqs.len() > 1 {
-        freqs[1] - freqs[0]
-    } else {
-        1.0
-    };
+#[cfg(feature = "lab-telemetry")]
+pub(crate) fn assess_hires_authenticity_with_lab(
+    freqs: &[f64],
+    spectrum_mid_db: &[f64],
+    sample_rate: u32,
+    cutoff_hz: Option<f64>,
+    ceiling_hz: Option<f64>,
+) -> (HiresAssessment, HiresLabTelemetry) {
+    assess_hires_authenticity_impl(freqs, spectrum_mid_db, sample_rate, cutoff_hz, ceiling_hz)
+}
+
+fn assess_hires_authenticity_impl(
+    freqs: &[f64],
+    spectrum_mid_db: &[f64],
+    sample_rate: u32,
+    cutoff_hz: Option<f64>,
+    ceiling_hz: Option<f64>,
+) -> (HiresAssessment, HiresLabOut) {
+    if sample_rate < 88200 {
+        return (HiresAssessment::not_applicable(), Default::default());
+    }
+    if freqs.len() < 8 || spectrum_mid_db.len() != freqs.len() {
+        #[cfg(feature = "lab-telemetry")]
+        return (
+            HiresAssessment::not_applicable(),
+            HiresLabTelemetry {
+                dsd_state: "insufficient_data",
+                ..Default::default()
+            },
+        );
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (HiresAssessment::not_applicable(), ());
+    }
+    let freqs_valid = is_valid_freq_grid(freqs);
+    let df = if freqs_valid { freqs[1] - freqs[0] } else { 0.0 };
+    if !freqs_valid || !df.is_finite() || df <= 0.0 || !spectrum_mid_db.iter().all(|v| v.is_finite()) {
+        #[cfg(feature = "lab-telemetry")]
+        return (
+            HiresAssessment::not_applicable(),
+            HiresLabTelemetry {
+                dsd_state: "invalid",
+                non_finite_count: 1,
+                ..Default::default()
+            },
+        );
+        #[cfg(not(feature = "lab-telemetry"))]
+        return (HiresAssessment::not_applicable(), ());
+    }
+    let cutoff_hz = cutoff_hz.filter(|c| c.is_finite() && *c > 0.0);
+    let ceiling_hz = ceiling_hz.filter(|c| c.is_finite() && *c > 0.0);
     let smooth_bins = ((1000.0 / df).round_ties_even() as usize).max(3);
     let curve = convolve_uniform_same(spectrum_mid_db, smooth_bins);
     let grad_db_khz = gradient_uniform(&curve, df / 1000.0);
@@ -308,16 +517,35 @@ pub fn assess_hires_authenticity(
 
     // Stage 1: DSD64/128 rising noise-shaping ramp.
     let mut dsd_profile: Option<DsdProfile> = None;
+    #[cfg(feature = "lab-telemetry")]
+    let mut lab_raw_dsd_profile: Option<DsdProfile> = None;
+    #[cfg(feature = "lab-telemetry")]
+    let mut lab_dsd_metrics: Option<(f64, f64, f64)> = None;
+    #[cfg(feature = "lab-telemetry")]
+    let mut lab_any_stage_bins = false;
     let (da, db) = freq_slice(freqs, 24000.0, Some(40000.0), true);
     if db - da > 8 {
+        #[cfg(feature = "lab-telemetry")]
+        {
+            lab_any_stage_bins = true;
+        }
         let y = &curve[da..db];
         let x = &freqs[da..db];
         let (slope_hz, _) = ols_linear_fit(x, y);
         let slope = slope_hz * 1000.0;
         let rise_db = y[y.len() - 1] - y[0];
-        let monotonic = non_decreasing_fraction(y) >= 0.6;
+        let mono_frac = non_decreasing_fraction(y);
+        let monotonic = mono_frac >= 0.6;
         let max_y = y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        if slope > 0.8 && rise_db > 12.0 && monotonic && max_y > -90.0 && jump_db < 25.0 {
+        let raw_match_direct = slope > 0.8 && rise_db > 12.0 && monotonic && max_y > -90.0;
+        #[cfg(feature = "lab-telemetry")]
+        {
+            if raw_match_direct {
+                lab_raw_dsd_profile = Some(DsdProfile::Direct24_40k);
+            }
+            lab_dsd_metrics = Some((slope, rise_db, mono_frac));
+        }
+        if raw_match_direct && jump_db < 25.0 {
             dsd_profile = Some(DsdProfile::Direct24_40k);
         }
     }
@@ -326,6 +554,10 @@ pub fn assess_hires_authenticity(
         let (ua, ub) = freq_slice(freqs, 23000.0, Some(31000.0), true);
         let (fa, fb) = freq_slice(freqs, 31000.0, Some(40000.0_f64.min(sr_f * 0.45)), true);
         if ub - ua >= 5 && fb - fa >= 5 {
+            #[cfg(feature = "lab-telemetry")]
+            {
+                lab_any_stage_bins = true;
+            }
             let y_up = &curve[ua..ub];
             let x_up = &freqs[ua..ub];
             let y_dn = &curve[fa..fb];
@@ -333,15 +565,24 @@ pub fn assess_hires_authenticity(
             let slope_up = slope_up_hz * 1000.0;
             let max_up = y_up.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let rise_up = max_up - y_up[0];
-            let mono_up = non_decreasing_fraction(y_up) >= 0.60;
+            let mono_up_frac = non_decreasing_fraction(y_up);
+            let mono_up = mono_up_frac >= 0.60;
             let fall_post_peak = max_up - y_dn[y_dn.len() - 1];
-            if slope_up > 0.8
+            let raw_match_scarlet = slope_up > 0.8
                 && rise_up >= 8.0
                 && mono_up
                 && fall_post_peak >= 6.0
-                && max_up > -90.0
-                && jump_db < 25.0
+                && max_up > -90.0;
+            #[cfg(feature = "lab-telemetry")]
             {
+                if lab_raw_dsd_profile.is_none() && raw_match_scarlet {
+                    lab_raw_dsd_profile = Some(DsdProfile::Scarlet30k);
+                    lab_dsd_metrics = Some((slope_up, rise_up, mono_up_frac));
+                } else if lab_dsd_metrics.is_none() {
+                    lab_dsd_metrics = Some((slope_up, rise_up, mono_up_frac));
+                }
+            }
+            if raw_match_scarlet && jump_db < 25.0 {
                 dsd_profile = Some(DsdProfile::Scarlet30k);
             }
         }
@@ -350,18 +591,85 @@ pub fn assess_hires_authenticity(
     if dsd_profile.is_none() && sample_rate >= 176400 {
         let (ca, cb) = freq_slice(freqs, 40000.0, Some(80000.0_f64.min(sr_f * 0.45)), true);
         if cb - ca > 8 {
+            #[cfg(feature = "lab-telemetry")]
+            {
+                lab_any_stage_bins = true;
+            }
             let y_c = &curve[ca..cb];
             let x_c = &freqs[ca..cb];
             let (slope_c_hz, _) = ols_linear_fit(x_c, y_c);
             let slope_c = slope_c_hz * 1000.0;
             let rise_c = y_c[y_c.len() - 1] - y_c[0];
-            let mono_c = non_decreasing_fraction(y_c) >= 0.60;
+            let mono_c_frac = non_decreasing_fraction(y_c);
+            let mono_c = mono_c_frac >= 0.60;
             let max_c = y_c.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            if slope_c > 0.35 && rise_c > 12.0 && mono_c && max_c > -90.0 && jump_db < 25.0 {
+            let raw_match_128 = slope_c > 0.35 && rise_c > 12.0 && mono_c && max_c > -90.0;
+            #[cfg(feature = "lab-telemetry")]
+            {
+                if lab_raw_dsd_profile.is_none() && raw_match_128 {
+                    lab_raw_dsd_profile = Some(DsdProfile::Dsd128_40_80k);
+                    lab_dsd_metrics = Some((slope_c, rise_c, mono_c_frac));
+                } else if lab_raw_dsd_profile.is_none()
+                    && lab_dsd_metrics.is_none_or(|(s0, r0, _)| slope_c > s0 && rise_c > r0)
+                {
+                    lab_dsd_metrics = Some((slope_c, rise_c, mono_c_frac));
+                }
+            }
+            if raw_match_128 && jump_db < 25.0 {
                 dsd_profile = Some(DsdProfile::Dsd128_40_80k);
             }
         }
     }
+
+    #[cfg(feature = "lab-telemetry")]
+    let lab_out: HiresLabOut = {
+        let mut nfc = 0u64;
+        let raw_jump = opt_finite(jump_db, &mut nfc);
+        if !lab_any_stage_bins {
+            HiresLabTelemetry {
+                dsd_state: if raw_jump.is_none() {
+                    "invalid"
+                } else {
+                    "insufficient_data"
+                },
+                dsd_raw_profile: None,
+                dsd_masked_by_jump: false,
+                dsd_raw_slope_db_khz: None,
+                dsd_raw_rise_db: None,
+                dsd_raw_monotonic: None,
+                hires_raw_jump_db: raw_jump,
+                non_finite_count: nfc,
+            }
+        } else {
+            let (s, r, m) = lab_dsd_metrics.unwrap();
+            let raw_slope = opt_finite(s, &mut nfc);
+            let raw_rise = opt_finite(r, &mut nfc);
+            let raw_mono = opt_finite(m, &mut nfc);
+            let state = if raw_slope.is_none()
+                || raw_rise.is_none()
+                || raw_mono.is_none()
+                || raw_jump.is_none()
+            {
+                "invalid"
+            } else if dsd_profile.is_some() {
+                "positive"
+            } else {
+                "negative"
+            };
+            HiresLabTelemetry {
+                dsd_state: state,
+                dsd_raw_profile: lab_raw_dsd_profile.map(DsdProfile::as_str),
+                dsd_masked_by_jump: lab_raw_dsd_profile.is_some() && dsd_profile.is_none(),
+                dsd_raw_slope_db_khz: raw_slope,
+                dsd_raw_rise_db: raw_rise,
+                dsd_raw_monotonic: raw_mono,
+                hires_raw_jump_db: raw_jump,
+                non_finite_count: nfc,
+            }
+        }
+    };
+    #[cfg(not(feature = "lab-telemetry"))]
+    let lab_out: HiresLabOut = ();
 
     // Spectral mirror correlation around 22.05 kHz is always computed and reported.
     let fine_bins = ((250.0 / df).round_ties_even() as usize).max(3);
@@ -396,13 +704,16 @@ pub fn assess_hires_authenticity(
     };
 
     if dsd_profile.is_some() {
-        return HiresAssessment {
-            morphology: HiresMorphology::DsdTransfer,
-            nyquist_gradient_db_khz: worse_slope,
-            ultrasonic_jump_db: jump_db,
-            mirror_correlation_22k: mirror_correlation,
-            dsd_profile,
-        };
+        return (
+            HiresAssessment {
+                morphology: HiresMorphology::DsdTransfer,
+                nyquist_gradient_db_khz: worse_slope,
+                ultrasonic_jump_db: jump_db,
+                mirror_correlation_22k: mirror_correlation,
+                dsd_profile,
+            },
+            lab_out,
+        );
     }
 
     // Stage 2: CD/DAT Nyquist brickwall & polyphase transition-skirt detectors.
@@ -531,24 +842,30 @@ pub fn assess_hires_authenticity(
             reported_slope = reported_slope.min(slope_skirt_48k);
             reported_jump = reported_jump.max(jump_stop_48k_db);
         }
-        return HiresAssessment {
-            morphology: HiresMorphology::NyquistBrickwall,
-            nyquist_gradient_db_khz: reported_slope,
-            ultrasonic_jump_db: reported_jump,
-            mirror_correlation_22k: mirror_correlation,
-            dsd_profile: None,
-        };
+        return (
+            HiresAssessment {
+                morphology: HiresMorphology::NyquistBrickwall,
+                nyquist_gradient_db_khz: reported_slope,
+                ultrasonic_jump_db: reported_jump,
+                mirror_correlation_22k: mirror_correlation,
+                dsd_profile: None,
+            },
+            lab_out,
+        );
     }
 
     // Stage 3: Spectral aliasing mirror around 22.05 kHz.
     if mirror_correlation > 0.82 && jump_db < 18.0 {
-        return HiresAssessment {
-            morphology: HiresMorphology::AliasingMirror,
-            nyquist_gradient_db_khz: worse_slope,
-            ultrasonic_jump_db: jump_db,
-            mirror_correlation_22k: mirror_correlation,
-            dsd_profile: None,
-        };
+        return (
+            HiresAssessment {
+                morphology: HiresMorphology::AliasingMirror,
+                nyquist_gradient_db_khz: worse_slope,
+                ultrasonic_jump_db: jump_db,
+                mirror_correlation_22k: mirror_correlation,
+                dsd_profile: None,
+            },
+            lab_out,
+        );
     }
 
     // Stage 4: Genuine analogue/acoustic roll-off (only if no prior cut-off).
@@ -579,11 +896,15 @@ pub fn assess_hires_authenticity(
     } else {
         0.0
     };
+    let rolloff_guard_v1_evaluable = mbb > mba && mab > maa && stpb > stpa;
+    let rolloff_guard_v1 =
+        rolloff_guard_v1_evaluable && rolloff_guard_v1_passes(level_stopband_db, jump_db);
     let ultrasonic_studio_rolloff = worse_slope > -12.0
         && slope_skirt_44k > -18.0
         && (2.0..21.0).contains(&drop_mid_44k_db)
         && snr_ultra_pass_db >= 20.0
-        && (level_14_17k - level_before_db) >= 1.5;
+        && (level_14_17k - level_before_db) >= 1.5
+        && rolloff_guard_v1;
 
     let continuous_steep_rolloff = worse_slope > -23.0
         && slope_skirt_44k > -23.0
@@ -606,13 +927,16 @@ pub fn assess_hires_authenticity(
         HiresMorphology::FullbandNormal
     };
 
-    HiresAssessment {
-        morphology,
-        nyquist_gradient_db_khz: worse_slope,
-        ultrasonic_jump_db: jump_db,
-        mirror_correlation_22k: mirror_correlation,
-        dsd_profile: None,
-    }
+    (
+        HiresAssessment {
+            morphology,
+            nyquist_gradient_db_khz: worse_slope,
+            ultrasonic_jump_db: jump_db,
+            mirror_correlation_22k: mirror_correlation,
+            dsd_profile: None,
+        },
+        lab_out,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -919,13 +1243,46 @@ unsafe fn unpack_batch8_band_power_wasm_simd128(
     }
 }
 
+fn symmetric_median_f64(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    if values.iter().any(|v| !v.is_finite()) {
+        return f64::NAN;
+    }
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        0.5 * (values[n / 2 - 1] + values[n / 2])
+    }
+}
+
 /// Audits one quiet non-silent block (`RMS` in `[-92, -40] dBFS`) of a >16-bit
-/// <=48 kHz container using channel 0's per-bin 10th percentile across STFT frames.
+/// <=48 kHz container using symmetric per-channel per-bin 10th percentile across
+/// STFT frames and strict majority consensus across active channels.
 pub fn analyze_quiet_24bit_floor(
     quiet_audio_interleaved: &[f32],
     channels: usize,
     samplerate: u32,
     is_stationary: bool,
+) -> Map<String, Value> {
+    analyze_quiet_24bit_floor_channels(
+        quiet_audio_interleaved,
+        channels,
+        samplerate,
+        is_stationary,
+        None,
+    )
+}
+
+pub(crate) fn analyze_quiet_24bit_floor_channels(
+    quiet_audio_interleaved: &[f32],
+    channels: usize,
+    samplerate: u32,
+    is_stationary: bool,
+    active_channels: Option<&[usize]>,
 ) -> Map<String, Value> {
     let mut neutral = Map::new();
     neutral.insert("noise_shaped_16_in_24".into(), json!(false));
@@ -936,6 +1293,22 @@ pub fn analyze_quiet_24bit_floor(
     if !(41000..=48000).contains(&samplerate) || channels == 0 {
         return neutral;
     }
+    let active_chs: Vec<usize> = match active_channels {
+        Some(chs) => {
+            let mut valid = Vec::with_capacity(chs.len());
+            for &ch in chs {
+                if ch < channels && !valid.contains(&ch) {
+                    valid.push(ch);
+                }
+            }
+            valid
+        }
+        None => (0..channels).collect(),
+    };
+    if active_chs.is_empty() {
+        return neutral;
+    }
+
     let n_frames_audio = quiet_audio_interleaved.len() / channels;
     let nperseg = 4096usize;
     let hop = 512usize;
@@ -948,7 +1321,7 @@ pub fn analyze_quiet_24bit_floor(
     let scale = (1.0 / sum_w) as f32;
     let scaled_window: Vec<f32> = window.iter().map(|&w| w * scale).collect();
     let gain = white_noise_gain(nperseg, &window);
-    if gain <= 0.0 {
+    if !gain.is_finite() || gain <= 0.0 {
         return neutral;
     }
 
@@ -971,6 +1344,7 @@ pub fn analyze_quiet_24bit_floor(
     if n_stft_frames < 8 {
         return neutral;
     }
+    let used_frames = (n_stft_frames - 1) * hop + nperseg;
 
     let r2c = cached_rfft_plan(nperseg);
     let mut fft_in = vec![0.0_f32; nperseg];
@@ -981,16 +1355,50 @@ pub fn analyze_quiet_24bit_floor(
     let n_hi = h1 - h0;
     let mut mid_mat = vec![0.0_f64; n_mid * n_stft_frames];
     let mut hi_mat = vec![0.0_f64; n_hi * n_stft_frames];
+    let mut mid_vals = Vec::with_capacity(n_mid);
+    let mut hi_vals = Vec::with_capacity(n_hi);
 
-    let mut f_idx = 0usize;
-    if n_stft_frames >= 8 {
-        if let Some(kernel_half) = r2c.kernel_radix2() {
-            let half = nperseg / 2;
-            let radix2_half = cached_radix2_plan(kernel_half.len());
-            let unpack_tw = r2c.unpack_tw();
-            let mut batch_re = vec![[0.0_f32; 8]; half];
-            let mut batch_im = vec![[0.0_f32; 8]; half];
+    let kernel_half_opt = if n_stft_frames >= 8 {
+        r2c.kernel_radix2()
+    } else {
+        None
+    };
+    let half = nperseg / 2;
+    let radix2_half_opt = kernel_half_opt.map(|kh| cached_radix2_plan(kh.len()));
+    let unpack_tw = r2c.unpack_tw();
+    let mut batch_re = if radix2_half_opt.is_some() {
+        vec![[0.0_f32; 8]; half]
+    } else {
+        Vec::new()
+    };
+    let mut batch_im = if radix2_half_opt.is_some() {
+        vec![[0.0_f32; 8]; half]
+    } else {
+        Vec::new()
+    };
 
+    let inv_exp1_p10 = 1.0 / (-(0.9_f64.ln()));
+    let mut ch_hi_dbs = Vec::with_capacity(active_chs.len());
+    let mut ch_slope_dbs = Vec::with_capacity(active_chs.len());
+    let mut ch_flatnesses = Vec::with_capacity(active_chs.len());
+    let mut detected_count = 0usize;
+
+    for &ch in &active_chs {
+        // Validate strictly the samples consumed by this active channel (0..used_frames).
+        // Non-finite samples in excluded channels never taint this estimator; a non-finite
+        // sample in any required active channel causes explicit abstention without reducing quorum.
+        let ch_finite = if channels == 1 {
+            quiet_audio_interleaved[..used_frames]
+                .iter()
+                .all(|v| v.is_finite())
+        } else {
+            (0..used_frames).all(|frame| quiet_audio_interleaved[frame * channels + ch].is_finite())
+        };
+        if !ch_finite {
+            return neutral;
+        }
+        let mut f_idx = 0usize;
+        if let Some(radix2_half) = radix2_half_opt.as_ref() {
             while f_idx + 8 <= n_stft_frames {
                 for lane in 0..8usize {
                     let base = (f_idx + lane) * hop;
@@ -1002,7 +1410,7 @@ pub fn analyze_quiet_24bit_floor(
                         }
                     } else {
                         for k in 0..half {
-                            let idx0 = (base + 2 * k) * channels;
+                            let idx0 = (base + 2 * k) * channels + ch;
                             let idx1 = idx0 + channels;
                             batch_re[k][lane] =
                                 quiet_audio_interleaved[idx0] * scaled_window[2 * k];
@@ -1042,56 +1450,74 @@ pub fn analyze_quiet_24bit_floor(
                 f_idx += 8;
             }
         }
-    }
 
-    while f_idx < n_stft_frames {
-        let base = f_idx * hop;
-        if channels == 1 {
-            let sig_s = &quiet_audio_interleaved[base..base + nperseg];
-            for k in 0..nperseg {
-                fft_in[k] = sig_s[k] * scaled_window[k];
+        while f_idx < n_stft_frames {
+            let base = f_idx * hop;
+            if channels == 1 {
+                let sig_s = &quiet_audio_interleaved[base..base + nperseg];
+                for k in 0..nperseg {
+                    fft_in[k] = sig_s[k] * scaled_window[k];
+                }
+            } else {
+                for k in 0..nperseg {
+                    fft_in[k] =
+                        quiet_audio_interleaved[(base + k) * channels + ch] * scaled_window[k];
+                }
             }
+            r2c.process(&fft_in, &mut fft_out, &mut fft_scratch);
+            for (j, bin) in (m0..m1).enumerate() {
+                let c = fft_out[bin];
+                let p = (c.re * c.re + c.im * c.im).max(FLOOR_F32) as f64 / gain;
+                mid_mat[j * n_stft_frames + f_idx] = p;
+            }
+            for (j, bin) in (h0..h1).enumerate() {
+                let c = fft_out[bin];
+                let p = (c.re * c.re + c.im * c.im).max(FLOOR_F32) as f64 / gain;
+                hi_mat[j * n_stft_frames + f_idx] = p;
+            }
+            f_idx += 1;
+        }
+
+        mid_vals.clear();
+        for col in mid_mat.chunks_exact_mut(n_stft_frames) {
+            mid_vals.push((percentile_in_place(col, 10.0) * inv_exp1_p10).max(FLOOR_F64));
+        }
+        hi_vals.clear();
+        for col in hi_mat.chunks_exact_mut(n_stft_frames) {
+            hi_vals.push((percentile_in_place(col, 10.0) * inv_exp1_p10).max(FLOOR_F64));
+        }
+
+        let hi_mean_log = hi_vals.iter().map(|&v| v.ln()).sum::<f64>() / (hi_vals.len() as f64);
+        let hi_mean = hi_vals.iter().sum::<f64>() / (hi_vals.len() as f64);
+        let mid_db = 10.0 * percentile_in_place(&mut mid_vals, 50.0).max(FLOOR_F64).log10();
+        let hi_db = 10.0 * percentile_in_place(&mut hi_vals, 50.0).max(FLOOR_F64).log10();
+        let slope_db = hi_db - mid_db;
+        let flatness = if hi_mean.is_finite() && hi_mean > 0.0 {
+            hi_mean_log.exp() / hi_mean
         } else {
-            for k in 0..nperseg {
-                fft_in[k] = quiet_audio_interleaved[(base + k) * channels] * scaled_window[k];
+            f64::NAN
+        };
+
+        if slope_db.is_finite() && flatness.is_finite() && hi_db.is_finite() {
+            ch_hi_dbs.push(hi_db);
+            ch_slope_dbs.push(slope_db);
+            ch_flatnesses.push(flatness);
+            if !is_stationary && slope_db >= 3.5 && flatness >= 0.90 && hi_db >= -96.0 {
+                detected_count += 1;
             }
         }
-        r2c.process(&fft_in, &mut fft_out, &mut fft_scratch);
-        for (j, bin) in (m0..m1).enumerate() {
-            let c = fft_out[bin];
-            let p = (c.re * c.re + c.im * c.im).max(FLOOR_F32) as f64 / gain;
-            mid_mat[j * n_stft_frames + f_idx] = p;
-        }
-        for (j, bin) in (h0..h1).enumerate() {
-            let c = fft_out[bin];
-            let p = (c.re * c.re + c.im * c.im).max(FLOOR_F32) as f64 / gain;
-            hi_mat[j * n_stft_frames + f_idx] = p;
-        }
-        f_idx += 1;
     }
 
-    let inv_exp1_p10 = 1.0 / (-(0.9_f64.ln()));
-    let mut mid_vals = Vec::with_capacity(n_mid);
-    for col in mid_mat.chunks_exact_mut(n_stft_frames) {
-        mid_vals.push((percentile_in_place(col, 10.0) * inv_exp1_p10).max(FLOOR_F64));
-    }
-    let mut hi_vals = Vec::with_capacity(n_hi);
-    for col in hi_mat.chunks_exact_mut(n_stft_frames) {
-        hi_vals.push((percentile_in_place(col, 10.0) * inv_exp1_p10).max(FLOOR_F64));
-    }
-
-    let hi_mean_log = hi_vals.iter().map(|&v| v.ln()).sum::<f64>() / (hi_vals.len() as f64);
-    let hi_mean = hi_vals.iter().sum::<f64>() / (hi_vals.len() as f64);
-    let mid_db = 10.0 * percentile_in_place(&mut mid_vals, 50.0).max(FLOOR_F64).log10();
-    let hi_db = 10.0 * percentile_in_place(&mut hi_vals, 50.0).max(FLOOR_F64).log10();
-    let slope_db = hi_db - mid_db;
-    let flatness = hi_mean_log.exp() / hi_mean;
-
-    if !(slope_db.is_finite() && flatness.is_finite() && hi_db.is_finite()) {
+    if ch_hi_dbs.is_empty() {
         return neutral;
     }
 
-    let detected = !is_stationary && slope_db >= 3.5 && flatness >= 0.90 && hi_db >= -96.0;
+    let n_active = active_chs.len();
+    let detected = detected_count * 2 > n_active;
+    let slope_db = symmetric_median_f64(&mut ch_slope_dbs);
+    let flatness = symmetric_median_f64(&mut ch_flatnesses);
+    let hi_db = symmetric_median_f64(&mut ch_hi_dbs);
+
     let mut out = Map::new();
     out.insert("noise_shaped_16_in_24".into(), json!(detected));
     out.insert("quiet_hf_slope_db".into(), json!(round_half_even(slope_db, 2)));
@@ -1262,5 +1688,411 @@ mod tests {
             "floor drift vs scalar: got={}, ref={ref_hi_round}",
             res_shaped["quiet_hf_floor_dbfs"]
         );
+    }
+
+    #[test]
+    fn analyze_quiet_24bit_floor_is_lr_swap_invariant_and_requires_consensus() {
+        let sr = 44100u32;
+        let n_frames = 4096 + 512 * 120;
+        let mut state = 0xD1B5_4A32_D192_ED03_u64;
+        let mut next_f32 = || -> f32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+            u * 2.0 - 1.0
+        };
+
+        // 1. Asymmetric single-channel shaped noise + flat quieter channel:
+        //    both L/R orders must match bit-for-bit and return false (2/2 consensus).
+        let mut p1 = 0.0_f32;
+        let mut p2 = 0.0_f32;
+        let mut asym_lr = Vec::with_capacity(n_frames * 2);
+        let mut asym_rl = Vec::with_capacity(n_frames * 2);
+        for _ in 0..n_frames {
+            let w1 = next_f32() * 1.4e-4_f32;
+            let hp = (w1 - 2.0_f32 * p1 + p2) * 2.5_f32;
+            p2 = p1;
+            p1 = w1;
+            let flat_low = next_f32() * 4.0e-5_f32;
+            asym_lr.push(hp);
+            asym_lr.push(flat_low);
+            asym_rl.push(flat_low);
+            asym_rl.push(hp);
+        }
+        let res_asym_lr = analyze_quiet_24bit_floor(&asym_lr, 2, sr, false);
+        let res_asym_rl = analyze_quiet_24bit_floor(&asym_rl, 2, sr, false);
+        assert_eq!(res_asym_lr, res_asym_rl, "L/R swap mismatch on asymmetric floor");
+        assert_eq!(res_asym_lr["noise_shaped_16_in_24"], false);
+
+        // 2. Both channels shaped with distinct amplitudes:
+        //    both L/R orders must match bit-for-bit and return true.
+        let mut q1 = 0.0_f32;
+        let mut q2 = 0.0_f32;
+        let mut r1 = 0.0_f32;
+        let mut r2 = 0.0_f32;
+        let mut dual_lr = Vec::with_capacity(n_frames * 2);
+        let mut dual_rl = Vec::with_capacity(n_frames * 2);
+        let mut mc4_a = Vec::with_capacity(n_frames * 4);
+        for _ in 0..n_frames {
+            let wa = next_f32() * 1.4e-4_f32;
+            let hpa = (wa - 2.0_f32 * q1 + q2) * 2.5_f32;
+            q2 = q1;
+            q1 = wa;
+            let wb = next_f32() * 1.0e-4_f32;
+            let hpb = (wb - 2.0_f32 * r1 + r2) * 2.2_f32;
+            r2 = r1;
+            r1 = wb;
+            dual_lr.push(hpa);
+            dual_lr.push(hpb);
+            dual_rl.push(hpb);
+            dual_rl.push(hpa);
+            mc4_a.push(hpa);
+            mc4_a.push(hpb);
+            mc4_a.push(0.0);
+            mc4_a.push(0.0);
+        }
+        let res_dual_lr = analyze_quiet_24bit_floor(&dual_lr, 2, sr, false);
+        let res_dual_rl = analyze_quiet_24bit_floor(&dual_rl, 2, sr, false);
+        assert_eq!(res_dual_lr, res_dual_rl, "L/R swap mismatch on dual-shaped floor");
+        assert_eq!(res_dual_lr["noise_shaped_16_in_24"], true);
+
+        let res_mc_01 = analyze_quiet_24bit_floor_channels(&mc4_a, 4, sr, false, Some(&[0, 1]));
+        let res_mc_10 = analyze_quiet_24bit_floor_channels(&mc4_a, 4, sr, false, Some(&[1, 0]));
+        assert_eq!(res_mc_01, res_mc_10);
+        assert_eq!(res_mc_01, res_dual_lr);
+    }
+
+    #[cfg(feature = "lab-telemetry")]
+    #[test]
+    fn lab_dsd_captures_raw_profile_before_jump_mask_and_handles_non_finite() {
+        let freqs: Vec<f64> = (0..1024).map(|k| (k as f64) * 48000.0 / 1024.0).collect();
+        // Rising DSD-like ramp in 24-40 kHz with jump_db >= 25.0 (high 18-20.8k relative to 23.5-36k).
+        // Transition by 22.0 kHz so 1 kHz smoothing does not bleed into 24-40 kHz.
+        let spec_masked: Vec<f64> = freqs
+            .iter()
+            .map(|&f| {
+                if f <= 21200.0 {
+                    -20.0
+                } else if (24000.0..=40000.0).contains(&f) {
+                    -95.0 + ((f - 24000.0) / 16000.0) * 35.0
+                } else {
+                    -95.0
+                }
+            })
+            .collect();
+        let (hires, lab) =
+            assess_hires_authenticity_with_lab(&freqs, &spec_masked, 96000, None, None);
+        assert_ne!(hires.morphology, HiresMorphology::DsdTransfer);
+        assert_eq!(lab.dsd_raw_profile, Some("direct_24_40k"));
+        assert!(lab.dsd_masked_by_jump);
+        assert_eq!(lab.dsd_state, "negative");
+        assert!(lab.hires_raw_jump_db.unwrap() >= 25.0);
+
+        let mut spec_nan = spec_masked.clone();
+        spec_nan[100] = f64::NAN;
+        let (_, lab_nan) =
+            assess_hires_authenticity_with_lab(&freqs, &spec_nan, 96000, None, None);
+        assert_eq!(lab_nan.dsd_state, "invalid");
+        assert!(lab_nan.dsd_raw_slope_db_khz.is_none());
+        assert!(lab_nan.non_finite_count >= 1);
+    }
+
+    #[test]
+    fn rolloff_guard_v1_boundaries_and_non_finite_fail_closed() {
+        // Exact inclusive boundaries pass.
+        assert!(rolloff_guard_v1_passes(-115.0, 30.0));
+        assert!(rolloff_guard_v1_passes(-85.06, 18.01));
+        assert!(rolloff_guard_v1_passes(-114.9999, 29.9999));
+
+        // Values just beyond either threshold are vetoed.
+        assert!(!rolloff_guard_v1_passes(-115.0001, 30.0));
+        assert!(!rolloff_guard_v1_passes(-115.0, 30.0001));
+        assert!(!rolloff_guard_v1_passes(-165.0, 65.0));
+
+        // Non-finite inputs fail closed.
+        assert!(!rolloff_guard_v1_passes(f64::NAN, 18.0));
+        assert!(!rolloff_guard_v1_passes(-85.0, f64::NAN));
+        assert!(!rolloff_guard_v1_passes(f64::NAN, f64::NAN));
+        assert!(!rolloff_guard_v1_passes(f64::NEG_INFINITY, 18.0));
+        assert!(!rolloff_guard_v1_passes(f64::INFINITY, 18.0));
+        assert!(!rolloff_guard_v1_passes(-85.0, f64::INFINITY));
+        assert!(!rolloff_guard_v1_passes(-85.0, f64::NEG_INFINITY));
+    }
+
+    #[test]
+    fn rolloff_guard_v1_scoped_strictly_to_ultrasonic_studio_rolloff() {
+        let freqs: Vec<f64> = (0..=2048).map(|k| (k as f64) * 96000.0 / 4096.0).collect();
+
+        // Helper building a smooth piecewise-linear spectrum (dBFS) that satisfies all
+        // original `ultrasonic_studio_rolloff` conditions while varying stopband level
+        // and passband-to-ultrasonic jump.
+        let make_u_spectrum = |stopband_db: f64, lvl_26k_db: f64| -> Vec<f64> {
+            freqs
+                .iter()
+                .map(|&f| {
+                    if f <= 17000.0 {
+                        -48.0
+                    } else if f <= 20800.0 {
+                        // Gentle 4 dB decline into 18-20.8 kHz (level_14_17k - level_before >= 1.5).
+                        -48.0 - 4.0 * ((f - 17000.0) / 3800.0)
+                    } else if f <= 24800.0 {
+                        // Wide Kaiser-like skirt: ~-5 dB/kHz (worse_slope > -12, slope_skirt_44k > -18,
+                        // drop_mid_44k in [2, 21) dB).
+                        -52.0 - 15.0 * ((f - 20800.0) / 4000.0)
+                    } else if f <= 27500.0 {
+                        // 25.5-27.5 kHz ultrasonic shoulder so snr_ultra_pass_db >= 20 dB.
+                        let t = (f - 24800.0) / 2700.0;
+                        -67.0 + t * (lvl_26k_db - (-67.0))
+                    } else if f <= 29000.0 {
+                        let t = (f - 27500.0) / 1500.0;
+                        lvl_26k_db + t * (stopband_db - lvl_26k_db)
+                    } else {
+                        stopband_db
+                    }
+                })
+                .collect()
+        };
+
+        // 1. Wide-skirt Kaiser12-like silent upscale: S ~ -160 dBFS, J ~ 108 dB.
+        //    Previously accepted via `ultrasonic_studio_rolloff`; V1 must veto it.
+        let spec_kaiser = make_u_spectrum(-160.0, -72.0);
+        let res_kaiser = assess_hires_authenticity(&freqs, &spec_kaiser, 96000, None, Some(21500.0));
+        assert_ne!(
+            res_kaiser.morphology,
+            HiresMorphology::GenuineAnalogRolloff,
+            "V1 must veto wide-skirt silent upscale with S=-160 dBFS: {res_kaiser:?}"
+        );
+
+        // 2. Legitimate ultrasonic studio rolloff (vinyl/analog floor S = -92 dBFS,
+        //    J ~ 22 dB, snr_ultra_pass >= 20 dB): V1 must preserve GenuineAnalogRolloff.
+        let spec_legit_u = freqs
+            .iter()
+            .map(|&f| {
+                if f <= 17000.0 {
+                    -58.0
+                } else if f <= 21000.0 {
+                    -58.0 - 4.0 * ((f - 17000.0) / 4000.0)
+                } else if f <= 27500.0 {
+                    -62.0 - 10.0 * ((f - 21000.0) / 6500.0)
+                } else if f <= 30500.0 {
+                    -72.0 - 20.0 * ((f - 27500.0) / 3000.0)
+                } else {
+                    -92.0
+                }
+            })
+            .collect::<Vec<f64>>();
+        let res_legit_u =
+            assess_hires_authenticity(&freqs, &spec_legit_u, 96000, None, Some(21500.0));
+        assert_eq!(
+            res_legit_u.morphology,
+            HiresMorphology::GenuineAnalogRolloff,
+            "V1 must preserve legitimate studio rolloff with S=-92, J<=30: {res_legit_u:?}"
+        );
+
+        // 3. `continuous_steep_rolloff` with J ~ 34 dB (> 30 dB, < 40 dB) and U = false
+        //    MUST NOT be vetoed by V1 (proving guard is strictly scoped to U).
+        let spec_cont_steep = freqs
+            .iter()
+            .map(|&f| {
+                if f <= 17000.0 {
+                    -40.0
+                } else if f <= 21000.0 {
+                    -40.0 - 11.0 * ((f - 17000.0) / 4000.0)
+                } else if f <= 25500.0 {
+                    -51.0 - 25.0 * ((f - 21000.0) / 4500.0)
+                } else if f <= 35000.0 {
+                    -76.0 - 15.0 * ((f - 25500.0) / 9500.0)
+                } else {
+                    -91.0
+                }
+            })
+            .collect::<Vec<f64>>();
+        let res_cont =
+            assess_hires_authenticity(&freqs, &spec_cont_steep, 96000, None, Some(21500.0));
+        assert_eq!(
+            res_cont.morphology,
+            HiresMorphology::GenuineAnalogRolloff,
+            "V1 must NOT veto continuous_steep_rolloff with J > 30: {res_cont:?}"
+        );
+        assert!(
+            res_cont.ultrasonic_jump_db > 30.0 && res_cont.ultrasonic_jump_db < 40.0,
+            "expected J in (30, 40) for continuous_steep test, got {}",
+            res_cont.ultrasonic_jump_db
+        );
+
+        // 4. Non-evaluable empty stopband slice fails closed for `ultrasonic_studio_rolloff`.
+        let freqs_trunc: Vec<f64> = (0..=1180).map(|k| (k as f64) * 96000.0 / 4096.0).collect();
+        let spec_trunc: Vec<f64> = spec_legit_u[..freqs_trunc.len()].to_vec();
+        let res_trunc = assess_hires_authenticity(&freqs_trunc, &spec_trunc, 96000, None, Some(21500.0));
+        // Note: `gentle_rolloff` or `multipole` could still fire if jump < 23.2; verify non-evaluable U never rescues J=35.
+        let spec_trunc_hi_j: Vec<f64> = freqs_trunc
+            .iter()
+            .map(|&f| {
+                if f <= 17000.0 {
+                    -45.0
+                } else if f <= 20800.0 {
+                    -49.0
+                } else if f <= 24800.0 {
+                    -65.0
+                } else {
+                    -84.0
+                }
+            })
+            .collect();
+        let res_trunc_hi_j =
+            assess_hires_authenticity(&freqs_trunc, &spec_trunc_hi_j, 96000, None, Some(21500.0));
+        assert_ne!(
+            res_trunc_hi_j.morphology,
+            HiresMorphology::GenuineAnalogRolloff,
+            "empty stopband slice must fail closed for V1: {res_trunc_hi_j:?} (ref={res_trunc:?})"
+        );
+    }
+
+    #[test]
+    fn stage01_ultrasonic_support_distinguishes_valid_insufficient_and_not_evaluable() {
+        // 1. Not evaluable: standard PCM (< 88.2 kHz), invalid slices, or non-finite data.
+        assert_eq!(
+            UltrasonicSupportState::evaluate(44100, true, true, 1000, 999),
+            UltrasonicSupportState::NotEvaluable
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate(48000, true, true, 1000, 999),
+            UltrasonicSupportState::NotEvaluable
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate(96000, false, true, 1000, 999),
+            UltrasonicSupportState::NotEvaluable
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate(96000, true, false, 1000, 999),
+            UltrasonicSupportState::NotEvaluable
+        );
+        assert_eq!(UltrasonicSupportState::NotEvaluable.as_str(), "not_evaluable");
+
+        // 2. Insufficient support: < 8 valid frames OR < 8 contiguous active pairs.
+        assert_eq!(
+            UltrasonicSupportState::evaluate(96000, true, true, 0, 0),
+            UltrasonicSupportState::InsufficientSupport
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate(96000, true, true, 7, 6),
+            UltrasonicSupportState::InsufficientSupport
+        );
+        // Non-contiguous frames (e.g. 9 active frames, only 6 contiguous pairs -> branch_B2 edge case).
+        assert_eq!(
+            UltrasonicSupportState::evaluate(176400, true, true, 9, 6),
+            UltrasonicSupportState::InsufficientSupport
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate(96000, true, true, 8, 7),
+            UltrasonicSupportState::InsufficientSupport
+        );
+        assert_eq!(
+            UltrasonicSupportState::InsufficientSupport.as_str(),
+            "insufficient_support"
+        );
+
+        // 3. Valid differential support: earliest physically reachable boundary is (9, 8)
+        //    since Q = F - R <= F - 1 for R >= 1 contiguous runs; Lucifer-like (15, 11) also
+        //    passes (explicitly keeping surviving Stage 0.1 threshold = 8, not 32).
+        assert_eq!(
+            UltrasonicSupportState::evaluate_diff(88200, true, true, 9, 8),
+            UltrasonicSupportState::Valid
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate_diff(96000, true, true, 15, 11),
+            UltrasonicSupportState::Valid
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate_diff(96000, true, true, 14, 7),
+            UltrasonicSupportState::InsufficientSupport
+        );
+        assert_eq!(UltrasonicSupportState::Valid.as_str(), "valid");
+
+        // 4. Mean-spectrum observability (`evaluate_spectral`) is strictly independent of
+        //    contiguous differential pairs: 14 active frames with only 7 diff pairs (or even
+        //    8 isolated frames with 0 pairs) is Valid for mean-spectrum evaluation.
+        assert_eq!(
+            UltrasonicSupportState::evaluate_spectral(44100, true, true, 1000),
+            UltrasonicSupportState::NotEvaluable
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate_spectral(96000, false, true, 180),
+            UltrasonicSupportState::NotEvaluable
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate_spectral(96000, true, false, 180),
+            UltrasonicSupportState::NotEvaluable
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate_spectral(96000, true, true, 0),
+            UltrasonicSupportState::InsufficientSupport
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate_spectral(96000, true, true, 7),
+            UltrasonicSupportState::InsufficientSupport
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate_spectral(96000, true, true, 8),
+            UltrasonicSupportState::Valid
+        );
+        assert_eq!(
+            UltrasonicSupportState::evaluate_spectral(96000, true, true, 14),
+            UltrasonicSupportState::Valid
+        );
+    }
+
+    #[test]
+    fn nh11_c1_quiet_24bit_floor_is_invariant_to_excluded_channels_and_abstains_on_active_nan() {
+        // Reproduce Astra C1: 4-channel 44.1 kHz quiet audio with active_channels = Some(&[0, 1]).
+        let mut state = 0xD1B5_4A32_D192_ED03_u64;
+        let mut next_noise = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32) / 8_388_608.0 - 1.0
+        };
+        let mut audio = Vec::with_capacity(65536 * 4);
+        let mut prev = [0.0_f32; 2];
+        let mut prev2 = [0.0_f32; 2];
+        for _ in 0..65536 {
+            for j in 0..2 {
+                let z = next_noise() * 0.00014;
+                audio.push((z - 2.0 * prev[j] + prev2[j]) * 2.5);
+                prev2[j] = prev[j];
+                prev[j] = z;
+            }
+            audio.extend([0.0, 0.0]);
+        }
+
+        let clean = analyze_quiet_24bit_floor_channels(&audio, 4, 44100, false, Some(&[0, 1]));
+        assert_eq!(clean["noise_shaped_16_in_24"], true);
+
+        // Metamorphic invariance: non-finite values in excluded channels 2 and 3 must produce
+        // bit-identical metrics to the clean control.
+        for &(pos, bad) in &[
+            (2usize, f32::INFINITY),
+            (3usize, f32::NAN),
+            (4 * 10000 + 3, f32::NEG_INFINITY),
+        ] {
+            let mut mutated = audio.clone();
+            mutated[pos] = bad;
+            let got = analyze_quiet_24bit_floor_channels(&mutated, 4, 44100, false, Some(&[0, 1]));
+            assert_eq!(
+                got, clean,
+                "excluded channel corruption at index {pos} must not alter active [0, 1] result"
+            );
+        }
+
+        // Contamination inside a required active channel (0 or 1) must abstain explicitly
+        // without lowering the consensus quorum.
+        for &(pos, bad) in &[(0usize, f32::NAN), (1usize, f32::INFINITY)] {
+            let mut mutated = audio.clone();
+            mutated[pos] = bad;
+            let got = analyze_quiet_24bit_floor_channels(&mutated, 4, 44100, false, Some(&[0, 1]));
+            assert_eq!(got["noise_shaped_16_in_24"], false);
+            assert!(got["quiet_hf_floor_dbfs"].is_null());
+        }
     }
 }

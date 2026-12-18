@@ -300,7 +300,11 @@ impl ScoreLedger {
         if let Some(c) = code {
             self.finding_codes.push(c.as_str().to_string());
         }
-        self.penalty += amount;
+        if !amount.is_finite() || amount < 0.0 {
+            self.penalty = f64::NAN;
+        } else {
+            self.penalty += amount;
+        }
         if let Some(f) = family {
             self.add_family(f);
         }
@@ -332,7 +336,17 @@ impl ScoreLedger {
     pub fn evaluate(&self) -> ScoreEvaluation {
         let corroborated = self.families.len() >= 2 || self.has_hard_proof;
 
-        if self.max_votes == 0.0 {
+        let raw_score = if !self.max_votes.is_finite()
+            || self.max_votes <= 0.0
+            || !self.votes.is_finite()
+            || !self.penalty.is_finite()
+            || self.penalty < 0.0
+        {
+            f64::NAN
+        } else {
+            self.votes / self.max_votes - self.penalty
+        };
+        if !raw_score.is_finite() {
             return ScoreEvaluation {
                 score: 0.0,
                 verdict: Verdict::Indeterminate,
@@ -344,7 +358,7 @@ impl ScoreLedger {
             };
         }
 
-        let mut score = (self.votes / self.max_votes - self.penalty).max(0.0);
+        let mut score = raw_score.max(0.0);
         if self.is_blocked() && !corroborated && score < 0.50 {
             score = 0.50;
         }
@@ -787,6 +801,12 @@ pub fn calculate_score(
         let nyq_txt = format!("{:.1} kHz", (nyquist as f64) / 1000.0);
 
         // 1. Content above the CD band (Hi-Res >= 88.2 kHz).
+        let ultrasonic_support = get_str(spectrum, "ultrasonic_support_state");
+        let hires_ultrasonic_unverified = is_hires
+            && matches!(
+                ultrasonic_support,
+                Some("insufficient_support" | "not_evaluable")
+            );
         let has_lossy_proof = has_lossy_codec_proof(spectrum);
         let hires_source_nyquist_cut = is_hires_source_nyquist_cutoff(sr, spectrum);
         let has_hires_upscale_proof = get_bool(spectrum, "muro_brickwall_nyquist")
@@ -799,39 +819,53 @@ pub fn calculate_score(
             sr > 48000 && (LIMIT_CD_HZ..23000.0).contains(&ceiling) && !hires_analog_or_dsd;
 
         if is_hires {
-            ledger.add_votes(0.0, 3.0);
-            if ceiling >= 23000.0 || hires_analog_or_dsd {
-                ledger.add_votes(3.0, 0.0);
-                if ceiling < LIMIT_CD_HZ && !get_bool(spectrum, "es_transferencia_dsd") {
+            if hires_ultrasonic_unverified {
+                if ultrasonic_support == Some("insufficient_support") {
                     ledger.note(
-                        "Genuine analogue high-res master: smooth ultrasonic \
-                         roll-off with a continuous floor",
+                        "High-res ultrasonic verification abstained: insufficient active \
+                         passband frame support in 4-20.8 kHz (requires >= 8 active frames)",
+                    );
+                } else {
+                    ledger.note(
+                        "High-res ultrasonic verification abstained: ultrasonic band is \
+                         not evaluable",
                     );
                 }
-            } else if ceiling >= LIMIT_CD_HZ {
-                ledger.add_votes(1.5, 0.0);
-                ledger.note(format!(
-                    "Borderline high-res bandwidth: spectral ceiling at \
-                     {:.1} kHz sits just above the 22.05 kHz CD \
-                     limit with limited ultrasonic extension",
-                    ceiling / 1000.0
-                ));
-            } else if ceiling >= 18000.0 {
-                ledger.add_votes(1.5, 0.0);
-            } else if has_hires_upscale_proof {
-                ledger.penalize(
-                    format!(
-                        "Audible band truncated inside a {:.1} kHz high-res container: \
-                         spectral ceiling sits at {:.1} kHz (well below the CD band)",
-                        (sr as f64) / 1000.0,
+            } else {
+                ledger.add_votes(0.0, 3.0);
+                if ceiling >= 23000.0 || hires_analog_or_dsd {
+                    ledger.add_votes(3.0, 0.0);
+                    if ceiling < LIMIT_CD_HZ && !get_bool(spectrum, "es_transferencia_dsd") {
+                        ledger.note(
+                            "Genuine analogue high-res master: smooth ultrasonic \
+                             roll-off with a continuous floor",
+                        );
+                    }
+                } else if ceiling >= LIMIT_CD_HZ {
+                    ledger.add_votes(1.5, 0.0);
+                    ledger.note(format!(
+                        "Borderline high-res bandwidth: spectral ceiling at \
+                         {:.1} kHz sits just above the 22.05 kHz CD \
+                         limit with limited ultrasonic extension",
                         ceiling / 1000.0
-                    ),
-                    0.40,
-                    true,
-                    Some(EvidenceFamily::SpectralCutoff),
-                    None,
-                    Some(FindingCode::HiresBelowCd),
-                );
+                    ));
+                } else if ceiling >= 18000.0 {
+                    ledger.add_votes(1.5, 0.0);
+                } else if has_hires_upscale_proof {
+                    ledger.penalize(
+                        format!(
+                            "Audible band truncated inside a {:.1} kHz high-res container: \
+                             spectral ceiling sits at {:.1} kHz (well below the CD band)",
+                            (sr as f64) / 1000.0,
+                            ceiling / 1000.0
+                        ),
+                        0.40,
+                        true,
+                        Some(EvidenceFamily::SpectralCutoff),
+                        None,
+                        Some(FindingCode::HiresBelowCd),
+                    );
+                }
             }
         }
 
@@ -850,106 +884,108 @@ pub fn calculate_score(
             && bits_ok_acoustic
             && without_signatures_lossy;
 
-        ledger.add_votes(0.0, 3.0);
-        if sr > 48000 {
-            let fmt_lbl = if is_hires { "high-res" } else { "container" };
-            if ceiling >= 23000.0 || hires_analog_or_dsd {
+        if !hires_ultrasonic_unverified {
+            ledger.add_votes(0.0, 3.0);
+            if sr > 48000 {
+                let fmt_lbl = if is_hires { "high-res" } else { "container" };
+                if ceiling >= 23000.0 || hires_analog_or_dsd {
+                    ledger.add_votes(3.0, 0.0);
+                } else if hires_borderline_22k {
+                    ledger.add_votes(1.5, 0.0);
+                } else if has_hires_upscale_proof {
+                    ledger.penalize(
+                        format!(
+                            "No ultrasonic content for {:.1} kHz {fmt_lbl}: \
+                             spectral ceiling is {:.1} kHz (below the \
+                             {:.2} kHz CD limit, so the declared \
+                             {:.1} kHz band is not backed by content)",
+                            (sr as f64) / 1000.0,
+                            ceiling / 1000.0,
+                            LIMIT_CD_HZ / 1000.0,
+                            (sr as f64) / 1000.0
+                        ),
+                        0.40,
+                        true,
+                        Some(EvidenceFamily::SpectralCutoff),
+                        Some(EvidenceTier::HardProof),
+                        Some(FindingCode::HiresNoUltrasonic),
+                    );
+                } else {
+                    ledger.penalize(
+                        format!(
+                            "No verified ultrasonic content for {:.1} kHz {fmt_lbl}: \
+                             spectral ceiling sits at {:.1} kHz (below the \
+                             {:.2} kHz CD limit, so the declared \
+                             {:.1} kHz band is not backed by content; no brickwall \
+                             or lossy codec signature detected)",
+                            (sr as f64) / 1000.0,
+                            ceiling / 1000.0,
+                            LIMIT_CD_HZ / 1000.0,
+                            (sr as f64) / 1000.0
+                        ),
+                        0.30,
+                        true,
+                        Some(EvidenceFamily::SpectralCutoff),
+                        Some(EvidenceTier::SoftBlocking),
+                        Some(FindingCode::HiresNoUltrasonic),
+                    );
+                }
+            } else if rel_ceiling >= 0.88 {
                 ledger.add_votes(3.0, 0.0);
-            } else if hires_borderline_22k {
+            } else if rel_ceiling >= 0.70 {
                 ledger.add_votes(1.5, 0.0);
-            } else if has_hires_upscale_proof {
-                ledger.penalize(
-                    format!(
-                        "No ultrasonic content for {:.1} kHz {fmt_lbl}: \
-                         spectral ceiling is {:.1} kHz (below the \
-                         {:.2} kHz CD limit, so the declared \
-                         {:.1} kHz band is not backed by content)",
-                        (sr as f64) / 1000.0,
+                if acoustic_exemption {
+                    ledger.note(format!(
+                        "Acoustic or low-brightness mix: spectral ceiling \
+                         at {:.1} kHz ({:.0}% of Nyquist \
+                         of {nyq_txt}), consistent with solo \
+                         acoustic/low-centroid instrumentation",
                         ceiling / 1000.0,
-                        LIMIT_CD_HZ / 1000.0,
-                        (sr as f64) / 1000.0
-                    ),
-                    0.40,
-                    true,
-                    Some(EvidenceFamily::SpectralCutoff),
-                    Some(EvidenceTier::HardProof),
-                    Some(FindingCode::HiresNoUltrasonic),
-                );
-            } else {
-                ledger.penalize(
-                    format!(
-                        "No verified ultrasonic content for {:.1} kHz {fmt_lbl}: \
-                         spectral ceiling sits at {:.1} kHz (below the \
-                         {:.2} kHz CD limit, so the declared \
-                         {:.1} kHz band is not backed by content; no brickwall \
-                         or lossy codec signature detected)",
-                        (sr as f64) / 1000.0,
+                        rel_ceiling * 100.0
+                    ));
+                } else {
+                    ledger.note(format!(
+                        "Reduced high-frequency band: spectral ceiling at \
+                         {:.1} kHz ({:.0}% of Nyquist of {nyq_txt})",
                         ceiling / 1000.0,
-                        LIMIT_CD_HZ / 1000.0,
-                        (sr as f64) / 1000.0
-                    ),
-                    0.30,
-                    true,
-                    Some(EvidenceFamily::SpectralCutoff),
-                    Some(EvidenceTier::SoftBlocking),
-                    Some(FindingCode::HiresNoUltrasonic),
-                );
-            }
-        } else if rel_ceiling >= 0.88 {
-            ledger.add_votes(3.0, 0.0);
-        } else if rel_ceiling >= 0.70 {
-            ledger.add_votes(1.5, 0.0);
-            if acoustic_exemption {
+                        rel_ceiling * 100.0
+                    ));
+                }
+            } else if acoustic_exemption {
+                ledger.add_votes(1.5, 0.0);
                 ledger.note(format!(
-                    "Acoustic or low-brightness mix: spectral ceiling \
+                    "Acoustic or low-brightness mix: low spectral ceiling \
                      at {:.1} kHz ({:.0}% of Nyquist \
                      of {nyq_txt}), consistent with solo \
                      acoustic/low-centroid instrumentation",
                     ceiling / 1000.0,
                     rel_ceiling * 100.0
                 ));
-            } else {
+            } else if band_limited_exemption {
+                ledger.add_votes(1.5, 0.0);
                 ledger.note(format!(
-                    "Reduced high-frequency band: spectral ceiling at \
-                     {:.1} kHz ({:.0}% of Nyquist of {nyq_txt})",
+                    "Genuine analogue/archival transfer: smooth high-frequency \
+                     roll-off with no codec signature (spectral ceiling \
+                     {:.1} kHz, {:.0}% of Nyquist of {nyq_txt})",
                     ceiling / 1000.0,
                     rel_ceiling * 100.0
                 ));
+            } else {
+                ledger.penalize(
+                    format!(
+                        "Unexplained low spectral ceiling: upper band drops off at \
+                         {:.1} kHz ({:.0}% of Nyquist of {nyq_txt}) with no acoustic \
+                         roll-off profile",
+                        ceiling / 1000.0,
+                        rel_ceiling * 100.0
+                    ),
+                    0.40,
+                    true,
+                    Some(EvidenceFamily::SpectralCutoff),
+                    Some(EvidenceTier::SoftBlocking),
+                    Some(FindingCode::LowSpectralCeiling),
+                );
             }
-        } else if acoustic_exemption {
-            ledger.add_votes(1.5, 0.0);
-            ledger.note(format!(
-                "Acoustic or low-brightness mix: low spectral ceiling \
-                 at {:.1} kHz ({:.0}% of Nyquist \
-                 of {nyq_txt}), consistent with solo \
-                 acoustic/low-centroid instrumentation",
-                ceiling / 1000.0,
-                rel_ceiling * 100.0
-            ));
-        } else if band_limited_exemption {
-            ledger.add_votes(1.5, 0.0);
-            ledger.note(format!(
-                "Genuine analogue/archival transfer: smooth high-frequency \
-                 roll-off with no codec signature (spectral ceiling \
-                 {:.1} kHz, {:.0}% of Nyquist of {nyq_txt})",
-                ceiling / 1000.0,
-                rel_ceiling * 100.0
-            ));
-        } else {
-            ledger.penalize(
-                format!(
-                    "Unexplained low spectral ceiling: upper band drops off at \
-                     {:.1} kHz ({:.0}% of Nyquist of {nyq_txt}) with no acoustic \
-                     roll-off profile",
-                    ceiling / 1000.0,
-                    rel_ceiling * 100.0
-                ),
-                0.40,
-                true,
-                Some(EvidenceFamily::SpectralCutoff),
-                Some(EvidenceTier::SoftBlocking),
-                Some(FindingCode::LowSpectralCeiling),
-            );
         }
 
         // 3b. Morphology that no legitimate master produces.
@@ -998,8 +1034,15 @@ pub fn calculate_score(
         }
 
         // 3. Cut-off.
-        ledger.add_votes(0.0, 3.0);
-        if category == "far_cutoff" {
+        let abstain_hires_nyq_cut =
+            category == "far_cutoff" && hires_source_nyquist_cut && hires_ultrasonic_unverified;
+        if !abstain_hires_nyq_cut {
+            ledger.add_votes(0.0, 3.0);
+        }
+        if abstain_hires_nyq_cut {
+            // Stage 0.1 abstention: do not turn an unverified Hi-Res source-Nyquist
+            // boundary (20.5-24.8 kHz) into a HardProof upscale penalty on < 8 active frames.
+        } else if category == "far_cutoff" {
             let fc = get_f64_or(spectrum, "frecuencia_corte", 0.0);
             let rc_pct = rel_cutoff.unwrap_or(0.0) * 100.0;
             if get_bool(spectrum, "es_transferencia_dsd")
@@ -1698,7 +1741,39 @@ pub fn calculate_score(
         }
     }
 
-    let eval = ledger.evaluate();
+    let hires_ultrasonic_unverified = is_hires
+        && !get_bool(spectrum, "error")
+        && matches!(
+            get_str(spectrum, "ultrasonic_support_state"),
+            Some("insufficient_support" | "not_evaluable")
+        );
+    let sep_inband_invalid = !get_bool(spectrum, "error")
+        && get_str(spectrum, "separacion_stereo_estado") == Some("not_evaluable");
+    if sep_inband_invalid {
+        ledger.note(
+            "Stereo separation verification abstained: invalid channel data in separation bands",
+        );
+    }
+    let ratio_not_evaluable = !get_bool(spectrum, "error")
+        && get_str(spectrum, "ratio_estado") == Some("not_evaluable");
+    if ratio_not_evaluable {
+        ledger.note(
+            "High-to-mid ratio verification abstained: unrepresentable energy ratio",
+        );
+    }
+
+    let mut eval = ledger.evaluate();
+    let has_identifiable_adverse = !eval.finding_codes.is_empty() || !eval.problems.is_empty();
+    if (hires_ultrasonic_unverified || sep_inband_invalid || ratio_not_evaluable)
+        && !eval.corroborated
+        && (matches!(
+            eval.verdict,
+            Verdict::GenuineLossless | Verdict::ProbablyLossless
+        ) || (hires_ultrasonic_unverified && !has_identifiable_adverse))
+    {
+        eval.verdict = Verdict::Indeterminate;
+        eval.score = 0.0;
+    }
     if !get_bool(spectrum, "error") {
         spectrum.insert(
             "familias_evidencia_lossy".to_string(),
@@ -2171,6 +2246,115 @@ impl QuorumDecision {
     }
 }
 
+fn is_non_explicit_cutoff_quorum_track(result: &Map<String, Value>) -> bool {
+    let empty = Map::new();
+    let spectrum = get_obj(result, "esp").unwrap_or(&empty);
+    let has_explicit_family =
+        get_str(spectrum, "mdct_lattice_family").is_some_and(|s| !s.is_empty());
+    if has_explicit_family
+        || get_bool(spectrum, "mdct_lattice_detected")
+        || get_bool(spectrum, "neural_vocoder_detected")
+        || has_confirmed_spectral_folding(spectrum)
+    {
+        return false;
+    }
+    if get_bool(spectrum, "sospecha_corte_opus_20k")
+        && matches!(
+            get_str(result, "veredicto"),
+            Some("SUSPICIOUS" | "PROBABLE UPSCALE")
+        )
+    {
+        return true;
+    }
+    if get_str(result, "veredicto") != Some("PROBABLE UPSCALE") {
+        return false;
+    }
+    let sr = get_obj(result, "meta")
+        .map(|m| get_i64_or(m, "sample_rate", 0))
+        .unwrap_or(0);
+    let rel = get_f64_or(spectrum, "techo_rel_nyquist", 0.0);
+    sr == 48000 && get_bool(spectrum, "corte_artificial") && (0.78..=0.87).contains(&rel)
+}
+
+fn select_lossy_dominant_family(ref_tracks: &[&Map<String, Value>]) -> Option<String> {
+    let total = ref_tracks.len();
+    if total == 0 {
+        return None;
+    }
+
+    let mut family_counts: Vec<(&str, usize)> = Vec::new();
+    for r in ref_tracks {
+        if let Some(fam) = get_obj(r, "esp")
+            .and_then(|e| get_str(e, "mdct_lattice_family"))
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(entry) = family_counts.iter_mut().find(|(k, _)| *k == fam) {
+                entry.1 += 1;
+            } else {
+                family_counts.push((fam, 1));
+            }
+        }
+    }
+    if let Some(&(_, max_count)) = family_counts.iter().max_by_key(|(_, c)| *c) {
+        let top_count = family_counts
+            .iter()
+            .filter(|(_, c)| *c == max_count)
+            .count();
+        if top_count == 1 && max_count * 2 > total {
+            if let Some(&(best_fam, _)) = family_counts.iter().find(|(_, c)| *c == max_count) {
+                return Some(best_fam.to_string());
+            }
+        }
+    }
+
+    let neural_count = ref_tracks
+        .iter()
+        .filter(|r| {
+            get_obj(r, "esp").is_some_and(|e| {
+                get_bool(e, "neural_vocoder_detected") || has_confirmed_spectral_folding(e)
+            })
+        })
+        .count();
+    if neural_count * 2 > total {
+        return Some("neural vocoder/BWE".to_string());
+    }
+
+    let non_explicit_cutoff_count = ref_tracks
+        .iter()
+        .filter(|r| is_non_explicit_cutoff_quorum_track(r))
+        .count();
+    if non_explicit_cutoff_count * 2 > total {
+        return Some("20 kHz lossy codec".to_string());
+    }
+
+    None
+}
+
+fn is_candidate_compatible_with_lossy_family(
+    dominant_family: &str,
+    result: &Map<String, Value>,
+) -> bool {
+    if dominant_family == "neural vocoder/BWE" {
+        return false;
+    }
+    let empty = Map::new();
+    let spectrum = get_obj(result, "esp").unwrap_or(&empty);
+    let has_opus_20k_hint = get_bool(spectrum, "sospecha_corte_opus_20k")
+        && get_f64_or(spectrum, "brecha_modulacion_20k_db", 0.0) >= 25.0;
+    let lattice_snr = get_f64_or(spectrum, "mdct_lattice_snr", 0.0);
+    let has_sub_lattice_hint =
+        get_f64_opt(spectrum, "techo_rel_nyquist").is_some_and(|rel| rel < 0.72)
+            && lattice_snr >= 3.5;
+
+    if dominant_family == "20 kHz lossy codec" {
+        return has_opus_20k_hint;
+    }
+    if dominant_family == "CELT-960 (Opus)" || dominant_family.contains("Opus") {
+        return has_opus_20k_hint || has_sub_lattice_hint;
+    }
+    has_sub_lattice_hint || (has_opus_20k_hint && lattice_snr >= 3.5)
+}
+
 fn evaluate_album_quorum(valid_tracks: &[(usize, &Map<String, Value>)]) -> QuorumDecision {
     if valid_tracks.len() < 2 {
         return QuorumDecision::none();
@@ -2404,37 +2588,18 @@ fn evaluate_album_quorum(valid_tracks: &[(usize, &Map<String, Value>)]) -> Quoru
     }
     let lossy_ref_key = most_common_first(lattice_tracks.iter().map(|(_, r)| format_key(r)))
         .expect("lattice_tracks is non-empty");
-    let lattice_ref: Vec<&Map<String, Value>> = lattice_tracks
+    let lattice_ref_tracks: Vec<(usize, &Map<String, Value>)> = lattice_tracks
         .iter()
+        .copied()
         .filter(|(_, r)| format_key(r) == lossy_ref_key)
-        .map(|(_, r)| *r)
         .collect();
-    if (lattice_ref.len() as f64) / (valid_tracks.len() as f64) < 0.75 {
+    let lattice_ref: Vec<&Map<String, Value>> =
+        lattice_ref_tracks.iter().map(|(_, r)| *r).collect();
+    if lattice_ref.len() < 3 || (lattice_ref.len() as f64) / (valid_tracks.len() as f64) < 0.75 {
         return QuorumDecision::none();
     }
-
-    let explicit_families: Vec<&str> = lattice_ref
-        .iter()
-        .filter_map(|r| {
-            get_obj(r, "esp")
-                .and_then(|e| get_str(e, "mdct_lattice_family"))
-                .filter(|s| !s.is_empty())
-        })
-        .collect();
-    let neural_count = lattice_ref
-        .iter()
-        .filter(|r| {
-            get_obj(r, "esp").is_some_and(|e| {
-                get_bool(e, "neural_vocoder_detected") || has_confirmed_spectral_folding(e)
-            })
-        })
-        .count();
-    let dominant_family = if !explicit_families.is_empty() {
-        most_common_first(explicit_families).map(str::to_string)
-    } else if neural_count * 2 >= lattice_ref.len() {
-        Some("neural vocoder/BWE".to_string())
-    } else {
-        Some("20 kHz lossy codec".to_string())
+    let Some(dominant_family) = select_lossy_dominant_family(&lattice_ref) else {
+        return QuorumDecision::none();
     };
 
     let mut lossy_candidates = Vec::new();
@@ -2447,7 +2612,28 @@ fn evaluate_album_quorum(valid_tracks: &[(usize, &Map<String, Value>)]) -> Quoru
         if format_key(r) != lossy_ref_key {
             continue;
         }
-        if deserves_album_lossy_coherence(r) {
+        if !deserves_album_lossy_coherence(r) {
+            continue;
+        }
+        let other_valid_count = valid_tracks.len() - 1;
+        let other_lattice_ref: Vec<&Map<String, Value>> = lattice_ref_tracks
+            .iter()
+            .filter(|(q_idx, _)| *q_idx != idx)
+            .map(|(_, q)| *q)
+            .collect();
+        if other_valid_count < 3
+            || other_lattice_ref.len() < 3
+            || (other_lattice_ref.len() as f64) / (other_valid_count as f64) < 0.75
+        {
+            continue;
+        }
+        let Some(other_family) = select_lossy_dominant_family(&other_lattice_ref) else {
+            continue;
+        };
+        if other_family != dominant_family {
+            continue;
+        }
+        if is_candidate_compatible_with_lossy_family(&other_family, r) {
             lossy_candidates.push(idx);
         }
     }
@@ -2458,7 +2644,7 @@ fn evaluate_album_quorum(valid_tracks: &[(usize, &Map<String, Value>)]) -> Quoru
     QuorumDecision {
         kind: AlbumQuorumKind::LossyCodec,
         candidate_indices: lossy_candidates,
-        dominant_family,
+        dominant_family: Some(dominant_family),
     }
 }
 
@@ -3216,5 +3402,474 @@ mod tests {
             rescued_notes.contains(&ALBUM_COHERENCE_NOTE),
             "album coherence note must also be present: {rescued_notes:?}"
         );
+    }
+
+    fn make_lossy_test_track(ruta: &str, sr: i64, esp_overrides: Value) -> Value {
+        let mut esp = perfect_spectrum();
+        let nyq = (sr as f64) / 2.0;
+        esp.insert("techo_hz".into(), json!(nyq));
+        esp.insert("techo_rel_nyquist".into(), json!(1.0));
+        if let Value::Object(map) = esp_overrides {
+            for (k, v) in map {
+                esp.insert(k, v);
+            }
+        }
+        let mut meta = perfect_cd_meta();
+        meta.insert("sample_rate".into(), json!(sr));
+        meta.insert("album_tag".into(), json!("Test Album"));
+        let mut obj = Map::new();
+        obj.insert("archivo".into(), json!(ruta));
+        obj.insert("ruta".into(), json!(ruta));
+        obj.insert("meta".into(), Value::Object(meta));
+        obj.insert("esp".into(), Value::Object(esp));
+        obj.insert("bdi".into(), json!({"aplica": false}));
+        obj.insert("md5".into(), json!({"estado": "match"}));
+        finalize_track_verdict(&mut obj);
+        Value::Object(obj)
+    }
+
+    fn collect_permutations(n: usize) -> Vec<Vec<usize>> {
+        fn permute(cur: &mut Vec<usize>, start: usize, out: &mut Vec<Vec<usize>>) {
+            if start == cur.len() {
+                out.push(cur.clone());
+                return;
+            }
+            for i in start..cur.len() {
+                cur.swap(start, i);
+                permute(cur, start + 1, out);
+                cur.swap(start, i);
+            }
+        }
+        let mut base: Vec<usize> = (0..n).collect();
+        let mut out = Vec::new();
+        permute(&mut base, 0, &mut out);
+        out
+    }
+
+    #[test]
+    fn lossy_quorum_rejects_heterogeneous_album_and_ties() {
+        // 1. 1 MP3 + 2 neural vocoder + 1 20 kHz Opus shelf -> 0 updates, no MP3 or neural attribution.
+        let mut hetero = vec![
+            make_lossy_test_track(
+                "/hetero/01_mp3.flac",
+                48000,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "PQMF-576 (MP3)",
+                    "mdct_lattice_snr": 15.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/hetero/02_neural.flac",
+                48000,
+                json!({"neural_vocoder_detected": true}),
+            ),
+            make_lossy_test_track(
+                "/hetero/03_neural.flac",
+                48000,
+                json!({"neural_vocoder_detected": true}),
+            ),
+            make_lossy_test_track(
+                "/hetero/04_opus_shelf.flac",
+                48000,
+                json!({
+                    "sospecha_corte_opus_20k": true,
+                    "caida_opus_20k_db": 32.0,
+                    "brecha_modulacion_20k_db": 26.0
+                }),
+            ),
+        ];
+        assert_eq!(hetero[3]["veredicto"], "GENUINE LOSSLESS");
+        assert_eq!(apply_album_coherence(&mut hetero), 0);
+        assert_eq!(hetero[3]["veredicto"], "GENUINE LOSSLESS");
+        assert!(hetero[3].get("album_coherence_note").is_none());
+        let probs = hetero[3]["problemas"].to_string();
+        let evid = hetero[3]["evidencias_forenses"].to_string();
+        assert!(!probs.contains("MP3") && !probs.contains("neural"));
+        assert!(!evid.contains("MP3") && !evid.contains("neural"));
+
+        // Order invariance over all 24 permutations of the heterogeneous album.
+        for perm in collect_permutations(hetero.len()) {
+            let mut permuted: Vec<Value> = perm.iter().map(|&i| hetero[i].clone()).collect();
+            assert_eq!(apply_album_coherence(&mut permuted), 0);
+        }
+
+        // 2. 1 MP3 + 1 AAC + 1 neural + 1 borderline SNR=4.5 -> no strict majority -> 0 updates.
+        let mut all_different = vec![
+            make_lossy_test_track(
+                "/mix/01_mp3.flac",
+                44100,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "PQMF-576 (MP3)",
+                    "mdct_lattice_snr": 14.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/mix/02_aac.flac",
+                44100,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "MDCT-1024 (Vorbis/AAC)",
+                    "mdct_lattice_snr": 14.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/mix/03_neural.flac",
+                44100,
+                json!({"neural_vocoder_detected": true}),
+            ),
+            make_lossy_test_track(
+                "/mix/04_border.flac",
+                44100,
+                json!({
+                    "techo_hz": 14500.0,
+                    "techo_rel_nyquist": 14500.0 / 22050.0,
+                    "decaimiento_acustico_suave": true,
+                    "mdct_lattice_snr": 4.5
+                }),
+            ),
+        ];
+        assert_eq!(apply_album_coherence(&mut all_different), 0);
+
+        // 3. Tied explicit families (2 MP3 + 2 MDCT-1024 + 1 borderline) -> 0 updates.
+        let mut tied = vec![
+            make_lossy_test_track(
+                "/tied/01_mp3.flac",
+                44100,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "PQMF-576 (MP3)",
+                    "mdct_lattice_snr": 14.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/tied/02_mp3.flac",
+                44100,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "PQMF-576 (MP3)",
+                    "mdct_lattice_snr": 14.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/tied/03_aac.flac",
+                44100,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "MDCT-1024 (Vorbis/AAC)",
+                    "mdct_lattice_snr": 14.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/tied/04_aac.flac",
+                44100,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "MDCT-1024 (Vorbis/AAC)",
+                    "mdct_lattice_snr": 14.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/tied/05_border.flac",
+                44100,
+                json!({
+                    "techo_hz": 14500.0,
+                    "techo_rel_nyquist": 14500.0 / 22050.0,
+                    "decaimiento_acustico_suave": true,
+                    "mdct_lattice_snr": 4.5
+                }),
+            ),
+        ];
+        assert_eq!(apply_album_coherence(&mut tied), 0);
+    }
+
+    #[test]
+    fn lossy_quorum_neural_majority_never_convicts_incompatible_candidates() {
+        // 3 neural vocoder + 1 track with 20 kHz Opus shelf AND mdct_lattice_snr = 4.5.
+        let mut tracks_opus = vec![
+            make_lossy_test_track(
+                "/neural1/01.flac",
+                48000,
+                json!({"neural_vocoder_detected": true}),
+            ),
+            make_lossy_test_track(
+                "/neural1/02.flac",
+                48000,
+                json!({"neural_vocoder_detected": true}),
+            ),
+            make_lossy_test_track(
+                "/neural1/03.flac",
+                48000,
+                json!({"neural_vocoder_detected": true}),
+            ),
+            make_lossy_test_track(
+                "/neural1/04.flac",
+                48000,
+                json!({
+                    "sospecha_corte_opus_20k": true,
+                    "caida_opus_20k_db": 31.0,
+                    "brecha_modulacion_20k_db": 27.0,
+                    "mdct_lattice_snr": 4.5
+                }),
+            ),
+        ];
+        assert_eq!(apply_album_coherence(&mut tracks_opus), 0);
+        assert_eq!(tracks_opus[3]["veredicto"], "GENUINE LOSSLESS");
+        assert!(tracks_opus[3].get("album_coherence_note").is_none());
+        assert!(!tracks_opus[3]["problemas"].to_string().contains("neural"));
+        assert!(!tracks_opus[3]["evidencias_forenses"]
+            .to_string()
+            .contains("neural"));
+
+        // 3 neural vocoder + 1 low-ceiling track with mdct_lattice_snr = 4.5.
+        let mut tracks_snr = vec![
+            make_lossy_test_track(
+                "/neural2/01.flac",
+                44100,
+                json!({"neural_vocoder_detected": true}),
+            ),
+            make_lossy_test_track(
+                "/neural2/02.flac",
+                44100,
+                json!({"neural_vocoder_detected": true}),
+            ),
+            make_lossy_test_track(
+                "/neural2/03.flac",
+                44100,
+                json!({"neural_vocoder_detected": true}),
+            ),
+            make_lossy_test_track(
+                "/neural2/04.flac",
+                44100,
+                json!({
+                    "techo_hz": 14500.0,
+                    "techo_rel_nyquist": 14500.0 / 22050.0,
+                    "decaimiento_acustico_suave": true,
+                    "mdct_lattice_snr": 4.5
+                }),
+            ),
+        ];
+        assert_eq!(apply_album_coherence(&mut tracks_snr), 0);
+        assert_eq!(tracks_snr[3]["veredicto"], "PROBABLY LOSSLESS");
+        assert!(tracks_snr[3].get("album_coherence_note").is_none());
+        assert!(!tracks_snr[3]["problemas"].to_string().contains("neural"));
+        assert!(!tracks_snr[3]["evidencias_forenses"]
+            .to_string()
+            .contains("neural"));
+    }
+
+    #[test]
+    fn lossy_quorum_explicit_family_evidence_compatibility_and_20k_quorum() {
+        // Non-Opus explicit filterbank (PQMF-576 MP3) must NOT convict a 20 kHz Opus shelf-only track.
+        let mut mp3_vs_20k = vec![
+            make_lossy_test_track(
+                "/mp3_20k/01.flac",
+                48000,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "PQMF-576 (MP3)",
+                    "mdct_lattice_snr": 15.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/mp3_20k/02.flac",
+                48000,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "PQMF-576 (MP3)",
+                    "mdct_lattice_snr": 15.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/mp3_20k/03.flac",
+                48000,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "PQMF-576 (MP3)",
+                    "mdct_lattice_snr": 15.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/mp3_20k/04.flac",
+                48000,
+                json!({
+                    "sospecha_corte_opus_20k": true,
+                    "caida_opus_20k_db": 32.0,
+                    "brecha_modulacion_20k_db": 27.0
+                }),
+            ),
+        ];
+        assert_eq!(apply_album_coherence(&mut mp3_vs_20k), 0);
+
+        // 20 kHz lossy codec quorum (3x PROBABLE UPSCALE 20 kHz shelf) convicts compatible 20 kHz shelf track,
+        // but NOT an unrelated mdct_lattice_snr track without 20 kHz shelf.
+        let mut opus_quorum = vec![
+            make_lossy_test_track(
+                "/q20k/01.flac",
+                48000,
+                json!({
+                    "sospecha_corte_opus_20k": true,
+                    "caida_opus_20k_db": 32.0,
+                    "brecha_modulacion_20k_db": 28.0,
+                    "sospecha_joint_stereo": true,
+                    "caida_side_agudos_db": 14.0,
+                    "iqr_corte_hz": 900.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/q20k/02.flac",
+                48000,
+                json!({
+                    "sospecha_corte_opus_20k": true,
+                    "caida_opus_20k_db": 32.0,
+                    "brecha_modulacion_20k_db": 28.0,
+                    "sospecha_joint_stereo": true,
+                    "caida_side_agudos_db": 14.0,
+                    "iqr_corte_hz": 900.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/q20k/03.flac",
+                48000,
+                json!({
+                    "sospecha_corte_opus_20k": true,
+                    "caida_opus_20k_db": 32.0,
+                    "brecha_modulacion_20k_db": 28.0,
+                    "sospecha_joint_stereo": true,
+                    "caida_side_agudos_db": 14.0,
+                    "iqr_corte_hz": 900.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/q20k/04.flac",
+                48000,
+                json!({
+                    "sospecha_corte_opus_20k": true,
+                    "caida_opus_20k_db": 31.0,
+                    "brecha_modulacion_20k_db": 27.0
+                }),
+            ),
+        ];
+        assert_eq!(opus_quorum[0]["veredicto"], "SUSPICIOUS");
+        assert_eq!(opus_quorum[3]["veredicto"], "GENUINE LOSSLESS");
+        assert_eq!(apply_album_coherence(&mut opus_quorum), 1);
+        assert_eq!(opus_quorum[3]["veredicto"], "PROBABLE UPSCALE");
+        assert!(opus_quorum[3]["album_coherence_note"]
+            .as_str()
+            .unwrap()
+            .contains("20 kHz lossy codec"));
+        assert_eq!(apply_album_coherence(&mut opus_quorum), 0);
+
+        let mut q20k_vs_snr = vec![
+            opus_quorum[0].clone(),
+            opus_quorum[1].clone(),
+            opus_quorum[2].clone(),
+            make_lossy_test_track(
+                "/q20k/04_snr_only.flac",
+                48000,
+                json!({
+                    "techo_hz": 14500.0,
+                    "techo_rel_nyquist": 14500.0 / 24000.0,
+                    "decaimiento_acustico_suave": true,
+                    "mdct_lattice_snr": 4.5
+                }),
+            ),
+        ];
+        assert_eq!(apply_album_coherence(&mut q20k_vs_snr), 0);
+    }
+
+    #[test]
+    fn lossy_quorum_homogeneous_mdct_1024_order_invariance_idempotency_and_leave_one_out() {
+        let base_tracks = [
+            make_lossy_test_track(
+                "/mdct/01.flac",
+                44100,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "MDCT-1024 (Vorbis/AAC)",
+                    "mdct_lattice_snr": 14.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/mdct/02.flac",
+                44100,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "MDCT-1024 (Vorbis/AAC)",
+                    "mdct_lattice_snr": 14.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/mdct/03.flac",
+                44100,
+                json!({
+                    "mdct_lattice_detected": true,
+                    "mdct_lattice_family": "MDCT-1024 (Vorbis/AAC)",
+                    "mdct_lattice_snr": 14.0
+                }),
+            ),
+            make_lossy_test_track(
+                "/mdct/04_border.flac",
+                44100,
+                json!({
+                    "techo_hz": 14500.0,
+                    "techo_rel_nyquist": 14500.0 / 22050.0,
+                    "decaimiento_acustico_suave": true,
+                    "mdct_lattice_snr": 4.2
+                }),
+            ),
+        ];
+
+        let mut expected_note: Option<String> = None;
+        for perm in collect_permutations(base_tracks.len()) {
+            let mut batch: Vec<Value> = perm.iter().map(|&i| base_tracks[i].clone()).collect();
+            assert_eq!(apply_album_coherence(&mut batch), 1);
+            assert_eq!(
+                apply_album_coherence(&mut batch),
+                0,
+                "second pass must be idempotent"
+            );
+
+            let border = batch
+                .iter()
+                .find(|v| v["ruta"] == "/mdct/04_border.flac")
+                .unwrap();
+            assert_eq!(border["veredicto"], "PROBABLE UPSCALE");
+            assert_eq!(border["coherencia_album"], true);
+            let note = border["album_coherence_note"].as_str().unwrap().to_string();
+            assert!(note.contains("MDCT-1024 (Vorbis/AAC)"));
+            if let Some(ref prev) = expected_note {
+                assert_eq!(&note, prev);
+            } else {
+                expected_note = Some(note);
+            }
+        }
+
+        // Leave-one-out: if candidate itself were somehow in `lattice_tracks` (e.g. a malformed
+        // synthetic record with `PROBABLY LOSSLESS` + `neural_vocoder_detected`), excluding self
+        // drops quorum below 3 tracks, so it must NOT convict.
+        let mut self_quorum = vec![
+            base_tracks[0].clone(),
+            base_tracks[1].clone(),
+            {
+                let mut t = make_lossy_test_track(
+                    "/mdct/03_self.flac",
+                    44100,
+                    json!({
+                        "techo_hz": 14500.0,
+                        "techo_rel_nyquist": 14500.0 / 22050.0,
+                        "decaimiento_acustico_suave": true,
+                        "mdct_lattice_snr": 4.2,
+                        "neural_vocoder_detected": true
+                    }),
+                );
+                // Force synthetic PROBABLY LOSSLESS verdict to test leave-one-out isolation.
+                t["veredicto"] = json!("PROBABLY LOSSLESS");
+                t
+            },
+            make_lossy_test_track("/mdct/04_clean.flac", 44100, json!({})),
+        ];
+        assert_eq!(apply_album_coherence(&mut self_quorum), 0);
     }
 }

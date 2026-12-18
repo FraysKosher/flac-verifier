@@ -580,3 +580,184 @@ fn native_24bit_analog_floor_end_to_end_clean_and_adversarial_fixtures() {
         res_comb["esp"]
     );
 }
+
+#[test]
+fn stage01_support_gate_abstains_on_silent_hires_without_fabricating_fraud_or_hiding_bdi() {
+    let sr = 96000u32;
+    let dur_s = 2.0;
+    let n = (sr as f64 * dur_s).round() as usize;
+    let sr_f = sr as f64;
+    let mut rng = DeterministicRng::new(180201);
+
+    // 1. Quiet low-frequency 96 kHz / 24-bit passage (zero active frames in 4-11 kHz > -52 dBFS)
+    //    plus rising ultrasonic noise (>24 kHz) that previously tricked Engine 17.7 into
+    //    `es_transferencia_dsd = true` and `GENUINE LOSSLESS (1.0000)`.
+    let mut silent_us_hires = Vec::with_capacity(n * 2);
+    let mut h_l = [0.0_f64; 5];
+    let mut h_r = [0.0_f64; 5];
+    for i in 0..n {
+        let t = (i as f64) / sr_f;
+        let bass = 0.08 * (2.0 * PI * 180.0 * t).sin();
+        let mut nl = rng.next_normal();
+        let mut nr = rng.next_normal();
+        for k in 0..5 {
+            let next_l = nl - h_l[k];
+            h_l[k] = nl;
+            nl = next_l;
+            let next_r = nr - h_r[k];
+            h_r[k] = nr;
+            nr = next_r;
+        }
+        silent_us_hires.push((bass + nl * 0.00018).clamp(-0.95, 0.95));
+        silent_us_hires.push((bass * 0.96 + nr * 0.00018).clamp(-0.95, 0.95));
+    }
+    let bytes_low_sup = encode_flac_f64(&silent_us_hires, &FlacEncodeOptions::new(sr, 2, 24));
+    let res_low = analyze_flac_bytes(&bytes_low_sup, "low_support_96k.flac", SpectralMode::Full, None);
+    assert_eq!(res_low["esp"]["ultrasonic_support_state"], "insufficient_support");
+    assert!(res_low["esp"]["ultrasonic_valid_frames"].as_u64().unwrap() < 8);
+    assert_eq!(res_low["esp"]["es_transferencia_dsd"], false);
+    assert_eq!(res_low["esp"]["rolloff_analogico_genuino"], false);
+    assert_eq!(res_low["esp"]["muro_brickwall_nyquist"], false);
+    assert_eq!(res_low["veredicto"], "indeterminate");
+    assert_eq!(res_low["score"], 0.0);
+    assert!(
+        res_low["esp"]["finding_codes"].as_array().unwrap().is_empty(),
+        "insufficient support must not fabricate fraud finding codes: {}",
+        res_low["esp"]
+    );
+
+    // 2. Same low-support 96 kHz signal with independent 16-in-24 zero-padding MUST STILL
+    //    report the non-ultrasonic bit-depth finding (Stage 0.1 never excuses BDI fraud).
+    let q16_in_24: Vec<i32> = silent_us_hires
+        .iter()
+        .map(|&s| ((s * 32767.0).round() as i32) << 8)
+        .collect();
+    let bytes_bdi = common::encode_flac_i32(&q16_in_24, &FlacEncodeOptions::new(sr, 2, 24));
+    let res_bdi = analyze_flac_bytes(&bytes_bdi, "low_support_16in24_96k.flac", SpectralMode::Full, None);
+    assert_eq!(res_bdi["esp"]["ultrasonic_support_state"], "insufficient_support");
+    assert_ne!(res_bdi["veredicto"], "GENUINE LOSSLESS");
+    assert_ne!(res_bdi["veredicto"], "PROBABLY LOSSLESS");
+    assert!(
+        res_bdi["esp"]["finding_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "padded_16_in_24" || v == "empty_lsbs"),
+        "independent BDI proof must survive Stage 0.1: {}",
+        res_bdi["esp"]
+    );
+
+    // 3. Standard 44.1 kHz PCM always reports `not_evaluable` for ultrasonic support
+    //    and stays completely unaffected.
+    let cd = gen_clean_stereo_program(44100, 2.0, 180202);
+    let res_cd = analyze_flac_bytes(
+        &encode_flac_f64(&cd, &FlacEncodeOptions::new(44100, 2, 16)),
+        "std_44k.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(res_cd["esp"]["ultrasonic_support_state"], "not_evaluable");
+    assert_eq!(res_cd["veredicto"], "GENUINE LOSSLESS");
+}
+
+#[test]
+fn stage01_remediation_preserves_brickwall_when_only_diff_pairs_or_4_11k_band_lacking() {
+    let sr = 96000u32;
+    let n = sr as usize;
+    let sr_f = sr as f64;
+
+    // Synthesize a 96 kHz / 24-bit signal with strong passband energy in 11.5-21.6 kHz
+    // and sharp cutoff above 21.8 kHz, plus zero energy in 4-11 kHz (and optional 7 kHz pulses).
+    // Uses a deterministic sum of dense in-band sinusoids so no external FFT crate is needed.
+    let mut base_mono = vec![0.0_f64; n];
+    let mut rng = DeterministicRng::new(181021);
+    let mut freqs_hz: Vec<f64> = Vec::new();
+    let mut f = 200.0;
+    while f <= 3400.0 {
+        freqs_hz.push(f);
+        f += 160.0;
+    }
+    let mut f2 = 11600.0;
+    while f2 <= 21600.0 {
+        freqs_hz.push(f2);
+        f2 += 125.0;
+    }
+    let phases: Vec<f64> = (0..freqs_hz.len())
+        .map(|_| ((rng.next_u64() as f64) / (u64::MAX as f64)) * 2.0 * PI)
+        .collect();
+    for (i, slot) in base_mono.iter_mut().enumerate() {
+        let t = (i as f64) / sr_f;
+        let mut s = 0.0_f64;
+        for (&hz, &ph) in freqs_hz.iter().zip(phases.iter()) {
+            s += (2.0 * PI * hz * t + ph).sin();
+        }
+        *slot = s;
+    }
+    let rms = (base_mono.iter().map(|&v| v * v).sum::<f64>() / (n as f64)).sqrt();
+    for v in &mut base_mono {
+        *v = (*v * (0.09 / rms)).clamp(-0.95, 0.95);
+    }
+
+    let make_stereo_with_pulses = |centers: &[usize]| -> Vec<f64> {
+        let mut stereo = Vec::with_capacity(n * 2);
+        for (i, &b) in base_mono.iter().enumerate() {
+            let mut s = b;
+            for &pos in centers {
+                let dt = (i as f64 - pos as f64) / sr_f;
+                if dt.abs() < 0.0025 {
+                    s += 0.009 * (2.0 * PI * 7000.0 * dt).cos() * (-0.5 * (dt / 0.00028).powi(2)).exp();
+                }
+            }
+            let c = s.clamp(-0.95, 0.95);
+            stereo.push(c);
+            stereo.push(c);
+        }
+        stereo
+    };
+
+    // Case 1: 4-11 kHz notched (0 active frames in 4-11 kHz, 0 diff pairs), strong 11.6-21.6 kHz.
+    let res_gap = analyze_flac_bytes(
+        &encode_flac_f64(&make_stereo_with_pulses(&[]), &FlacEncodeOptions::new(sr, 2, 24)),
+        "remed_edge96k_gap.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(res_gap["esp"]["ultrasonic_support_state"], "valid");
+    assert_eq!(res_gap["esp"]["ultrasonic_diff_support_state"], "insufficient_support");
+    assert_eq!(res_gap["esp"]["ultrasonic_valid_frames"], 0);
+    assert_eq!(res_gap["esp"]["ultrasonic_diff_pairs"], 0);
+    assert!(res_gap["esp"]["ultrasonic_spectral_valid_frames"].as_u64().unwrap() >= 8);
+    assert_eq!(res_gap["esp"]["muro_brickwall_nyquist"], true);
+    assert_eq!(res_gap["veredicto"], "PROBABLE UPSCALE");
+
+    // Case 2: 7 isolated pulses -> 14 active 4-11 kHz frames, 7 diff pairs (< 8).
+    //         Must still retain PROBABLE UPSCALE + brickwall while diff_state stays insufficient_support.
+    let p7: Vec<usize> = (0..7).map(|i| 13056 + i * 5120).collect();
+    let res_p7 = analyze_flac_bytes(
+        &encode_flac_f64(&make_stereo_with_pulses(&p7), &FlacEncodeOptions::new(sr, 2, 24)),
+        "remed_p7_7pairs.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(res_p7["esp"]["ultrasonic_support_state"], "valid");
+    assert_eq!(res_p7["esp"]["ultrasonic_diff_support_state"], "insufficient_support");
+    assert_eq!(res_p7["esp"]["ultrasonic_diff_pairs"], 7);
+    assert_eq!(res_p7["esp"]["muro_brickwall_nyquist"], true);
+    assert_eq!(res_p7["veredicto"], "PROBABLE UPSCALE");
+
+    // Case 3: Move 7th pulse to merge runs -> 14 active 4-11 kHz frames, 8 diff pairs (>= 8).
+    //         Verdict and spectral codes must match Case 2 identically; only diff_state turns valid.
+    let mut p7_merge = p7[..6].to_vec();
+    p7_merge.push(p7[5] + 1024);
+    let res_merge = analyze_flac_bytes(
+        &encode_flac_f64(&make_stereo_with_pulses(&p7_merge), &FlacEncodeOptions::new(sr, 2, 24)),
+        "remed_p7_8pairs.flac",
+        SpectralMode::Full,
+        None,
+    );
+    assert_eq!(res_merge["esp"]["ultrasonic_support_state"], "valid");
+    assert_eq!(res_merge["esp"]["ultrasonic_diff_support_state"], "valid");
+    assert_eq!(res_merge["esp"]["ultrasonic_diff_pairs"], 8);
+    assert_eq!(res_merge["veredicto"], res_p7["veredicto"]);
+    assert_eq!(res_merge["esp"]["finding_codes"], res_p7["esp"]["finding_codes"]);
+}

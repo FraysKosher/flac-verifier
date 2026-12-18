@@ -6,9 +6,10 @@ members = [
     "crates/flac-verifier-wasm",
     "crates/flac-verifier-desktop",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
-version = "4.2.3"
+version = "4.3.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 authors = ["FLAC VERIFIER Contributors"]

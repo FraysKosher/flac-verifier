@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FLAC VERIFIER Contributors
-// Zero-dependency ES module wrapper around `flac_verifier_wasm.wasm` (Engine 17.6 SIMD128).
+// Zero-dependency ES module wrapper around `flac_verifier_wasm.wasm` (Engine 18.0 SIMD128).
 // Works in browsers, Web Workers, and Node.js with zero bundler required.
 
 const textEncoder = new TextEncoder();
@@ -13,7 +13,7 @@ const MODE_CODES = {
 };
 
 export const SIMD_UNSUPPORTED_MESSAGE =
-  'Your browser does not support WebAssembly SIMD128, which is required by FLAC Verifier Web (v4.2.3 · Engine 17.6). '
+  'Your browser does not support WebAssembly SIMD128, which is required by FLAC Verifier Web (v4.3.0 · Engine 18.0). '
   + 'Update to a modern Chrome, Edge, Firefox, or Safari release, or download the native Desktop app from GitHub Releases.';
 
 // Minimal valid WebAssembly module exercising a single `v128.const` SIMD128 opcode.
@@ -157,7 +157,7 @@ export async function loadFlacVerifierWasm(source) {
     },
 
     /**
-     * Runs full Engine 17.6 forensic analysis on one FLAC Uint8Array.
+     * Runs full Engine 18.0 forensic analysis on one FLAC Uint8Array.
      * Supports 16-bit, 24-bit, and 32-bit (RFC 9639) FLAC natively.
      */
     analyzeFlacBytes(flacBytes, filename = 'track.flac', { mode = 'full', seconds = 0 } = {}) {
@@ -173,7 +173,7 @@ export async function loadFlacVerifierWasm(source) {
     },
 
     /**
-     * Runs full Engine 17.6 forensic analysis AND computes the `[height, width]`
+     * Runs full Engine 18.0 forensic analysis AND computes the `[height, width]`
      * uint8 dBFS spectrogram grid in a single FLAC decode pass and single JS->WASM copy.
      */
     analyzeFlacAndSpectrogram(
@@ -242,7 +242,7 @@ export async function loadFlacVerifierWasm(source) {
     },
 
     /**
-     * Runs Engine 17.6 album coherence over an array of track result objects.
+     * Runs Engine 18.0 album coherence over an array of track result objects.
      * Returns `{ updated, results }`.
      */
     applyAlbumCoherence(tracks) {
@@ -254,7 +254,7 @@ export async function loadFlacVerifierWasm(source) {
     },
 
     /**
-     * Runs Engine 17.6 album coherence directly from a pre-serialized JSON array string.
+     * Runs Engine 18.0 album coherence directly from a pre-serialized JSON array string.
      * Returns `{ updated, results }`.
      */
     applyAlbumCoherenceJson(tracksJson) {

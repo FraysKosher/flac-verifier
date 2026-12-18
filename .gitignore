@@ -1,5 +1,6 @@
 # ─── Rust / Cargo / Tauri / WASM ─────────────────────────────────────────────
 /target/
+/fuzz/target/
 crates/*/target/
 crates/flac-verifier-desktop/gen/
 **/*.rs.bk

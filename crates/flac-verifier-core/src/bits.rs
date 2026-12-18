@@ -303,8 +303,18 @@ const GRID_MAX: usize = 1 << 23; // 8,388,608
 /// IEEE 754 round-half-to-even matching Python's built-in `round(val, ndigits)`.
 #[inline]
 pub fn round_half_even(val: f64, ndigits: u32) -> f64 {
+    if !val.is_finite() {
+        return val;
+    }
+    if ndigits > 308 {
+        return if val == 0.0 { 0.0 } else { val };
+    }
     let factor = 10.0_f64.powi(ndigits as i32);
-    let rounded = (val * factor).round_ties_even() / factor;
+    let scaled = val * factor;
+    if !scaled.is_finite() {
+        return val;
+    }
+    let rounded = scaled.round_ties_even() / factor;
     if rounded == 0.0 {
         0.0
     } else {
@@ -1872,13 +1882,26 @@ pub fn classify_from_clip_stats(
 
 // ─── DYNAMIC RANGE ACCUMULATOR ───────────────────────────────────────────────
 
+const DR_EXACT_BLOCK_CAP: usize = 4096;
+const DR_HIST_BINS: usize = 12_001;
+const DR_HIST_MIN_DB: f64 = -120.0;
+
+#[derive(Clone, Copy, Default)]
+struct DrHistBin {
+    count: u32,
+    sum_rms: f64,
+}
+
 pub struct DrAccumulator {
     dr_block: usize,
     channels: usize,
     scale: f64,
     current_sum_sq: f64,
     current_count: usize,
+    total_blocks: u64,
+    valid_blocks: u64,
     block_sum_sqs: Vec<f64>,
+    hist: Option<Vec<DrHistBin>>,
     dr_peak: f64,
 }
 
@@ -1891,9 +1914,71 @@ impl DrAccumulator {
             scale,
             current_sum_sq: 0.0,
             current_count: 0,
+            total_blocks: 0,
+            valid_blocks: 0,
             block_sum_sqs: Vec::new(),
+            hist: None,
             dr_peak: 0.0,
         }
+    }
+
+    #[inline]
+    fn hist_bin_index(rms: f64) -> usize {
+        let db = 20.0 * rms.log10();
+        let scaled = ((db - DR_HIST_MIN_DB) * 100.0).floor();
+        if scaled <= 0.0 {
+            0
+        } else if scaled >= (DR_HIST_BINS - 1) as f64 {
+            DR_HIST_BINS - 1
+        } else {
+            scaled as usize
+        }
+    }
+
+    #[inline]
+    fn insert_hist_rms(hist: &mut [DrHistBin], valid_blocks: &mut u64, rms: f64) {
+        if rms > 1e-6 {
+            let idx = Self::hist_bin_index(rms);
+            let bin = &mut hist[idx];
+            if bin.count < u32::MAX {
+                bin.count += 1;
+                bin.sum_rms += rms;
+                *valid_blocks += 1;
+            }
+        }
+    }
+
+    fn push_completed_dr_block(&mut self) {
+        let sum_sq = self.current_sum_sq;
+        self.current_sum_sq = 0.0;
+        self.current_count = 0;
+        self.total_blocks += 1;
+
+        let inv_block = 1.0 / (self.dr_block as f64);
+        if let Some(ref mut hist) = self.hist {
+            let rms = (sum_sq * inv_block).sqrt();
+            Self::insert_hist_rms(hist, &mut self.valid_blocks, rms);
+            return;
+        }
+
+        if self.block_sum_sqs.len() < DR_EXACT_BLOCK_CAP {
+            self.block_sum_sqs.push(sum_sq);
+            return;
+        }
+
+        // Spill the exact block buffer into a fixed 0.01 dB histogram over [-120.0, 0.0] dBFS
+        // so memory stays strictly O(1) beyond DR_EXACT_BLOCK_CAP (~3.41 hours).
+        let mut hist = vec![DrHistBin::default(); DR_HIST_BINS];
+        let mut valid_blocks = 0u64;
+        for &s in &self.block_sum_sqs {
+            let rms = (s * inv_block).sqrt();
+            Self::insert_hist_rms(&mut hist, &mut valid_blocks, rms);
+        }
+        self.block_sum_sqs = Vec::new();
+        let rms = (sum_sq * inv_block).sqrt();
+        Self::insert_hist_rms(&mut hist, &mut valid_blocks, rms);
+        self.valid_blocks = valid_blocks;
+        self.hist = Some(hist);
     }
 
     pub fn add_interleaved_i32(&mut self, samples: &[i32]) {
@@ -1929,9 +2014,7 @@ impl DrAccumulator {
                     self.current_count += take;
                     pos += take;
                     if self.current_count == dr_block {
-                        self.block_sum_sqs.push(self.current_sum_sq);
-                        self.current_sum_sq = 0.0;
-                        self.current_count = 0;
+                        self.push_completed_dr_block();
                     }
                 }
                 let blk_peak = (max_abs_sum as f64) * half_scale;
@@ -1959,9 +2042,7 @@ impl DrAccumulator {
                     self.current_count += take;
                     pos += take;
                     if self.current_count == dr_block {
-                        self.block_sum_sqs.push(self.current_sum_sq);
-                        self.current_sum_sq = 0.0;
-                        self.current_count = 0;
+                        self.push_completed_dr_block();
                     }
                 }
                 let blk_peak = (max_abs_s as f64) * scale;
@@ -1992,9 +2073,7 @@ impl DrAccumulator {
                     self.current_count += take;
                     pos += take;
                     if self.current_count == dr_block {
-                        self.block_sum_sqs.push(self.current_sum_sq);
-                        self.current_sum_sq = 0.0;
-                        self.current_count = 0;
+                        self.push_completed_dr_block();
                     }
                 }
             }
@@ -2028,9 +2107,7 @@ impl DrAccumulator {
                     self.current_count += take;
                     pos += take;
                     if self.current_count == dr_block {
-                        self.block_sum_sqs.push(self.current_sum_sq);
-                        self.current_sum_sq = 0.0;
-                        self.current_count = 0;
+                        self.push_completed_dr_block();
                     }
                 }
                 let blk_peak = max_abs_sum * half_scale;
@@ -2054,9 +2131,7 @@ impl DrAccumulator {
                     self.current_count += take;
                     pos += take;
                     if self.current_count == dr_block {
-                        self.block_sum_sqs.push(self.current_sum_sq);
-                        self.current_sum_sq = 0.0;
-                        self.current_count = 0;
+                        self.push_completed_dr_block();
                     }
                 }
                 let blk_peak = max_abs_s * scale;
@@ -2100,20 +2175,47 @@ impl DrAccumulator {
                     self.current_count += take;
                     pos += take;
                     if self.current_count == dr_block {
-                        self.block_sum_sqs.push(self.current_sum_sq);
-                        self.current_sum_sq = 0.0;
-                        self.current_count = 0;
+                        self.push_completed_dr_block();
                     }
                 }
             }
         }
     }
 
-    pub fn finalize(&self) -> Option<f64> {
-        let n_blocks = self.block_sum_sqs.len();
-        if n_blocks < 2 || self.dr_peak <= 0.0 || self.dr_block == 0 {
+    fn finalize_unrounded(&self) -> Option<f64> {
+        if self.total_blocks < 2 || self.dr_peak <= 0.0 || self.dr_block == 0 {
             return None;
         }
+        if let Some(ref hist) = self.hist {
+            if self.valid_blocks == 0 {
+                return None;
+            }
+            let k = (self.valid_blocks / 5).max(1);
+            let mut taken = 0u64;
+            let mut sum_top_rms = 0.0_f64;
+            for bin in hist.iter().rev() {
+                if bin.count == 0 {
+                    continue;
+                }
+                let cnt = bin.count as u64;
+                let take = (k - taken).min(cnt);
+                if take == cnt {
+                    sum_top_rms += bin.sum_rms;
+                } else {
+                    sum_top_rms += (take as f64) * (bin.sum_rms / (cnt as f64));
+                }
+                taken += take;
+                if taken == k {
+                    break;
+                }
+            }
+            if taken == 0 {
+                return None;
+            }
+            let rms_top = sum_top_rms / (taken as f64);
+            return Some(20.0 * (self.dr_peak / (rms_top + 1e-30)).log10());
+        }
+
         let inv_block = 1.0 / (self.dr_block as f64);
         let mut valid: Vec<f64> = self
             .block_sum_sqs
@@ -2127,8 +2229,11 @@ impl DrAccumulator {
         let k = (valid.len() / 5).max(1);
         valid.sort_by(|a, b| b.total_cmp(a));
         let rms_top = valid[..k].iter().sum::<f64>() / (k as f64);
-        let dr = 20.0 * (self.dr_peak / (rms_top + 1e-30)).log10();
-        Some(round_half_even(dr, 1))
+        Some(20.0 * (self.dr_peak / (rms_top + 1e-30)).log10())
+    }
+
+    pub fn finalize(&self) -> Option<f64> {
+        self.finalize_unrounded().map(|dr| round_half_even(dr, 1))
     }
 }
 
@@ -3567,7 +3672,7 @@ impl ForensicBitsAccumulator {
                 self.samples_active,
             );
             let windows = [&r_low, &r_reb1, &r_reb2, &r_glob];
-            comb = windows.iter().any(|r| r.is_comb);
+            let raw_comb = windows.iter().any(|r| r.is_comb);
 
             let rep = windows
                 .iter()
@@ -3584,7 +3689,21 @@ impl ForensicBitsAccumulator {
                 rep.inner_ratio
             };
 
-            if comb {
+            // Native 17-19 bit integer grids (24-bit shifts of 7, 6, 5; or 32-bit shifts of 15, 14, 13)
+            // exhibit an exact power-of-2 lattice spacing (128, 64, 32) with populated inner LSB8 bins.
+            // Exempt only these exact power-of-2 grids from scaled-comb classification.
+            let eff_tz = if self.bits == 32 {
+                zeros.saturating_sub(8)
+            } else {
+                zeros
+            };
+            let is_native_bit_grid = value_or != 0 && (5..=7).contains(&eff_tz) && {
+                let exact_step = (1u64 << eff_tz) as f64;
+                (rep.p10 - exact_step).abs() <= 1.0 && rep.inner_ratio >= 0.05
+            };
+            comb = raw_comb && !is_native_bit_grid;
+
+            if comb || is_native_bit_grid {
                 step_grid = rep.p10;
             } else {
                 step_grid = if r_glob.evaluated { r_glob.p10 } else { rep.p10 };
@@ -4079,5 +4198,276 @@ mod tests {
                 assert_eq!(r_pln.lsbs, r_int.lsbs);
             }
         }
+    }
+
+    #[test]
+    fn forensic_bits_distinguishes_native_17_to_19_bit_grids_from_fractional_gain_combs() {
+        // 1. Native integer bit grids 16..=20 in 24-bit container:
+        //    - b = 16: zero-padded 16-in-24 (padded = true, comb = false)
+        //    - b = 17..=19: exact 2^(24-b) integer grids (eff_tz in 5..=7, comb = false, dither = false)
+        //    - b = 20: 2^4 = 16 grid (comb = false)
+        for b in 16..=20u32 {
+            let mut acc = ForensicBitsAccumulator::new(24, 48_000, 1);
+            let samples: Vec<i32> = (1..=8192).map(|v| v << (24 - b)).collect();
+            acc.add_interleaved_i32(&samples);
+            let r = acc.finalize();
+            assert_eq!(r.is_padded_16_in_24, Some(b == 16), "b={b}: {r:?}");
+            assert_eq!(r.is_24bit_scaled_comb, Some(false), "b={b}: {r:?}");
+            assert_eq!(r.is_16bit_dither_in_24, Some(false), "b={b}: {r:?}");
+            assert_eq!(r.trailing_zeros_lsb, Some(24 - b), "b={b}: {r:?}");
+            if (17..=19).contains(&b) {
+                let expected_step = (1u64 << (24 - b)) as f64;
+                assert_eq!(r.median_lattice_step, Some(expected_step), "b={b}: {r:?}");
+            }
+        }
+
+        // 2. Native 17..=19-bit grids shifted into 32-bit container (q = k * 2^(32-b))
+        for b in 17..=19u32 {
+            let mut acc = ForensicBitsAccumulator::new(32, 48_000, 1);
+            let samples: Vec<i32> = (1..=8192).map(|v| v << (32 - b)).collect();
+            acc.add_interleaved_i32(&samples);
+            let r = acc.finalize();
+            assert_eq!(r.is_padded_16_in_24, Some(false), "32-bit b={b}: {r:?}");
+            assert_eq!(r.is_24bit_scaled_comb, Some(false), "32-bit b={b}: {r:?}");
+            assert_eq!(r.is_16bit_dither_in_24, Some(false), "32-bit b={b}: {r:?}");
+            assert_eq!(r.trailing_zeros_lsb, Some(32 - b), "32-bit b={b}: {r:?}");
+        }
+
+        // Deterministic 16-bit stereo source (2 s at 48 kHz) for gain-comb and micro-dither checks
+        let n_frames = 48_000 * 2;
+        let mut q16 = Vec::with_capacity(n_frames * 2);
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        for i in 0..n_frames {
+            let t = (i as f64) / 48_000.0;
+            let env = 0.05 + 0.85 * (0.5 - 0.5 * (2.0 * std::f64::consts::PI * 0.4 * t).cos());
+            for ch in 0..2 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let noise = ((state as i32) as f64) / 2_147_483_648.0;
+                let freq = if ch == 0 { 440.0 } else { 660.0 };
+                let s = (env * (0.65 * (2.0 * std::f64::consts::PI * freq * t).sin() + 0.25 * noise))
+                    .clamp(-0.98, 0.98);
+                q16.push((s * 32767.0).round() as i32);
+            }
+        }
+
+        // 3. Fractional gain combs (-0.5 dB and 0.73) on 16-bit audio in 24-bit container
+        let gain_minus_0_5_db = 10.0_f64.powf(-0.5 / 20.0);
+        for (label, gain) in [("-0.5 dB", gain_minus_0_5_db), ("0.73", 0.73_f64)] {
+            let scaled_24: Vec<i32> = q16
+                .iter()
+                .map(|&s| {
+                    (((s as f64) * 256.0 * gain).round() as i32).clamp(-8_388_608, 8_388_607)
+                })
+                .collect();
+            let mut acc = ForensicBitsAccumulator::new(24, 48_000, 2);
+            acc.add_interleaved_i32(&scaled_24);
+            let r = acc.finalize();
+            assert_eq!(r.is_padded_16_in_24, Some(false), "gain {label}: {r:?}");
+            assert_eq!(r.is_24bit_scaled_comb, Some(true), "gain {label}: {r:?}");
+            assert_eq!(r.trailing_zeros_lsb, Some(0), "gain {label}: {r:?}");
+        }
+
+        // 4. 16-bit + +/-1 LSB boundary micro-dither in 24-bit container
+        let mut dith_rng = 0xDEAD_BEEF_CAFE_BABEu64;
+        let dithered_24: Vec<i32> = q16
+            .iter()
+            .map(|&s| {
+                dith_rng ^= dith_rng << 13;
+                dith_rng ^= dith_rng >> 7;
+                dith_rng ^= dith_rng << 17;
+                let jitter = (dith_rng % 3) as i32 - 1;
+                (s << 8).saturating_add(jitter).clamp(-8_388_608, 8_388_607)
+            })
+            .collect();
+        let mut acc_dith = ForensicBitsAccumulator::new(24, 48_000, 2);
+        acc_dith.add_interleaved_i32(&dithered_24);
+        let r_dith = acc_dith.finalize();
+        assert_eq!(r_dith.is_padded_16_in_24, Some(false), "{r_dith:?}");
+        assert_eq!(r_dith.is_16bit_dither_in_24, Some(true), "{r_dith:?}");
+        assert_eq!(r_dith.is_24bit_scaled_comb, Some(false), "{r_dith:?}");
+        assert_eq!(r_dith.trailing_zeros_lsb, Some(0), "{r_dith:?}");
+    }
+
+    fn exact_reference_dr_unrounded(
+        sample_rate: u32,
+        channels: usize,
+        bits: u32,
+        interleaved: &[i32],
+    ) -> Option<f64> {
+        let dr_block = (sample_rate as usize) * 3;
+        if dr_block == 0 || channels == 0 {
+            return None;
+        }
+        let scale = 1.0 / ((1u64 << bits.saturating_sub(1)) as f64);
+        let inv_ch = scale / (channels as f64);
+        let n_frames = interleaved.len() / channels;
+        let mut block_sum_sqs = Vec::new();
+        let mut cur_sum = 0.0_f64;
+        let mut cur_cnt = 0usize;
+        let mut peak = 0.0_f64;
+        for f in 0..n_frames {
+            let sum: i64 = interleaved[f * channels..(f + 1) * channels]
+                .iter()
+                .map(|&v| v as i64)
+                .sum();
+            let m = (sum as f64) * inv_ch;
+            peak = peak.max(m.abs());
+            cur_sum += m * m;
+            cur_cnt += 1;
+            if cur_cnt == dr_block {
+                block_sum_sqs.push(cur_sum);
+                cur_sum = 0.0;
+                cur_cnt = 0;
+            }
+        }
+        if block_sum_sqs.len() < 2 || peak <= 0.0 {
+            return None;
+        }
+        let inv_block = 1.0 / (dr_block as f64);
+        let mut valid: Vec<f64> = block_sum_sqs
+            .into_iter()
+            .map(|s| (s * inv_block).sqrt())
+            .filter(|&r| r > 1e-6)
+            .collect();
+        if valid.is_empty() {
+            return None;
+        }
+        let k = (valid.len() / 5).max(1);
+        valid.sort_by(|a, b| b.total_cmp(a));
+        let rms_top = valid[..k].iter().sum::<f64>() / (k as f64);
+        Some(20.0 * (peak / (rms_top + 1e-30)).log10())
+    }
+
+    #[test]
+    fn dr_exact_mode_matches_reference_bit_for_bit_and_handles_edge_cases() {
+        // 1. Single block (< 2 blocks) -> None
+        let mut acc_one = DrAccumulator::new(10, 2, 16);
+        acc_one.add_interleaved_i32(&vec![10_000i32; 30 * 2]);
+        assert_eq!(acc_one.finalize(), None);
+
+        // 2. Antiphase stereo (L == -R) cancels mono sum -> None
+        let mut acc_anti = DrAccumulator::new(10, 2, 16);
+        let mut anti = Vec::with_capacity(60 * 2);
+        for i in 0..60 {
+            let v = if i % 2 == 0 { 8000 } else { -8000 };
+            anti.push(v);
+            anti.push(-v);
+        }
+        acc_anti.add_interleaved_i32(&anti);
+        assert_eq!(acc_anti.finalize(), None);
+
+        // 3. Blocks with rms <= 1e-6 are skipped while active blocks still score identically
+        let mut pcm_skip = Vec::with_capacity(120 * 2);
+        for blk in 0..4usize {
+            let amp = match blk {
+                0 | 1 => 0, // rms = 0 <= 1e-6
+                2 => 12_000,
+                _ => 3_000,
+            };
+            for i in 0..30 {
+                let s = if i % 2 == 0 { amp } else { -amp };
+                pcm_skip.push(s);
+                pcm_skip.push(s);
+            }
+        }
+        let mut acc_skip = DrAccumulator::new(10, 2, 16);
+        acc_skip.add_interleaved_i32(&pcm_skip);
+        let expected_skip = exact_reference_dr_unrounded(10, 2, 16, &pcm_skip)
+            .map(|d| round_half_even(d, 1));
+        assert_eq!(acc_skip.finalize(), expected_skip);
+        assert!(acc_skip.finalize().is_some());
+
+        // 4. Exact DR_EXACT_BLOCK_CAP (4096) blocks stays in exact mode with bit-for-bit parity
+        let dr_block = 30usize; // sample_rate = 10 -> 30 frames/block
+        let n_blocks = DR_EXACT_BLOCK_CAP;
+        let mut pcm_cap = Vec::with_capacity(n_blocks * dr_block * 2);
+        let mut left = Vec::with_capacity(n_blocks * dr_block);
+        let mut right = Vec::with_capacity(n_blocks * dr_block);
+        for blk in 0..n_blocks {
+            let amp = (500 + ((blk * 97) % 25_000)) as i32;
+            for i in 0..dr_block {
+                let l = if i % 2 == 0 { amp } else { -amp };
+                let r = if i % 2 == 0 { amp - 50 } else { -(amp - 50) };
+                pcm_cap.push(l);
+                pcm_cap.push(r);
+                left.push(l);
+                right.push(r);
+            }
+        }
+        let mut acc_int = DrAccumulator::new(10, 2, 16);
+        acc_int.add_interleaved_i32(&pcm_cap);
+        let mut acc_pln = DrAccumulator::new(10, 2, 16);
+        acc_pln.update_planar(&[&left, &right], n_blocks * dr_block);
+
+        assert!(acc_int.hist.is_none(), "must remain in exact mode at 4096 blocks");
+        assert_eq!(acc_int.block_sum_sqs.len(), DR_EXACT_BLOCK_CAP);
+        assert_eq!(acc_int.total_blocks, DR_EXACT_BLOCK_CAP as u64);
+
+        let ref_unrounded = exact_reference_dr_unrounded(10, 2, 16, &pcm_cap).unwrap();
+        let ref_rounded = round_half_even(ref_unrounded, 1);
+        assert_eq!(acc_int.finalize().unwrap().to_bits(), ref_rounded.to_bits());
+        assert_eq!(acc_pln.finalize().unwrap().to_bits(), ref_rounded.to_bits());
+    }
+
+    #[test]
+    fn dr_bounded_memory_histogram_spill_preserves_accuracy_and_o1_bounds() {
+        let dr_block = 30usize; // sample_rate = 10 -> 30 frames/block
+        let n_blocks = 5000usize; // > DR_EXACT_BLOCK_CAP (4096)
+        let mut pcm = Vec::with_capacity(n_blocks * dr_block * 2);
+        let mut left = Vec::with_capacity(n_blocks * dr_block);
+        let mut right = Vec::with_capacity(n_blocks * dr_block);
+
+        for blk in 0..n_blocks {
+            // Include quiet below-floor blocks (amp = 0) and wide dynamic range levels
+            let amp = if blk % 25 == 0 {
+                0
+            } else {
+                let phase = ((blk * 73) % 1000) as f64 / 1000.0;
+                (80.0 + 28_000.0 * phase * phase).round() as i32
+            };
+            for i in 0..dr_block {
+                let l = if i % 2 == 0 { amp } else { -amp };
+                let r = if i % 2 == 0 { (amp * 3) / 4 } else { -(amp * 3) / 4 };
+                pcm.push(l);
+                pcm.push(r);
+                left.push(l);
+                right.push(r);
+            }
+        }
+
+        let mut acc_int = DrAccumulator::new(10, 2, 16);
+        acc_int.add_interleaved_i32(&pcm);
+        let mut acc_pln = DrAccumulator::new(10, 2, 16);
+        acc_pln.update_planar(&[&left, &right], n_blocks * dr_block);
+
+        // Verify strict O(1) memory bounds after spill
+        assert_eq!(acc_int.total_blocks, n_blocks as u64);
+        assert!(acc_int.block_sum_sqs.is_empty());
+        assert_eq!(acc_int.block_sum_sqs.capacity(), 0);
+        assert_eq!(acc_int.hist.as_ref().map(Vec::len), Some(DR_HIST_BINS));
+        assert_eq!(acc_pln.block_sum_sqs.capacity(), 0);
+        assert_eq!(acc_pln.hist.as_ref().map(Vec::len), Some(DR_HIST_BINS));
+
+        // Interleaved and planar must agree identically in histogram mode
+        assert_eq!(acc_int.finalize(), acc_pln.finalize());
+
+        // Histogram DR must match the exact Vec<f64> reference within <= 0.02 dB
+        let exact_raw = exact_reference_dr_unrounded(10, 2, 16, &pcm).unwrap();
+        let hist_raw = acc_int.finalize_unrounded().unwrap();
+        let diff = (hist_raw - exact_raw).abs();
+        assert!(
+            diff <= 0.02,
+            "histogram DR drifted from exact reference: hist={hist_raw}, exact={exact_raw}, diff={diff}"
+        );
+
+        // All-below-floor stream > 4096 blocks must also stay bounded and return None
+        let mut acc_sil = DrAccumulator::new(10, 2, 16);
+        acc_sil.add_interleaved_i32(&vec![0i32; 4500 * dr_block * 2]);
+        assert_eq!(acc_sil.block_sum_sqs.capacity(), 0);
+        assert_eq!(acc_sil.hist.as_ref().map(Vec::len), Some(DR_HIST_BINS));
+        assert_eq!(acc_sil.valid_blocks, 0);
+        assert_eq!(acc_sil.finalize(), None);
     }
 }

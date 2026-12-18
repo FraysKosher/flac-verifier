@@ -256,7 +256,7 @@ fn library_db_all_12_counters_review_persistence_csv_formula_escaping_and_concur
     db.upsert_album_results(
         &album_dir.to_string_lossy(),
         &upgraded,
-        "17.6",
+        "18.0",
         Some(root_id),
         Some("abcdef0123456789"),
         true,
@@ -1014,7 +1014,7 @@ fn desktop_coherence_respects_authoritative_finding_codes_indeterminate_counts_a
                     "esp": {"error": "Digital silence"}
                 }),
             ],
-            "17.6",
+            "18.0",
             None,
             None,
             true,
@@ -1053,7 +1053,7 @@ fn recent_quick_drops_remove_and_clear_preserve_disk_files_and_indexed_library()
             "md5": {"estado": "match"},
             "esp": {"techo_hz": 22050.0, "finding_codes": []}
         })],
-        "17.6",
+        "18.0",
         None,
         None,
         true,
@@ -1067,7 +1067,7 @@ fn recent_quick_drops_remove_and_clear_preserve_disk_files_and_indexed_library()
             Some("IndexedAlbum"),
             1,
             0,
-            "17.6",
+            "18.0",
             &json!({"album_count": 1}),
         )
         .unwrap();
@@ -1077,7 +1077,7 @@ fn recent_quick_drops_remove_and_clear_preserve_disk_files_and_indexed_library()
             Some("01 - Track.flac"),
             1,
             0,
-            "17.6",
+            "18.0",
             &json!({"album_count": 1}),
         )
         .unwrap();
@@ -1087,7 +1087,7 @@ fn recent_quick_drops_remove_and_clear_preserve_disk_files_and_indexed_library()
             Some("AnotherDrop"),
             5,
             2,
-            "17.6",
+            "18.0",
             &json!({"album_count": 1}),
         )
         .unwrap();
@@ -1148,7 +1148,7 @@ fn batch_set_tracks_reviewed_updates_multiple_albums_atomically_and_preserves_no
                 mk_track(&alb1_dir, "02 - WarnA.flac", "SUSPICIOUS"),
                 mk_track(&alb1_dir, "03 - OkA.flac", "GENUINE LOSSLESS"),
             ],
-            "17.6",
+            "17.7",
             None,
             None,
             true,
@@ -1162,7 +1162,7 @@ fn batch_set_tracks_reviewed_updates_multiple_albums_atomically_and_preserves_no
                 mk_track(&alb2_dir, "01 - BadB.flac", "PROBABLE UPSCALE"),
                 mk_track(&alb2_dir, "02 - OkB.flac", "GENUINE LOSSLESS"),
             ],
-            "17.6",
+            "17.7",
             None,
             None,
             true,

@@ -1,0 +1,50 @@
+[workspace]
+
+[package]
+name = "flac-verifier-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+flac-verifier-core = { path = "../crates/flac-verifier-core" }
+
+[[bin]]
+name = "fuzz_flac_io"
+path = "fuzz_targets/fuzz_flac_io.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bits"
+path = "fuzz_targets/fuzz_bits.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hires"
+path = "fuzz_targets/fuzz_hires.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_fft"
+path = "fuzz_targets/fuzz_fft.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_diagnostic_pdf"
+path = "fuzz_targets/fuzz_diagnostic_pdf.rs"
+test = false
+doc = false
+bench = false

@@ -594,7 +594,7 @@ test('Live EN -> ES -> EN switch re-renders active UI, inspector, and report mod
     }
     postMessage(msg) {
       if (msg.type === 'init') {
-        queueMicrotask(() => this.onmessage?.({ data: { type: 'ready', engineVersion: '17.6' } }));
+        queueMicrotask(() => this.onmessage?.({ data: { type: 'ready', engineVersion: '18.0' } }));
         return;
       }
       if (msg.type === 'call') {

@@ -16,11 +16,30 @@ use serde_json::{json, Map, Value};
 
 use crate::bits::{round_half_even, FRAMES_BY_BLOCK};
 use crate::fft::{cached_rfft_plan, Complex32};
-use crate::hires::{analyze_quiet_24bit_floor, assess_hires_authenticity};
+use crate::hires::{
+    analyze_quiet_24bit_floor_channels, assess_hires_authenticity, HiresAssessment,
+    UltrasonicSupportReport, UltrasonicSupportState,
+};
+#[cfg(feature = "lab-telemetry")]
+use crate::hires::{
+    assess_hires_authenticity_with_lab, opt_finite, HiresLabTelemetry, STAGE01_MIN_DIFF_PAIRS,
+    STAGE01_MIN_VALID_FRAMES,
+};
 use crate::lattice::{probe_hires_lapped_codec_lattice, probe_lapped_codec_lattice};
+#[cfg(feature = "lab-telemetry")]
+use crate::lattice::{
+    probe_hires_lapped_codec_lattice_with_lab, probe_lapped_codec_lattice_with_lab,
+    LatticeLabTelemetry,
+};
 use crate::pillars::{
     compute_preecho_and_mgd, probe_neural_vocoder_from_chosen, probe_sbr_qmf_from_chosen,
     probe_spectral_folding_from_chosen,
+};
+#[cfg(feature = "lab-telemetry")]
+use crate::pillars::{
+    probe_neural_vocoder_from_chosen_with_lab, probe_sbr_qmf_from_chosen_with_lab,
+    probe_spectral_folding_from_chosen_with_lab, FoldingLabTelemetry, SbrLabTelemetry,
+    VocoderLabTelemetry,
 };
 
 pub const ACTIVE_RMS_THRESHOLD_DB: f64 = -65.0;
@@ -82,7 +101,7 @@ impl CutoffAssessment {
         let Some(fc) = cutoff_hz else {
             return Self::none();
         };
-        if fc <= 0.0 || nyquist <= 0.0 {
+        if !fc.is_finite() || !nyquist.is_finite() || fc <= 0.0 || nyquist <= 0.0 {
             return Self::none();
         }
         let distance = fc / nyquist;
@@ -122,6 +141,31 @@ impl CutoffAssessment {
 }
 
 // ─── MATH & NUMPY-COMPATIBLE STATISTICS HELPERS ──────────────────────────────
+
+/// Physical domain contract for a linear power spectral bin (`f64`):
+/// finite and non-negative (`0.0` is legitimate zero power; negative or non-finite is invalid).
+#[inline]
+pub(crate) fn is_valid_power_f64(p: f64) -> bool {
+    p.is_finite() && p >= 0.0
+}
+
+/// Physical domain contract for a linear power spectral bin (`f32`).
+#[inline]
+pub(crate) fn is_valid_power_f32(p: f32) -> bool {
+    p.is_finite() && p >= 0.0
+}
+
+#[inline]
+fn is_valid_power_slice_f64(values: &[f64]) -> bool {
+    values.iter().all(|&p| is_valid_power_f64(p))
+}
+
+#[inline]
+pub(crate) fn is_valid_freq_grid(freqs: &[f64]) -> bool {
+    freqs.len() >= 2
+        && freqs.iter().all(|&f| f.is_finite() && f >= 0.0)
+        && freqs.windows(2).all(|w| w[1] > w[0])
+}
 
 #[inline]
 fn mean_safe(values: &[f64]) -> f64 {
@@ -168,6 +212,9 @@ pub(crate) fn percentile_in_place(values: &mut [f64], p: f64) -> f64 {
     let n = values.len();
     if n == 0 {
         return 0.0;
+    }
+    if !p.is_finite() || values.iter().any(|v| !v.is_finite()) {
+        return f64::NAN;
     }
     if n == 1 {
         return values[0];
@@ -238,6 +285,37 @@ fn pearson_corrcoef(a: &[f64], b: &[f64]) -> f64 {
     }
 }
 
+#[cfg(feature = "lab-telemetry")]
+fn pearson_corrcoef_opt(a: &[f64], b: &[f64]) -> Option<f64> {
+    let n = a.len().min(b.len());
+    if n < 2 {
+        return None;
+    }
+    let nf = n as f64;
+    let ma = a[..n].iter().sum::<f64>() / nf;
+    let mb = b[..n].iter().sum::<f64>() / nf;
+    let mut cov = 0.0_f64;
+    let mut va = 0.0_f64;
+    let mut vb = 0.0_f64;
+    for i in 0..n {
+        let da = a[i] - ma;
+        let db = b[i] - mb;
+        cov += da * db;
+        va += da * da;
+        vb += db * db;
+    }
+    let denom = (va * vb).sqrt();
+    if denom <= 0.0 || !denom.is_finite() {
+        return None;
+    }
+    let r = cov / denom;
+    if r.is_finite() {
+        Some(r)
+    } else {
+        None
+    }
+}
+
 /// Contiguous slice `[start..end)` on a sorted frequency vector matching `_freq_slice`.
 pub fn freq_slice(freqs: &[f64], lo: f64, hi: Option<f64>, hi_inclusive: bool) -> (usize, usize) {
     let i0 = freqs.partition_point(|&f| f < lo);
@@ -292,23 +370,45 @@ pub fn periodic_hann_f32(nperseg: usize) -> Vec<f32> {
 
 /// Mean bin power of unit-variance white noise through the normalized float32 STFT.
 pub fn white_noise_gain(nperseg: usize, window: &[f32]) -> f64 {
-    if nperseg == 0 {
-        return 1.0;
+    if nperseg == 0 || window.len() != nperseg {
+        return f64::NAN;
+    }
+    if !window.iter().all(|w| w.is_finite()) {
+        return f64::NAN;
     }
     let sum_w: f64 = window.iter().map(|&w| w as f64).sum();
-    if sum_w <= 0.0 {
-        return 1.0;
+    if !sum_w.is_finite() || sum_w <= 0.0 {
+        return f64::NAN;
     }
     let sum_w2: f64 = window.iter().map(|&w| (w as f64) * (w as f64)).sum();
     let n = nperseg as f64;
-    n * sum_w2 / (2.0 * sum_w * sum_w * (n / 2.0 + 1.0))
+    let gain = n * sum_w2 / (2.0 * sum_w * sum_w * (n / 2.0 + 1.0));
+    if gain.is_finite() && gain > 0.0 {
+        gain
+    } else {
+        f64::NAN
+    }
 }
 
 pub fn spectrum_dbfs(power: &[f64], gain_noise: f64) -> Vec<f64> {
-    let gain = if gain_noise > 0.0 { gain_noise } else { 1.0 };
+    if !gain_noise.is_finite() || gain_noise <= 0.0 {
+        return vec![f64::NAN; power.len()];
+    }
     power
         .iter()
-        .map(|&p| 10.0 * (p.max(FLOOR_F64) / gain).log10())
+        .map(|&p| {
+            if !is_valid_power_f64(p) {
+                f64::NAN
+            } else {
+                let p_clamped = p.max(FLOOR_F64);
+                let ratio = p_clamped / gain_noise;
+                if ratio.is_finite() && ratio > 0.0 {
+                    10.0 * ratio.log10()
+                } else {
+                    10.0 * (p_clamped.log10() - gain_noise.log10())
+                }
+            }
+        })
         .collect()
 }
 
@@ -905,6 +1005,22 @@ fn ceiling_without_isolated_spike(
 
 // ─── CORE SPECTRAL METRICS (`_spectral_metrics`) ─────────────────────────────
 
+#[cfg(feature = "lab-telemetry")]
+#[derive(Debug, Clone, Default)]
+struct Spectral3aLab {
+    hires: HiresLabTelemetry,
+    raw_cutoff_hz: Option<i64>,
+    raw_cutoff_class: Option<&'static str>,
+    raw_joint_stereo: bool,
+    dsd_contradictory_cutoff: bool,
+    dsd_cutoff_cleared: bool,
+}
+
+#[cfg(not(feature = "lab-telemetry"))]
+type Spectral3aLabOut = ();
+#[cfg(feature = "lab-telemetry")]
+type Spectral3aLabOut = Spectral3aLab;
+
 pub fn spectral_metrics_3a(
     freqs: &[f64],
     power_l: &[f64],
@@ -916,7 +1032,88 @@ pub fn spectral_metrics_3a(
     power_side: Option<&[f64]>,
     gain_noise: f64,
 ) -> Map<String, Value> {
+    spectral_metrics_3a_impl(
+        freqs,
+        power_l,
+        power_r,
+        samplerate,
+        is_stereo,
+        power_total,
+        power_mid,
+        power_side,
+        gain_noise,
+        false,
+        None,
+    )
+    .0
+}
+
+fn spectral_metrics_3a_impl(
+    freqs: &[f64],
+    power_l: &[f64],
+    power_r: &[f64],
+    samplerate: u32,
+    is_stereo: bool,
+    power_total: &[f64],
+    power_mid: Option<&[f64]>,
+    power_side: Option<&[f64]>,
+    gain_noise: f64,
+    collect_lab: bool,
+    stage01_support: Option<UltrasonicSupportReport>,
+) -> (Map<String, Value>, Spectral3aLabOut) {
     let n_bins = freqs.len();
+    let gain_valid = gain_noise.is_finite() && gain_noise > 0.0;
+    let primary_valid = samplerate > 0
+        && is_valid_freq_grid(freqs)
+        && power_total.len() == n_bins
+        && is_valid_power_slice_f64(power_total)
+        && gain_valid;
+    if !primary_valid {
+        let mut err = Map::new();
+        let reason = if !gain_valid {
+            "invalid non-finite or non-positive noise gain for spectral analysis"
+        } else {
+            "invalid non-finite or negative spectral input data"
+        };
+        err.insert("error".into(), json!(reason));
+        if let Some(mut rep) = stage01_support {
+            rep.state = UltrasonicSupportState::NotEvaluable;
+            rep.diff_state = UltrasonicSupportState::NotEvaluable;
+            err.insert("ultrasonic_support_state".into(), json!(rep.state.as_str()));
+            err.insert(
+                "ultrasonic_spectral_valid_frames".into(),
+                json!(rep.spectral_valid_frames),
+            );
+            err.insert(
+                "ultrasonic_diff_support_state".into(),
+                json!(rep.diff_state.as_str()),
+            );
+            err.insert("ultrasonic_valid_frames".into(), json!(rep.valid_frames));
+            err.insert("ultrasonic_diff_pairs".into(), json!(rep.diff_pairs));
+        } else if samplerate >= 88200 {
+            err.insert(
+                "ultrasonic_support_state".into(),
+                json!(UltrasonicSupportState::NotEvaluable.as_str()),
+            );
+            err.insert(
+                "ultrasonic_diff_support_state".into(),
+                json!(UltrasonicSupportState::NotEvaluable.as_str()),
+            );
+        }
+        #[cfg(feature = "lab-telemetry")]
+        let lab = Spectral3aLab {
+            hires: HiresLabTelemetry {
+                dsd_state: "invalid",
+                non_finite_count: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        #[cfg(not(feature = "lab-telemetry"))]
+        let lab = ();
+        return (err, lab);
+    }
+
     let power_db: Vec<f64> = power_total
         .iter()
         .map(|&p| 10.0 * p.max(FLOOR_F64).log10())
@@ -945,7 +1142,7 @@ pub fn spectral_metrics_3a(
             "error".into(),
             json!("insufficient signal energy for spectral analysis"),
         );
-        return err;
+        return (err, Default::default());
     }
 
     let peak_freq = if n_bins > 0 { freqs[idx_max] } else { 0.0 };
@@ -1086,6 +1283,10 @@ pub fn spectral_metrics_3a(
     }
 
     let mut cutoff = CutoffAssessment::from_cutoff(cutoff_hz, nyquist);
+    #[cfg(feature = "lab-telemetry")]
+    let raw_cutoff_hz = cutoff.cutoff_hz;
+    #[cfg(feature = "lab-telemetry")]
+    let raw_cutoff_class = Some(cutoff.cutoff_class.as_str());
 
     // High-band ratio, variance, and stereo separation.
     let ma0 = freqs.partition_point(|&f| f <= 18000.0);
@@ -1093,11 +1294,62 @@ pub fn spectral_metrics_3a(
     let mm0 = freqs.partition_point(|&f| f <= 15000.0);
     let mm1 = freqs.partition_point(|&f| f < 18000.0);
     let has_a = ma1 > ma0;
-    let ratio_applies = has_a && mm1 > mm0;
-    let ratio = if ratio_applies {
-        mean_safe(&power_total[ma0..ma1]) / (mean_safe(&power_total[mm0..mm1]) + 1e-30)
+    let ratio_bands_present = has_a && mm1 > mm0;
+    let l_valid = power_l.len() == n_bins && is_valid_power_slice_f64(power_l);
+    let r_valid = power_r.len() == n_bins && is_valid_power_slice_f64(power_r);
+    // Stereo separation only consumes (15, 18) kHz [mm0..mm1] and >18 kHz [ma0..ma1].
+    // Out-of-band corruption in L/R (e.g., DC bin 0) must never invalidate separation.
+    let sep_lr_valid = ratio_bands_present
+        && power_l.len() == n_bins
+        && power_r.len() == n_bins
+        && is_valid_power_slice_f64(&power_l[mm0..mm1])
+        && is_valid_power_slice_f64(&power_r[mm0..mm1])
+        && is_valid_power_slice_f64(&power_l[ma0..ma1])
+        && is_valid_power_slice_f64(&power_r[ma0..ma1]);
+    let mid_valid = power_mid.is_some_and(|pm| pm.len() == n_bins && is_valid_power_slice_f64(pm));
+    let side_valid =
+        power_side.is_some_and(|ps| ps.len() == n_bins && is_valid_power_slice_f64(ps));
+
+    let (ratio, ratio_applies, ratio_unrepresentable): (Option<f64>, bool, bool) = if ratio_bands_present {
+        let mean_hi = power_total[ma0..ma1].iter().sum::<f64>() / ((ma1 - ma0) as f64);
+        let mean_mid = power_total[mm0..mm1].iter().sum::<f64>() / ((mm1 - mm0) as f64);
+        if mean_hi.is_finite() && mean_mid.is_finite() {
+            let r = mean_hi / (mean_mid + 1e-30);
+            if r.is_finite() {
+                (Some(r), true, false)
+            } else {
+                // Truly unrepresentable ratio (> f64::MAX): mark explicitly not_evaluable.
+                (None, false, true)
+            }
+        } else {
+            let max_scale = power_total[ma0..ma1]
+                .iter()
+                .chain(power_total[mm0..mm1].iter())
+                .copied()
+                .fold(0.0_f64, f64::max);
+            if max_scale > 0.0 && max_scale.is_finite() {
+                let s_hi = power_total[ma0..ma1]
+                    .iter()
+                    .map(|&v| v / max_scale)
+                    .sum::<f64>()
+                    / ((ma1 - ma0) as f64);
+                let s_mid = power_total[mm0..mm1]
+                    .iter()
+                    .map(|&v| v / max_scale)
+                    .sum::<f64>()
+                    / ((mm1 - mm0) as f64);
+                let sr = s_hi / (s_mid + 1e-30 / max_scale);
+                if sr.is_finite() {
+                    (Some(sr), true, false)
+                } else {
+                    (None, false, true)
+                }
+            } else {
+                (None, false, true)
+            }
+        }
     } else {
-        0.0
+        (Some(0.0), false, false)
     };
     let var_high = if has_a {
         var_ddof0(&power_db_n[ma0..ma1])
@@ -1105,55 +1357,186 @@ pub fn spectral_metrics_3a(
         0.0
     };
 
-    let sep: Option<f64> = if is_stereo && ratio_applies {
-        let mean_dh = (ma0..ma1)
-            .map(|i| (power_l[i] - power_r[i]).abs())
-            .sum::<f64>()
-            / ((ma1 - ma0) as f64);
-        let mean_dm = (mm0..mm1)
-            .map(|i| (power_l[i] - power_r[i]).abs())
-            .sum::<f64>()
-            / ((mm1 - mm0) as f64);
-        let mh = if mean_dh.is_finite() { mean_dh } else { 0.0 };
-        let mm = if mean_dm.is_finite() { mean_dm } else { 0.0 };
-        Some(mh / (mm + 1e-30))
+    let (sep, sep_inband_invalid): (Option<f64>, bool) = if is_stereo && ratio_bands_present {
+        if !sep_lr_valid {
+            (None, true)
+        } else {
+            let mean_dh = (ma0..ma1)
+                .map(|i| (power_l[i] - power_r[i]).abs())
+                .sum::<f64>()
+                / ((ma1 - ma0) as f64);
+            let mean_dm = (mm0..mm1)
+                .map(|i| (power_l[i] - power_r[i]).abs())
+                .sum::<f64>()
+                / ((mm1 - mm0) as f64);
+            if mean_dh.is_finite() && mean_dm.is_finite() {
+                let s = mean_dh / (mean_dm + 1e-30);
+                if s.is_finite() {
+                    (Some(s), false)
+                } else {
+                    (None, true)
+                }
+            } else {
+                let max_diff = (ma0..ma1)
+                    .chain(mm0..mm1)
+                    .map(|i| (power_l[i] - power_r[i]).abs())
+                    .fold(0.0_f64, f64::max);
+                if max_diff > 0.0 && max_diff.is_finite() {
+                    let s_dh = (ma0..ma1)
+                        .map(|i| (power_l[i] - power_r[i]).abs() / max_diff)
+                        .sum::<f64>()
+                        / ((ma1 - ma0) as f64);
+                    let s_dm = (mm0..mm1)
+                        .map(|i| (power_l[i] - power_r[i]).abs() / max_diff)
+                        .sum::<f64>()
+                        / ((mm1 - mm0) as f64);
+                    let s = s_dh / (s_dm + 1e-30 / max_diff);
+                    if s.is_finite() {
+                        (Some(s), false)
+                    } else {
+                        (None, true)
+                    }
+                } else {
+                    (None, true)
+                }
+            }
+        }
     } else {
-        None
+        (None, false)
     };
 
     // Vector 1: Mid/Side asymmetry + calibrated Mid dBFS spectrum.
-    let (asymmetry, spectrum_mid_db) = match (power_mid, power_side) {
+    let (asymmetry, spectrum_mid_db, mid_spectrum_valid) = match (power_mid, power_side) {
         (Some(pm), Some(ps)) => {
-            let mid_db = spectrum_dbfs(pm, gain_noise);
-            let side_db = spectrum_dbfs(ps, gain_noise);
-            let asym = analyze_mid_side_asymmetry(&mid_db, &side_db, freqs, samplerate, !is_stereo);
-            let max_pm = pm.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let spec_mid = if max_pm <= (FLOOR_F32 as f64) * 2.0 {
-                spectrum_dbfs(power_total, gain_noise)
+            if mid_valid && side_valid {
+                let mid_db = spectrum_dbfs(pm, gain_noise);
+                let side_db = spectrum_dbfs(ps, gain_noise);
+                let asym = analyze_mid_side_asymmetry(&mid_db, &side_db, freqs, samplerate, !is_stereo);
+                let max_pm = pm.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let spec_mid = if max_pm <= (FLOOR_F32 as f64) * 2.0 {
+                    spectrum_dbfs(power_total, gain_noise)
+                } else {
+                    mid_db
+                };
+                let ok = spec_mid.iter().all(|v| v.is_finite());
+                (asym, spec_mid, ok)
             } else {
-                mid_db
-            };
-            (asym, spec_mid)
+                let spec_mid = if mid_valid {
+                    let mid_db = spectrum_dbfs(pm, gain_noise);
+                    let max_pm = pm.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    if max_pm <= (FLOOR_F32 as f64) * 2.0 {
+                        spectrum_dbfs(power_total, gain_noise)
+                    } else {
+                        mid_db
+                    }
+                } else {
+                    vec![f64::NAN; n_bins]
+                };
+                let ok = mid_valid && spec_mid.iter().all(|v| v.is_finite());
+                (MidSideAsymmetry::default(), spec_mid, ok)
+            }
         }
         _ => {
-            let l_db = spectrum_dbfs(power_l, gain_noise);
-            let r_db = spectrum_dbfs(power_r, gain_noise);
-            let asym = analyze_mid_side_asymmetry(&l_db, &r_db, freqs, samplerate, true);
-            let spec_mid = match power_mid {
-                Some(pm) => spectrum_dbfs(pm, gain_noise),
-                None => l_db,
+            // Compute L dBFS at most once; fallback to L when power_mid is absent depends
+            // solely on power_l validity (never on power_r).
+            let l_db_opt = if l_valid {
+                Some(spectrum_dbfs(power_l, gain_noise))
+            } else {
+                None
             };
-            (asym, spec_mid)
+            let asym = if let (Some(l_db), true) = (l_db_opt.as_ref(), r_valid) {
+                let r_db = spectrum_dbfs(power_r, gain_noise);
+                analyze_mid_side_asymmetry(l_db, &r_db, freqs, samplerate, true)
+            } else {
+                MidSideAsymmetry::default()
+            };
+            let (spec_mid, ok) = match power_mid {
+                Some(pm) if mid_valid => {
+                    let m = spectrum_dbfs(pm, gain_noise);
+                    let fin = m.iter().all(|v| v.is_finite());
+                    (m, fin)
+                }
+                Some(_) => (vec![f64::NAN; n_bins], false),
+                None => match l_db_opt {
+                    Some(l_db) => {
+                        let fin = l_db.iter().all(|v| v.is_finite());
+                        (l_db, fin)
+                    }
+                    None => (vec![f64::NAN; n_bins], false),
+                },
+            };
+            (asym, spec_mid, ok)
         }
     };
 
-    let hires = assess_hires_authenticity(
-        freqs,
-        &spectrum_mid_db,
-        samplerate,
-        cutoff_hz,
-        Some(ceiling_hz),
-    );
+    let spectrum_mid_finite = mid_spectrum_valid;
+    let effective_stage01 = stage01_support.map(|mut rep| {
+        if !spectrum_mid_finite {
+            rep.state = UltrasonicSupportState::NotEvaluable;
+            rep.diff_state = UltrasonicSupportState::NotEvaluable;
+        }
+        rep
+    });
+    let hires_not_evaluable_without_report =
+        samplerate >= 88200 && effective_stage01.is_none() && !spectrum_mid_finite;
+    let stage01_gated_off = samplerate >= 88200
+        && (effective_stage01.is_some_and(|r| r.state != UltrasonicSupportState::Valid)
+            || hires_not_evaluable_without_report);
+
+    #[cfg(feature = "lab-telemetry")]
+    let (hires, hires_lab) = if stage01_gated_off {
+        let state_str = match effective_stage01.map(|r| r.state) {
+            Some(UltrasonicSupportState::InsufficientSupport) => "insufficient_data",
+            _ => "invalid",
+        };
+        (
+            HiresAssessment::not_applicable(),
+            HiresLabTelemetry {
+                dsd_state: state_str,
+                non_finite_count: u64::from(!spectrum_mid_finite),
+                ..Default::default()
+            },
+        )
+    } else if collect_lab {
+        assess_hires_authenticity_with_lab(
+            freqs,
+            &spectrum_mid_db,
+            samplerate,
+            cutoff_hz,
+            Some(ceiling_hz),
+        )
+    } else {
+        (
+            assess_hires_authenticity(
+                freqs,
+                &spectrum_mid_db,
+                samplerate,
+                cutoff_hz,
+                Some(ceiling_hz),
+            ),
+            HiresLabTelemetry::default(),
+        )
+    };
+    #[cfg(not(feature = "lab-telemetry"))]
+    let hires = {
+        let _ = collect_lab;
+        if stage01_gated_off {
+            HiresAssessment::not_applicable()
+        } else {
+            assess_hires_authenticity(
+                freqs,
+                &spectrum_mid_db,
+                samplerate,
+                cutoff_hz,
+                Some(ceiling_hz),
+            )
+        }
+    };
+    #[cfg(feature = "lab-telemetry")]
+    let dsd_cutoff_cleared = hires.is_dsd() && cutoff.detected();
+    #[cfg(feature = "lab-telemetry")]
+    let dsd_contradictory_cutoff =
+        hires.is_dsd() && (raw_cutoff_hz.is_some() || raw_cutoff_class != Some("no_cutoff"));
     if hires.is_dsd() && cutoff.detected() {
         cutoff = CutoffAssessment::none();
     }
@@ -1161,13 +1544,34 @@ pub fn spectral_metrics_3a(
     let gradient_edge = gradient_edge_db_khz(freqs, &power_db_n, ceiling_hz, nyquist);
 
     let sum_power: f64 = power_total.iter().sum();
-    let centroid_hz = if sum_power > 1e-30 {
-        let num: f64 = freqs
+    let num_power: f64 = if sum_power.is_finite() && sum_power > 1e-30 {
+        freqs
             .iter()
             .zip(power_total.iter())
             .map(|(&f, &p)| f * p)
-            .sum();
-        num / sum_power
+            .sum()
+    } else {
+        0.0
+    };
+    let centroid_hz = if sum_power.is_finite() && sum_power > 1e-30 && num_power.is_finite() {
+        num_power / sum_power
+    } else if !sum_power.is_finite() || !num_power.is_finite() {
+        let max_p = power_total.iter().copied().fold(0.0_f64, f64::max);
+        if max_p > 0.0 && max_p.is_finite() {
+            let s_den: f64 = power_total.iter().map(|&p| p / max_p).sum();
+            let s_num: f64 = freqs
+                .iter()
+                .zip(power_total.iter())
+                .map(|(&f, &p)| f * (p / max_p))
+                .sum();
+            if s_den > 0.0 && s_num.is_finite() {
+                s_num / s_den
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
@@ -1206,7 +1610,8 @@ pub fn spectral_metrics_3a(
     }
 
     let mut subceiling_analog_floor = false;
-    if samplerate <= 48000
+    if spectrum_mid_finite
+        && samplerate <= 48000
         && near_nyq_high
         && (7500.0..10500.0).contains(&ceiling_hz)
         && centroid_hz > 0.0
@@ -1382,7 +1787,7 @@ pub fn spectral_metrics_3a(
     }
 
     let mut native_24bit_hf_tail = false;
-    if (44100..=48000).contains(&samplerate) && near_nyq_high && ceiling_hz >= 10500.0 {
+    if spectrum_mid_finite && (44100..=48000).contains(&samplerate) && near_nyq_high && ceiling_hz >= 10500.0 {
         let (hi0, hi1) = freq_slice(freqs, 0.84 * nyquist, Some(0.90 * nyquist), true);
         let (vh0, vh1) = freq_slice(freqs, 0.90 * nyquist, Some(0.94 * nyquist), true);
         let (ac0, ac1) = freq_slice(freqs, 0.925 * nyquist, Some(0.958 * nyquist), true);
@@ -1413,12 +1818,13 @@ pub fn spectral_metrics_3a(
     // -93..-96 dBFS 16-bit TPDF floor and lossy stopbands, with no cutoff, no
     // rising noise-shaping ramp, and no sfb21/MDCT sparsification).
     let mut native_24bit_analog_floor = false;
-    if (44100..=48000).contains(&samplerate)
+    if spectrum_mid_finite
+        && (44100..=48000).contains(&samplerate)
         && cutoff.cutoff_class == CutoffClass::NoCutoff
         && ceiling_hz >= 7500.0
         && gradient_edge < 35.0
         && ratio_applies
-        && ratio >= 0.15
+        && ratio.is_some_and(|r| r >= 0.15)
         && var_high <= 12.0
     {
         let (b1a, b1b) = freq_slice(freqs, 0.72 * nyquist, Some(0.84 * nyquist), true);
@@ -1455,8 +1861,14 @@ pub fn spectral_metrics_3a(
     cutoff.write_to_map(&mut out);
     out.insert("ratio".into(), json!(ratio));
     out.insert("ratio_aplica".into(), json!(ratio_applies));
+    if ratio_unrepresentable {
+        out.insert("ratio_estado".into(), json!("not_evaluable"));
+    }
     out.insert("var_alta_db".into(), json!(var_high));
     out.insert("separacion_stereo".into(), json!(sep));
+    if sep_inband_invalid {
+        out.insert("separacion_stereo_estado".into(), json!("not_evaluable"));
+    }
     out.insert("caida_side_agudos_db".into(), json!(asymmetry.side_hf_drop_db));
     out.insert("delta_corte_ms_hz".into(), json!(asymmetry.ms_cutoff_delta_hz));
     out.insert("sospecha_joint_stereo".into(), json!(asymmetry.joint_stereo_suspect));
@@ -1467,6 +1879,28 @@ pub fn spectral_metrics_3a(
     out.insert("ipd_phase_lock_hf".into(), json!(0.0));
     out.insert("stereo_phase_coupling".into(), json!(false));
     hires.write_to_map(&mut out);
+    if let Some(rep) = effective_stage01 {
+        out.insert("ultrasonic_support_state".into(), json!(rep.state.as_str()));
+        out.insert(
+            "ultrasonic_spectral_valid_frames".into(),
+            json!(rep.spectral_valid_frames),
+        );
+        out.insert(
+            "ultrasonic_diff_support_state".into(),
+            json!(rep.diff_state.as_str()),
+        );
+        out.insert("ultrasonic_valid_frames".into(), json!(rep.valid_frames));
+        out.insert("ultrasonic_diff_pairs".into(), json!(rep.diff_pairs));
+    } else if hires_not_evaluable_without_report {
+        out.insert(
+            "ultrasonic_support_state".into(),
+            json!(UltrasonicSupportState::NotEvaluable.as_str()),
+        );
+        out.insert(
+            "ultrasonic_diff_support_state".into(),
+            json!(UltrasonicSupportState::NotEvaluable.as_str()),
+        );
+    }
     out.insert("gradiente_borde_db_khz".into(), json!(gradient_edge));
     out.insert(
         "centroide_hz".into(),
@@ -1486,7 +1920,18 @@ pub fn spectral_metrics_3a(
     out.insert("quiet_hf_floor_dbfs".into(), Value::Null);
     out.insert("nyquist".into(), json!(samplerate / 2));
     out.insert("espectrograma".into(), Value::Null);
-    out
+    #[cfg(feature = "lab-telemetry")]
+    let lab = Spectral3aLab {
+        hires: hires_lab,
+        raw_cutoff_hz,
+        raw_cutoff_class,
+        raw_joint_stereo: asymmetry.joint_stereo_suspect,
+        dsd_contradictory_cutoff,
+        dsd_cutoff_cleared,
+    };
+    #[cfg(not(feature = "lab-telemetry"))]
+    let lab = ();
+    (out, lab)
 }
 
 // ─── PSYCHOACOUSTIC STFT ACCUMULATOR (Vector 2 + sfb21 + exciter + mod20k) ──
@@ -1501,6 +1946,11 @@ struct PsychoSlices {
     ms_sl: Option<((usize, usize), (usize, usize))>,
     pres_sl: Option<((usize, usize), (usize, usize))>,
     sb_slices: Option<Vec<(usize, usize)>>,
+    passband_sl: Option<(usize, usize)>,
+    hires_morph_slices_valid: bool,
+    us_slices_valid: bool,
+    #[cfg(feature = "lab-telemetry")]
+    us_sl: Option<((usize, usize), (usize, usize))>,
 }
 
 /// Computes `mean(10 * log10(max(p, FLOOR_F32)))` using 8-way product grouping
@@ -1510,6 +1960,9 @@ struct PsychoSlices {
 fn mean_db_prod8(slice: &[f32]) -> f64 {
     if slice.is_empty() {
         return 0.0;
+    }
+    if !slice.iter().all(|&x| is_valid_power_f32(x)) {
+        return f64::NAN;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if slice.len() >= 8 && crate::fft::cpu_has_avx2_fma() {
@@ -1781,6 +2234,38 @@ struct PsychoSummary {
     metrics: Map<String, Value>,
     ms_p95_db: f64,
     ms_dynamic_collapse: bool,
+    #[cfg(feature = "lab-telemetry")]
+    raw_iqr_corte_hz: Option<f64>,
+    #[cfg(feature = "lab-telemetry")]
+    iqr_state: &'static str,
+    #[cfg(feature = "lab-telemetry")]
+    iqr_fc_frames: u64,
+    #[cfg(feature = "lab-telemetry")]
+    stationary_guard_triggered: bool,
+    #[cfg(feature = "lab-telemetry")]
+    stationary_guard_reasons: Vec<&'static str>,
+    #[cfg(feature = "lab-telemetry")]
+    ultrasonic_support_state: &'static str,
+    #[cfg(feature = "lab-telemetry")]
+    ultrasonic_frame_count: u64,
+    #[cfg(feature = "lab-telemetry")]
+    ultrasonic_p10_db: Option<f64>,
+    #[cfg(feature = "lab-telemetry")]
+    ultrasonic_p50_db: Option<f64>,
+    #[cfg(feature = "lab-telemetry")]
+    ultrasonic_p90_db: Option<f64>,
+    #[cfg(feature = "lab-telemetry")]
+    ultrasonic_abs_energy_db: Option<f64>,
+    #[cfg(feature = "lab-telemetry")]
+    ultrasonic_excess_p10_db: Option<f64>,
+    #[cfg(feature = "lab-telemetry")]
+    mod_corr_audible_ultrasonic: Option<f64>,
+    #[cfg(feature = "lab-telemetry")]
+    mod_corr_diff_audible_ultrasonic: Option<f64>,
+    #[cfg(feature = "lab-telemetry")]
+    mod_corr_diff_pair_count: u64,
+    #[cfg(feature = "lab-telemetry")]
+    non_finite_count: u64,
 }
 
 struct PsychoacousticStftAccumulator {
@@ -1798,6 +2283,23 @@ struct PsychoacousticStftAccumulator {
     ms_excess: Vec<f64>,
     env_4_11: Vec<f64>,
     slices: Option<PsychoSlices>,
+    spectral_active_frames: u64,
+    active_diff_pairs: u64,
+    prev_active_in_segment: bool,
+    stage01_non_finite: bool,
+    ms_side_invalid: bool,
+    #[cfg(feature = "lab-telemetry")]
+    lab_telemetry: bool,
+    #[cfg(feature = "lab-telemetry")]
+    e_aud_hf: Vec<f64>,
+    #[cfg(feature = "lab-telemetry")]
+    e_us_band: Vec<f64>,
+    #[cfg(feature = "lab-telemetry")]
+    prev_us_valid: Option<(f64, f64)>,
+    #[cfg(feature = "lab-telemetry")]
+    diff_aud_hf: Vec<f64>,
+    #[cfg(feature = "lab-telemetry")]
+    diff_us_band: Vec<f64>,
 }
 
 impl PsychoacousticStftAccumulator {
@@ -1808,7 +2310,9 @@ impl PsychoacousticStftAccumulator {
     const FALL_GAP_DB: f64 = 22.0;
     const MIN_FRAMES_FC: usize = 8;
 
-    fn new(samplerate: u32) -> Self {
+    fn new(samplerate: u32, lab_telemetry: bool) -> Self {
+        #[cfg(not(feature = "lab-telemetry"))]
+        let _ = lab_telemetry;
         Self {
             sr: samplerate,
             fc: Vec::new(),
@@ -1824,6 +2328,23 @@ impl PsychoacousticStftAccumulator {
             ms_excess: Vec::new(),
             env_4_11: Vec::new(),
             slices: None,
+            spectral_active_frames: 0,
+            active_diff_pairs: 0,
+            prev_active_in_segment: false,
+            stage01_non_finite: false,
+            ms_side_invalid: false,
+            #[cfg(feature = "lab-telemetry")]
+            lab_telemetry,
+            #[cfg(feature = "lab-telemetry")]
+            e_aud_hf: Vec::new(),
+            #[cfg(feature = "lab-telemetry")]
+            e_us_band: Vec::new(),
+            #[cfg(feature = "lab-telemetry")]
+            prev_us_valid: None,
+            #[cfg(feature = "lab-telemetry")]
+            diff_aud_hf: Vec::new(),
+            #[cfg(feature = "lab-telemetry")]
+            diff_us_band: Vec::new(),
         }
     }
 
@@ -1836,15 +2357,66 @@ impl PsychoacousticStftAccumulator {
         self.e_202_218.reserve(n);
         self.ms_excess.reserve(n);
         self.env_4_11.reserve(n);
+        #[cfg(feature = "lab-telemetry")]
+        if self.lab_telemetry && self.sr >= 88200 {
+            self.e_aud_hf.reserve(n);
+            self.e_us_band.reserve(n);
+            self.diff_aud_hf.reserve(n);
+            self.diff_us_band.reserve(n);
+        }
+    }
+
+    #[inline]
+    fn end_block_segment(&mut self) {
+        self.prev_active_in_segment = false;
+        #[cfg(feature = "lab-telemetry")]
+        {
+            self.prev_us_valid = None;
+        }
+    }
+
+    fn stage01_support(&self, spectrum_all_finite: bool) -> UltrasonicSupportReport {
+        let diff_slices_valid = self.slices.as_ref().is_some_and(|s| s.us_slices_valid);
+        let spec_slices_valid = self
+            .slices
+            .as_ref()
+            .is_some_and(|s| s.us_slices_valid && s.hires_morph_slices_valid);
+        let data_finite = spectrum_all_finite && !self.stage01_non_finite;
+        let spectral_valid_frames = self.spectral_active_frames;
+        let valid_frames = self.frames as u64;
+        let diff_pairs = self.active_diff_pairs;
+        let state = UltrasonicSupportState::evaluate_spectral(
+            self.sr,
+            spec_slices_valid,
+            data_finite,
+            spectral_valid_frames,
+        );
+        let diff_state = UltrasonicSupportState::evaluate_diff(
+            self.sr,
+            diff_slices_valid,
+            data_finite,
+            valid_frames,
+            diff_pairs,
+        );
+        UltrasonicSupportReport {
+            state,
+            diff_state,
+            spectral_valid_frames,
+            valid_frames,
+            diff_pairs,
+        }
     }
 
     fn init_slices(&mut self, freqs: &[f64], window: &[f32]) -> bool {
         if self.slices.is_some() {
             return true;
         }
+        if !is_valid_freq_grid(freqs) {
+            return false;
+        }
         let gain = white_noise_gain(window.len(), window);
         let band = freq_slice(freqs, 4000.0, Some(11000.0), true);
-        if band.1 <= band.0 || gain <= 0.0 {
+        if band.1 <= band.0 || !gain.is_finite() || gain <= 0.0 {
             return false;
         }
         let s16 = freq_slice(freqs, 16000.0, Some(19500.0), true);
@@ -1899,6 +2471,46 @@ impl PsychoacousticStftAccumulator {
             None
         };
 
+        let passband_sl = if self.sr >= 88200 {
+            let pb = freq_slice(freqs, 11000.0, Some(20800.0), true);
+            if pb.1 > pb.0 {
+                Some(pb)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let hires_morph_slices_valid = if self.sr >= 88200 && freqs.len() >= 8 {
+            let sr_f = self.sr as f64;
+            let mb = freq_slice(freqs, 18000.0, Some(20800.0), true);
+            let ma = freq_slice(freqs, 23500.0, Some(36000.0_f64.min(sr_f * 0.44)), true);
+            let stp = freq_slice(freqs, 28500.0, Some(38500.0_f64.min(sr_f * 0.44)), true);
+            mb.1 > mb.0 && ma.1 > ma.0 && stp.1 > stp.0
+        } else {
+            false
+        };
+        let us_sl_pair = if self.sr >= 88200 {
+            let saud = freq_slice(freqs, 8000.0, Some(18000.0), true);
+            let sus = freq_slice(
+                freqs,
+                24000.0,
+                Some(42000.0_f64.min((self.sr as f64) * 0.45)),
+                true,
+            );
+            if saud.1 > saud.0 && sus.1 > sus.0 {
+                Some((saud, sus))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let us_slices_valid = us_sl_pair.is_some();
+
+        #[cfg(feature = "lab-telemetry")]
+        let us_sl = if self.lab_telemetry { us_sl_pair } else { None };
+
         self.freqs = freqs.to_vec();
         self.sum_power = vec![0.0_f64; freqs.len()];
         self.slices = Some(PsychoSlices {
@@ -1911,6 +2523,11 @@ impl PsychoacousticStftAccumulator {
             ms_sl,
             pres_sl,
             sb_slices,
+            passband_sl,
+            hires_morph_slices_valid,
+            us_slices_valid,
+            #[cfg(feature = "lab-telemetry")]
+            us_sl,
         });
         true
     }
@@ -1926,10 +2543,33 @@ impl PsychoacousticStftAccumulator {
             return;
         }
         let sl = self.slices.as_ref().unwrap();
+        // Validate primary Total power independently of optional Side power:
+        // Side is consumed only inside the M/S dynamic-collapse bands (2-8 & 13.5-16.5 kHz)
+        // and must never invalidate Stage 0.1 or Total-derived estimators.
+        let power_valid =
+            power.len() == self.freqs.len() && power.iter().all(|&v| is_valid_power_f32(v));
+        if !power_valid {
+            self.stage01_non_finite = true;
+            self.prev_active_in_segment = false;
+            #[cfg(feature = "lab-telemetry")]
+            {
+                self.prev_us_valid = None;
+            }
+            return;
+        }
         let (b0, b1) = sl.band;
         let band_mean_f32: f32 =
             power[b0..b1].iter().copied().sum::<f32>() / ((b1 - b0) as f32);
         let band = (band_mean_f32 as f64) / sl.gain;
+        if !band.is_finite() {
+            self.stage01_non_finite = true;
+            self.prev_active_in_segment = false;
+            #[cfg(feature = "lab-telemetry")]
+            {
+                self.prev_us_valid = None;
+            }
+            return;
+        }
 
         // Upper-band psychoacoustic modulation (-78 dBFS gate).
         if (41000..=48000).contains(&self.sr) {
@@ -1937,18 +2577,64 @@ impl PsychoacousticStftAccumulator {
                 if band > sl.band_mod_gate_lin {
                     let e16 = mean_db_prod8(&power[a0..a1]);
                     let e20 = mean_db_prod8(&power[c0..c1]);
-                    self.e_16_195.push(e16);
-                    self.e_202_218.push(e20);
+                    if e16.is_finite() && e20.is_finite() {
+                        self.e_16_195.push(e16);
+                        self.e_202_218.push(e20);
+                    }
                 }
             }
         }
 
-        if band <= sl.band_thr_lin {
+        let passband_active = if let Some((p0, p1)) = sl.passband_sl {
+            let pb_mean_f32: f32 =
+                power[p0..p1].iter().copied().sum::<f32>() / ((p1 - p0) as f32);
+            if !pb_mean_f32.is_finite() {
+                self.stage01_non_finite = true;
+                self.prev_active_in_segment = false;
+                #[cfg(feature = "lab-telemetry")]
+                {
+                    self.prev_us_valid = None;
+                }
+                return;
+            }
+            ((pb_mean_f32 as f64) / sl.gain) > sl.band_thr_lin
+        } else {
+            false
+        };
+        let band_4_11_active = band > sl.band_thr_lin;
+        if band_4_11_active || passband_active {
+            self.spectral_active_frames += 1;
+        }
+        if !band_4_11_active {
+            self.prev_active_in_segment = false;
+            #[cfg(feature = "lab-telemetry")]
+            {
+                self.prev_us_valid = None;
+            }
             return;
         }
 
         self.frames += 1;
+        if self.prev_active_in_segment {
+            self.active_diff_pairs += 1;
+        }
+        self.prev_active_in_segment = true;
         add_f32_to_f64_slice(&mut self.sum_power, power);
+
+        #[cfg(feature = "lab-telemetry")]
+        if self.lab_telemetry {
+            if let Some(((a0, a1), (u0, u1))) = sl.us_sl {
+                let ea = mean_db_prod8(&power[a0..a1]);
+                let eu = mean_db_prod8(&power[u0..u1]);
+                self.e_aud_hf.push(ea);
+                self.e_us_band.push(eu);
+                if let Some((pea, peu)) = self.prev_us_valid {
+                    self.diff_aud_hf.push(ea - pea);
+                    self.diff_us_band.push(eu - peu);
+                }
+                self.prev_us_valid = Some((ea, eu));
+            }
+        }
 
         let ref_db_f32 = 10.0_f32 * band_mean_f32.max(FLOOR_F32).log10();
         let ref_db_f64 = ref_db_f32 as f64;
@@ -1970,26 +2656,39 @@ impl PsychoacousticStftAccumulator {
 
         if let (Some(ps), Some(((ml0, ml1), (mh0, mh1)))) = (power_side, sl.ms_sl) {
             if self.sr >= 41000 {
-                let mut m_lo_sum = 0.0_f64;
-                let mut s_lo_sum = 0.0_f64;
-                for i in ml0..ml1 {
-                    let pm = (power[i] - ps[i]).max(FLOOR_F32) as f64;
-                    m_lo_sum += pm;
-                    s_lo_sum += ps[i] as f64;
-                }
-                let mut m_hi_sum = 0.0_f64;
-                let mut s_hi_sum = 0.0_f64;
-                for i in mh0..mh1 {
-                    let pm = (power[i] - ps[i]).max(FLOOR_F32) as f64;
-                    m_hi_sum += pm;
-                    s_hi_sum += ps[i] as f64;
-                }
-                let m_lo = 10.0 * (m_lo_sum / ((ml1 - ml0) as f64)).max(FLOOR_F64).log10();
-                let s_lo = 10.0 * (s_lo_sum / ((ml1 - ml0) as f64)).max(FLOOR_F64).log10();
-                let m_hi = 10.0 * (m_hi_sum / ((mh1 - mh0) as f64)).max(FLOOR_F64).log10();
-                let s_hi = 10.0 * (s_hi_sum / ((mh1 - mh0) as f64)).max(FLOOR_F64).log10();
-                if m_hi > (ref_db_f64 - 35.0) && (m_lo - s_lo) < 20.0 {
-                    self.ms_excess.push((m_hi - s_hi) - (m_lo - s_lo));
+                let side_ms_valid = ps.len() == self.freqs.len()
+                    && ps[ml0..ml1].iter().all(|&v| is_valid_power_f32(v))
+                    && ps[mh0..mh1].iter().all(|&v| is_valid_power_f32(v));
+                if side_ms_valid {
+                    let mut m_lo_sum = 0.0_f64;
+                    let mut s_lo_sum = 0.0_f64;
+                    for i in ml0..ml1 {
+                        let pm = (power[i] - ps[i]).max(FLOOR_F32) as f64;
+                        m_lo_sum += pm;
+                        s_lo_sum += ps[i] as f64;
+                    }
+                    let mut m_hi_sum = 0.0_f64;
+                    let mut s_hi_sum = 0.0_f64;
+                    for i in mh0..mh1 {
+                        let pm = (power[i] - ps[i]).max(FLOOR_F32) as f64;
+                        m_hi_sum += pm;
+                        s_hi_sum += ps[i] as f64;
+                    }
+                    let m_lo = 10.0 * (m_lo_sum / ((ml1 - ml0) as f64)).max(FLOOR_F64).log10();
+                    let s_lo = 10.0 * (s_lo_sum / ((ml1 - ml0) as f64)).max(FLOOR_F64).log10();
+                    let m_hi = 10.0 * (m_hi_sum / ((mh1 - mh0) as f64)).max(FLOOR_F64).log10();
+                    let s_hi = 10.0 * (s_hi_sum / ((mh1 - mh0) as f64)).max(FLOOR_F64).log10();
+                    if m_lo.is_finite()
+                        && s_lo.is_finite()
+                        && m_hi.is_finite()
+                        && s_hi.is_finite()
+                        && m_hi > (ref_db_f64 - 35.0)
+                        && (m_lo - s_lo) < 20.0
+                    {
+                        self.ms_excess.push((m_hi - s_hi) - (m_lo - s_lo));
+                    }
+                } else {
+                    self.ms_side_invalid = true;
                 }
             }
         }
@@ -2028,13 +2727,29 @@ impl PsychoacousticStftAccumulator {
     }
 
     fn summary(&self) -> PsychoSummary {
-        let mut iqr = if self.fc.len() >= Self::MIN_FRAMES_FC
-            && self.fc.iter().all(|v| v.is_finite())
-        {
+        #[cfg(feature = "lab-telemetry")]
+        let mut nfc = 0u64;
+        let fc_all_finite = self.fc.iter().all(|v| v.is_finite());
+        let mut iqr = if self.fc.len() >= Self::MIN_FRAMES_FC && fc_all_finite {
             percentile_linear(&self.fc, 75.0) - percentile_linear(&self.fc, 25.0)
         } else {
             0.0
         };
+        #[cfg(feature = "lab-telemetry")]
+        let (iqr_state, raw_iqr_corte_hz) = if self.frames == 0 {
+            ("not_run", None)
+        } else if self.fc.len() < Self::MIN_FRAMES_FC {
+            ("insufficient_data", None)
+        } else if !fc_all_finite {
+            nfc += 1;
+            ("invalid", None)
+        } else if let Some(val) = opt_finite(iqr, &mut nfc) {
+            ("ok", Some(val))
+        } else {
+            ("invalid", None)
+        };
+        #[cfg(feature = "lab-telemetry")]
+        let iqr_fc_frames = self.fc.len() as u64;
         let mut ratio = if self.frames > 0 {
             (self.frames_with_gap as f64) / (self.frames as f64)
         } else {
@@ -2224,7 +2939,10 @@ impl PsychoacousticStftAccumulator {
         // Dynamic M/S collapse.
         let mut ms_p95_db = 0.0_f64;
         let mut ms_dynamic_collapse = false;
-        if self.ms_excess.len() >= 16 && self.ms_excess.iter().all(|v| v.is_finite()) {
+        if !self.ms_side_invalid
+            && self.ms_excess.len() >= 16
+            && self.ms_excess.iter().all(|v| v.is_finite())
+        {
             let ms_p95 = percentile_linear(&self.ms_excess, 95.0);
             let ms_iqr =
                 percentile_linear(&self.ms_excess, 90.0) - percentile_linear(&self.ms_excess, 10.0);
@@ -2234,6 +2952,8 @@ impl PsychoacousticStftAccumulator {
 
         // Phase 13: Spectral stationarity guard.
         let mut is_stationary = false;
+        #[cfg(feature = "lab-telemetry")]
+        let mut stationary_guard_reasons: Vec<&'static str> = Vec::new();
         if self.env_4_11.len() >= 16
             && !self.sum_power.is_empty()
             && !self.freqs.is_empty()
@@ -2260,6 +2980,24 @@ impl PsychoacousticStftAccumulator {
                         percentile_linear(&hb_db, 95.0) - percentile_linear(&hb_db, 50.0);
                     if (std_env < 1.8 && crest_hb >= 12.0) || crest_hb >= 14.5 {
                         is_stationary = true;
+                        #[cfg(feature = "lab-telemetry")]
+                        {
+                            if iqr > 350.0 {
+                                stationary_guard_reasons.push("stationary_iqr_cap");
+                            }
+                            if islands_sfb21 {
+                                stationary_guard_reasons.push("stationary_sfb21");
+                            }
+                            if ratio > 0.0 {
+                                stationary_guard_reasons.push("stationary_ratio_gaps");
+                            }
+                            if psycho_mod_20k {
+                                stationary_guard_reasons.push("stationary_mod20k");
+                            }
+                            if ms_dynamic_collapse {
+                                stationary_guard_reasons.push("stationary_ms_collapse");
+                            }
+                        }
                         ratio = 0.0;
                         islands_sfb21 = false;
                         psycho_mod_20k = false;
@@ -2313,10 +3051,142 @@ impl PsychoacousticStftAccumulator {
         metrics.insert("modulacion_psicoacustica_20k".into(), json!(psycho_mod_20k));
         metrics.insert("es_estacionario".into(), json!(is_stationary));
 
+        #[cfg(feature = "lab-telemetry")]
+        let (
+            ultrasonic_support_state,
+            ultrasonic_frame_count,
+            ultrasonic_p10_db,
+            ultrasonic_p50_db,
+            ultrasonic_p90_db,
+            ultrasonic_abs_energy_db,
+            ultrasonic_excess_p10_db,
+            mod_corr_audible_ultrasonic,
+            mod_corr_diff_audible_ultrasonic,
+            mod_corr_diff_pair_count,
+        ) = {
+            let us_cnt = self.e_us_band.len() as u64;
+            let diff_cnt = self.diff_aud_hf.len() as u64;
+            if !self.lab_telemetry
+                || self.sr < 88200
+                || self.slices.as_ref().is_none_or(|s| s.us_sl.is_none())
+            {
+                ("not_run", 0, None, None, None, None, None, None, None, 0)
+            } else if self.stage01_non_finite {
+                (
+                    "invalid",
+                    us_cnt,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    diff_cnt,
+                )
+            } else if self.e_us_band.len() < (STAGE01_MIN_VALID_FRAMES as usize) {
+                (
+                    "insufficient_data",
+                    us_cnt,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    diff_cnt,
+                )
+            } else {
+                let p10 = opt_finite(percentile_linear(&self.e_us_band, 10.0), &mut nfc);
+                let p50 = opt_finite(percentile_linear(&self.e_us_band, 50.0), &mut nfc);
+                let p90 = opt_finite(percentile_linear(&self.e_us_band, 90.0), &mut nfc);
+                let abs_e = opt_finite(
+                    self.e_us_band.iter().sum::<f64>() / (self.e_us_band.len() as f64),
+                    &mut nfc,
+                );
+                let excess = match (p90, p10) {
+                    (Some(hi), Some(lo)) => opt_finite(hi - lo, &mut nfc),
+                    _ => None,
+                };
+                let corr_lvl = if !self.e_aud_hf.iter().all(|v| v.is_finite())
+                    || !self.e_us_band.iter().all(|v| v.is_finite())
+                {
+                    nfc += 1;
+                    None
+                } else if std_ddof0(&self.e_aud_hf) > 0.5 && std_ddof0(&self.e_us_band) > 0.5 {
+                    pearson_corrcoef_opt(&self.e_aud_hf, &self.e_us_band)
+                } else {
+                    None
+                };
+                let corr_diff = if self.diff_aud_hf.len() >= (STAGE01_MIN_DIFF_PAIRS as usize) {
+                    if !self.diff_aud_hf.iter().all(|v| v.is_finite())
+                        || !self.diff_us_band.iter().all(|v| v.is_finite())
+                    {
+                        nfc += 1;
+                        None
+                    } else if std_ddof0(&self.diff_aud_hf) > 0.05
+                        && std_ddof0(&self.diff_us_band) > 0.05
+                    {
+                        pearson_corrcoef_opt(&self.diff_aud_hf, &self.diff_us_band)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let state = if p10.is_none()
+                    || p50.is_none()
+                    || p90.is_none()
+                    || abs_e.is_none()
+                    || excess.is_none()
+                {
+                    "invalid"
+                } else {
+                    "ok"
+                };
+                (
+                    state, us_cnt, p10, p50, p90, abs_e, excess, corr_lvl, corr_diff, diff_cnt,
+                )
+            }
+        };
+
         PsychoSummary {
             metrics,
             ms_p95_db,
             ms_dynamic_collapse,
+            #[cfg(feature = "lab-telemetry")]
+            raw_iqr_corte_hz,
+            #[cfg(feature = "lab-telemetry")]
+            iqr_state,
+            #[cfg(feature = "lab-telemetry")]
+            iqr_fc_frames,
+            #[cfg(feature = "lab-telemetry")]
+            stationary_guard_triggered: is_stationary,
+            #[cfg(feature = "lab-telemetry")]
+            stationary_guard_reasons,
+            #[cfg(feature = "lab-telemetry")]
+            ultrasonic_support_state,
+            #[cfg(feature = "lab-telemetry")]
+            ultrasonic_frame_count,
+            #[cfg(feature = "lab-telemetry")]
+            ultrasonic_p10_db,
+            #[cfg(feature = "lab-telemetry")]
+            ultrasonic_p50_db,
+            #[cfg(feature = "lab-telemetry")]
+            ultrasonic_p90_db,
+            #[cfg(feature = "lab-telemetry")]
+            ultrasonic_abs_energy_db,
+            #[cfg(feature = "lab-telemetry")]
+            ultrasonic_excess_p10_db,
+            #[cfg(feature = "lab-telemetry")]
+            mod_corr_audible_ultrasonic,
+            #[cfg(feature = "lab-telemetry")]
+            mod_corr_diff_audible_ultrasonic,
+            #[cfg(feature = "lab-telemetry")]
+            mod_corr_diff_pair_count,
+            #[cfg(feature = "lab-telemetry")]
+            non_finite_count: nfc,
         }
     }
 }
@@ -2340,11 +3210,23 @@ fn analyze_stereo_phase_coupling(
     neutral.insert("ipd_phase_lock_hf".into(), json!(0.0));
     neutral.insert("stereo_phase_coupling".into(), json!(false));
 
-    if samplerate < 32000 || freqs.len() < 32 {
+    if samplerate < 32000 || freqs.len() < 32 || !is_valid_freq_grid(freqs) {
+        return neutral;
+    }
+    let n = freqs.len();
+    if sum_l64.len() != n
+        || sum_r64.len() != n
+        || sum_cross_re.len() != n
+        || sum_cross_im.len() != n
+        || !is_valid_power_slice_f64(sum_l64)
+        || !is_valid_power_slice_f64(sum_r64)
+        || !sum_cross_re.iter().all(|v| v.is_finite())
+        || !sum_cross_im.iter().all(|v| v.is_finite())
+    {
         return neutral;
     }
     let df = freqs[1] - freqs[0];
-    if df <= 0.0 {
+    if !df.is_finite() || df <= 0.0 {
         return neutral;
     }
     let (lo0, lo1) = freq_slice(freqs, 2000.0, Some(6000.0), true);
@@ -2358,7 +3240,6 @@ fn analyze_stereo_phase_coupling(
         return neutral;
     }
 
-    let n = freqs.len();
     let mut msc = Vec::with_capacity(n);
     for i in 0..n {
         let denom = (sum_l64[i] * sum_r64[i]).max(1e-30);
@@ -3798,6 +4679,8 @@ pub struct SpectralAccumulator {
     saw_clipping: bool,
     index: usize,
     last_mono: Option<f64>,
+    #[cfg(feature = "lab-telemetry")]
+    lab_telemetry: bool,
 }
 
 impl SpectralAccumulator {
@@ -3831,7 +4714,14 @@ impl SpectralAccumulator {
             saw_clipping: false,
             index: 0,
             last_mono: None,
+            #[cfg(feature = "lab-telemetry")]
+            lab_telemetry: false,
         }
+    }
+
+    #[cfg(feature = "lab-telemetry")]
+    pub(crate) fn set_lab_telemetry(&mut self, enabled: bool) {
+        self.lab_telemetry = enabled;
     }
 
     pub fn add_interleaved_i32(&mut self, samples: &[i32], n_frames: usize, start: u64) {
@@ -4216,6 +5106,8 @@ impl SpectralAccumulator {
     }
 
     pub fn finalize_3a(&mut self) -> Map<String, Value> {
+        #[cfg(feature = "lab-telemetry")]
+        let lab_enabled = self.lab_telemetry;
         let mut chosen: Vec<SelectedBlock> = if !self.selected.is_empty() {
             std::mem::take(&mut self.selected)
         } else if let Some((_, b)) = self.backup.take() {
@@ -4223,6 +5115,13 @@ impl SpectralAccumulator {
         } else {
             let mut err = Map::new();
             err.insert("error".into(), json!("could not analyze the spectrum"));
+            #[cfg(feature = "lab-telemetry")]
+            if lab_enabled {
+                err.insert(
+                    "_lab".into(),
+                    build_lab_json(&LabJsonPayload::early_error(0, 0, "insufficient_data")),
+                );
+            }
             return err;
         };
         chosen.sort_by_key(|b| b.index);
@@ -4236,6 +5135,17 @@ impl SpectralAccumulator {
                     "error".into(),
                     json!("insufficient signal energy for spectral analysis"),
                 );
+                #[cfg(feature = "lab-telemetry")]
+                if lab_enabled {
+                    err.insert(
+                        "_lab".into(),
+                        build_lab_json(&LabJsonPayload::early_error(
+                            chosen.len() as u64,
+                            0,
+                            "insufficient_data",
+                        )),
+                    );
+                }
                 return err;
             }
             let st = act.len() >= 2;
@@ -4267,6 +5177,17 @@ impl SpectralAccumulator {
         if frames_est == 0 {
             let mut err = Map::new();
             err.insert("error".into(), json!("could not analyze the spectrum"));
+            #[cfg(feature = "lab-telemetry")]
+            if lab_enabled {
+                err.insert(
+                    "_lab".into(),
+                    build_lab_json(&LabJsonPayload::early_error(
+                        chosen.len() as u64,
+                        0,
+                        "insufficient_data",
+                    )),
+                );
+            }
             return err;
         }
 
@@ -4331,7 +5252,11 @@ impl SpectralAccumulator {
         let mut frames_unclip = 0usize;
         let mut frames_clipped = 0usize;
 
-        let mut psycho = PsychoacousticStftAccumulator::new(self.sr);
+        #[cfg(feature = "lab-telemetry")]
+        let lab_enabled = self.lab_telemetry;
+        #[cfg(not(feature = "lab-telemetry"))]
+        let lab_enabled = false;
+        let mut psycho = PsychoacousticStftAccumulator::new(self.sr, lab_enabled);
         psycho.reserve_frames(frames_est);
         let mut frames = 0usize;
 
@@ -4687,11 +5612,23 @@ impl SpectralAccumulator {
                 }
             }
             frames += n_frames_blk;
+            psycho.end_block_segment();
         }
 
         if frames == 0 {
             let mut err = Map::new();
             err.insert("error".into(), json!("could not analyze the spectrum"));
+            #[cfg(feature = "lab-telemetry")]
+            if lab_enabled {
+                err.insert(
+                    "_lab".into(),
+                    build_lab_json(&LabJsonPayload::early_error(
+                        chosen.len() as u64,
+                        0,
+                        "insufficient_data",
+                    )),
+                );
+            }
             return err;
         }
 
@@ -4718,7 +5655,8 @@ impl SpectralAccumulator {
             None
         };
 
-        let mut spectrum = spectral_metrics_3a(
+        let stage01_report = psycho.stage01_support(true);
+        let (mut spectrum, spec3a_lab) = spectral_metrics_3a_impl(
             &freqs,
             &mean_l,
             mean_r_opt.as_deref().unwrap_or(&mean_l),
@@ -4728,10 +5666,50 @@ impl SpectralAccumulator {
             mean_mid.as_deref(),
             mean_side.as_deref(),
             gain_noise,
+            lab_enabled,
+            Some(stage01_report),
         );
+        #[cfg(not(feature = "lab-telemetry"))]
+        let _ = &spec3a_lab;
         if spectrum.get("error").is_some_and(|v| !v.is_null()) {
+            #[cfg(feature = "lab-telemetry")]
+            if lab_enabled {
+                let is_invalid = spectrum
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.starts_with("invalid"));
+                let mut payload = LabJsonPayload::early_error(
+                    chosen.len() as u64,
+                    frames as u64,
+                    if is_invalid {
+                        "invalid"
+                    } else {
+                        "insufficient_data"
+                    },
+                );
+                if is_invalid {
+                    payload.non_finite_count = spec3a_lab.hires.non_finite_count.max(1);
+                    payload.hires.dsd_state = "invalid";
+                }
+                spectrum.insert("_lab".into(), build_lab_json(&payload));
+            }
             return spectrum;
         }
+
+        #[cfg(feature = "lab-telemetry")]
+        let (ultrasonic_flatness, ultrasonic_flatness_source, flatness_nfc, flatness_state_override) =
+            if lab_enabled {
+                compute_ultrasonic_flatness_opt(
+                    self.sr,
+                    &freqs,
+                    effective_stereo,
+                    &mean_l,
+                    mean_mid.as_deref(),
+                    mean_total_opt.as_deref(),
+                )
+            } else {
+                (None, None, 0u64, None)
+            };
 
         // Unclipped-frame Hi-Res brickwall probe (loudness-war CDs upsampled to >= 88.2 kHz).
         let already_bw = spectrum
@@ -4743,6 +5721,11 @@ impl SpectralAccumulator {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if track_hires_unclip
+            && stage01_report.state == UltrasonicSupportState::Valid
+            && spectrum
+                .get("ultrasonic_support_state")
+                .and_then(|v| v.as_str())
+                == Some("valid")
             && !already_bw
             && !already_dsd
             && ((frames_clipped as f64) / (frames.max(1) as f64)) >= 0.05
@@ -4841,6 +5824,16 @@ impl SpectralAccumulator {
         for (k, v) in psycho_sum.metrics {
             spectrum.insert(k, v);
         }
+        #[cfg(feature = "lab-telemetry")]
+        let mut ms_guard_reasons: Vec<&'static str> = Vec::new();
+        #[cfg(feature = "lab-telemetry")]
+        let ms_guard_arg = if lab_enabled {
+            Some(&mut ms_guard_reasons)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "lab-telemetry"))]
+        let ms_guard_arg: Option<&mut Vec<&'static str>> = None;
         apply_stationary_and_ms_guards(
             &mut spectrum,
             psycho_sum.ms_p95_db,
@@ -4850,6 +5843,7 @@ impl SpectralAccumulator {
             mean_side.as_deref(),
             gain_noise,
             self.sr,
+            ms_guard_arg,
         );
 
         if effective_stereo {
@@ -4884,6 +5878,8 @@ impl SpectralAccumulator {
 
         // Pillar 1: Lapped codec transform lattice (before post-lattice sfb21/IQR guards and SBR-QMF).
         let ceiling_val = spectrum.get("techo_hz").and_then(|v| v.as_i64()).unwrap_or(0);
+        #[cfg(feature = "lab-telemetry")]
+        let mut lat_lab = LatticeLabTelemetry::default();
         if (41000..=48000).contains(&self.sr) && ceiling_val >= 4500 {
             let unclip_blk = if self.saw_clipping {
                 self.unclipped_block
@@ -4892,6 +5888,27 @@ impl SpectralAccumulator {
             } else {
                 None
             };
+            #[cfg(feature = "lab-telemetry")]
+            let lat = if lab_enabled {
+                let (m, ll) = probe_lapped_codec_lattice_with_lab(
+                    &chosen,
+                    &mc_pair,
+                    self.sr,
+                    ceiling_val,
+                    unclip_blk,
+                );
+                lat_lab = ll;
+                m
+            } else {
+                probe_lapped_codec_lattice(
+                    &chosen,
+                    &mc_pair,
+                    self.sr,
+                    ceiling_val,
+                    unclip_blk,
+                )
+            };
+            #[cfg(not(feature = "lab-telemetry"))]
             let lat = probe_lapped_codec_lattice(
                 &chosen,
                 &mc_pair,
@@ -4903,9 +5920,33 @@ impl SpectralAccumulator {
                 spectrum.insert(k, v);
             }
         } else if self.sr >= 88200 && ceiling_val >= 4500 {
+            #[cfg(feature = "lab-telemetry")]
+            let lat = if lab_enabled {
+                let (m, ll) = probe_hires_lapped_codec_lattice_with_lab(
+                    &chosen,
+                    &mc_pair,
+                    self.sr,
+                    ceiling_val,
+                );
+                lat_lab = ll;
+                m
+            } else {
+                probe_hires_lapped_codec_lattice(&chosen, &mc_pair, self.sr, ceiling_val)
+            };
+            #[cfg(not(feature = "lab-telemetry"))]
             let lat = probe_hires_lapped_codec_lattice(&chosen, &mc_pair, self.sr, ceiling_val);
             for (k, v) in lat {
                 spectrum.insert(k, v);
+            }
+        } else {
+            #[cfg(feature = "lab-telemetry")]
+            if lab_enabled {
+                lat_lab.state = "not_run";
+                lat_lab.skip_reason = Some(if ceiling_val < 4500 {
+                    "low_ceiling"
+                } else {
+                    "unsupported_sample_rate"
+                });
             }
         }
 
@@ -4922,7 +5963,13 @@ impl SpectralAccumulator {
             .get("mdct_lattice_detected")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if ceiling_val < 12000 && smooth_ac && sfb21_gap_db < 42.0 && !lat_det {
+        #[cfg(feature = "lab-telemetry")]
+        let pre_acoustic_sfb21 = spectrum
+            .get("islas_mdct_sfb21")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let acoustic_sfb21_guard = ceiling_val < 12000 && smooth_ac && sfb21_gap_db < 42.0 && !lat_det;
+        if acoustic_sfb21_guard {
             spectrum.insert("islas_mdct_sfb21".into(), json!(false));
         }
 
@@ -4986,10 +6033,40 @@ impl SpectralAccumulator {
 
         // Pillar 2: Seamless HE-AAC SBR QMF replication.
         let is_far_cutoff = spectrum.get("clase_corte").and_then(|v| v.as_str()) == Some("far_cutoff");
+        #[cfg(feature = "lab-telemetry")]
+        let mut sbr_lab = SbrLabTelemetry::default();
         if self.sr >= 32000 && ceiling_val >= 5500 && !is_far_cutoff && !lat_det {
+            #[cfg(feature = "lab-telemetry")]
+            let sbr = if lab_enabled {
+                let (m, sl) = probe_sbr_qmf_from_chosen_with_lab(
+                    &chosen,
+                    &mc_pair,
+                    self.sr,
+                    ceiling_val,
+                );
+                sbr_lab = sl;
+                m
+            } else {
+                probe_sbr_qmf_from_chosen(&chosen, &mc_pair, self.sr, ceiling_val)
+            };
+            #[cfg(not(feature = "lab-telemetry"))]
             let sbr = probe_sbr_qmf_from_chosen(&chosen, &mc_pair, self.sr, ceiling_val);
             for (k, v) in sbr {
                 spectrum.insert(k, v);
+            }
+        } else {
+            #[cfg(feature = "lab-telemetry")]
+            if lab_enabled {
+                sbr_lab.state = "not_run";
+                sbr_lab.skip_reason = Some(if self.sr < 32000 {
+                    "low_sample_rate"
+                } else if ceiling_val < 5500 {
+                    "low_ceiling"
+                } else if is_far_cutoff {
+                    "far_cutoff"
+                } else {
+                    "lattice_detected"
+                });
             }
         }
 
@@ -5002,10 +6079,39 @@ impl SpectralAccumulator {
             .get("es_estacionario")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        #[cfg(feature = "lab-telemetry")]
+        let mut voc_lab = VocoderLabTelemetry::default();
         if self.sr >= 41000 && ceiling_val >= 4500 && !is_dsd {
+            #[cfg(feature = "lab-telemetry")]
+            let voc = if lab_enabled {
+                let (m, vl) = probe_neural_vocoder_from_chosen_with_lab(
+                    &chosen,
+                    &mc_pair,
+                    self.sr,
+                    is_dsd,
+                    is_stat,
+                );
+                voc_lab = vl;
+                m
+            } else {
+                probe_neural_vocoder_from_chosen(&chosen, &mc_pair, self.sr, is_dsd, is_stat)
+            };
+            #[cfg(not(feature = "lab-telemetry"))]
             let voc = probe_neural_vocoder_from_chosen(&chosen, &mc_pair, self.sr, is_dsd, is_stat);
             for (k, v) in voc {
                 spectrum.insert(k, v);
+            }
+        } else {
+            #[cfg(feature = "lab-telemetry")]
+            if lab_enabled {
+                voc_lab.state = "not_run";
+                voc_lab.skip_reason = Some(if is_dsd {
+                    "dsd_transfer"
+                } else if self.sr < 41000 {
+                    "low_sample_rate"
+                } else {
+                    "low_ceiling"
+                });
             }
         }
 
@@ -5018,6 +6124,8 @@ impl SpectralAccumulator {
             .get("sospecha_excitador_armonico")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        #[cfg(feature = "lab-telemetry")]
+        let mut fold_lab = FoldingLabTelemetry::default();
         if self.sr >= 41000
             && ceiling_val >= 8500
             && !is_dsd
@@ -5025,16 +6133,60 @@ impl SpectralAccumulator {
             && !sbr_det
             && !exc_det
         {
+            #[cfg(feature = "lab-telemetry")]
+            let fold = if lab_enabled {
+                let (m, fl) = probe_spectral_folding_from_chosen_with_lab(
+                    &chosen,
+                    &mc_pair,
+                    self.sr,
+                    is_dsd,
+                    is_stat,
+                );
+                fold_lab = fl;
+                m
+            } else {
+                probe_spectral_folding_from_chosen(&chosen, &mc_pair, self.sr, is_dsd, is_stat)
+            };
+            #[cfg(not(feature = "lab-telemetry"))]
             let fold =
                 probe_spectral_folding_from_chosen(&chosen, &mc_pair, self.sr, is_dsd, is_stat);
             for (k, v) in fold {
                 spectrum.insert(k, v);
             }
+        } else {
+            #[cfg(feature = "lab-telemetry")]
+            if lab_enabled {
+                fold_lab.state = "not_run";
+                fold_lab.skip_reason = Some(if is_dsd {
+                    "dsd_transfer"
+                } else if is_stat {
+                    "stationary"
+                } else if sbr_det {
+                    "sbr_detected"
+                } else if exc_det {
+                    "exciter_detected"
+                } else if self.sr < 41000 {
+                    "low_sample_rate"
+                } else {
+                    "low_ceiling"
+                });
+            }
         }
 
         if self.track_quiet_24 {
             if let Some((_, ref q_audio)) = self.quiet_block {
-                let q_res = analyze_quiet_24bit_floor(q_audio, self.channels, self.sr, is_stat);
+                let active_chs = if self.channels > 2 {
+                    Some(mc_pair.as_slice())
+                } else {
+                    None
+                };
+                let q_res = analyze_quiet_24bit_floor_channels(
+                    q_audio,
+                    self.channels,
+                    self.sr,
+                    is_stat,
+                    active_chs,
+                );
                 for (k, v) in q_res {
                     spectrum.insert(k, v);
                 }
@@ -5044,6 +6196,100 @@ impl SpectralAccumulator {
         let pe_mgd = compute_preecho_and_mgd(&chosen, &mc_pair, self.sr);
         for (k, v) in pe_mgd {
             spectrum.insert(k, v);
+        }
+
+        #[cfg(feature = "lab-telemetry")]
+        if lab_enabled {
+            let acoustic_sfb21_triggered = acoustic_sfb21_guard && pre_acoustic_sfb21;
+            let low_centroid_iqr_triggered = low_centroid_smooth_iqr && cur_iqr > 350.0;
+            let hires_rolloff_iqr_triggered = ms_guard_reasons.contains(&"hires_rolloff_iqr");
+            let acoustic_guard_triggered = acoustic_sfb21_triggered
+                || low_centroid_iqr_triggered
+                || hires_rolloff_iqr_triggered;
+
+            let mut guard_reasons: Vec<&'static str> = Vec::new();
+            for &r in &psycho_sum.stationary_guard_reasons {
+                if !guard_reasons.contains(&r) {
+                    guard_reasons.push(r);
+                }
+            }
+            for &r in &ms_guard_reasons {
+                if !guard_reasons.contains(&r) {
+                    guard_reasons.push(r);
+                }
+            }
+            if spec3a_lab.dsd_cutoff_cleared {
+                guard_reasons.push("dsd_cutoff_cleared");
+            }
+            if spec3a_lab.hires.dsd_masked_by_jump {
+                guard_reasons.push("hires_dsd_jump_masked");
+            }
+            if acoustic_sfb21_triggered {
+                guard_reasons.push("acoustic_sfb21");
+            }
+            if low_centroid_iqr_triggered {
+                guard_reasons.push("low_centroid_smooth_iqr");
+            }
+            if sbr_lab.suppressed_by_ceiling {
+                guard_reasons.push("sbr_ceiling_14500");
+            }
+            if voc_lab.hf_active_mask_triggered {
+                guard_reasons.push("vocoder_hf_active_mask");
+            }
+            if fold_lab.persistence_passed == Some(false) {
+                guard_reasons.push("folding_persistence_rejected");
+            }
+
+            let mut ultrasonic_support_state = psycho_sum.ultrasonic_support_state;
+            if let Some(ov) = flatness_state_override {
+                if ultrasonic_support_state != "invalid" {
+                    ultrasonic_support_state = ov;
+                }
+            }
+
+            let total_non_finite = spec3a_lab.hires.non_finite_count
+                + psycho_sum.non_finite_count
+                + flatness_nfc
+                + lat_lab.non_finite_count
+                + sbr_lab.non_finite_count
+                + voc_lab.non_finite_count
+                + fold_lab.non_finite_count;
+
+            let lat_families = lat_lab.families_attempted();
+            let payload = LabJsonPayload {
+                active_blocks_count: chosen.len() as u64,
+                n_stft_frames: frames as u64,
+                non_finite_count: total_non_finite,
+                raw_cutoff_hz: spec3a_lab.raw_cutoff_hz,
+                raw_cutoff_class: spec3a_lab.raw_cutoff_class,
+                raw_iqr_corte_hz: psycho_sum.raw_iqr_corte_hz,
+                iqr_state: psycho_sum.iqr_state,
+                iqr_fc_frames: psycho_sum.iqr_fc_frames,
+                raw_joint_stereo: spec3a_lab.raw_joint_stereo,
+                stationary_guard_triggered: psycho_sum.stationary_guard_triggered,
+                acoustic_guard_triggered,
+                guard_reasons,
+                sbr: sbr_lab,
+                vocoder: voc_lab,
+                folding: fold_lab,
+                lattice: lat_lab,
+                lattice_families_attempted: lat_families,
+                hires: spec3a_lab.hires,
+                dsd_contradictory_cutoff: spec3a_lab.dsd_contradictory_cutoff,
+                ultrasonic_support_state,
+                ultrasonic_frame_count: psycho_sum.ultrasonic_frame_count,
+                ultrasonic_p10_db: psycho_sum.ultrasonic_p10_db,
+                ultrasonic_p50_db: psycho_sum.ultrasonic_p50_db,
+                ultrasonic_p90_db: psycho_sum.ultrasonic_p90_db,
+                ultrasonic_abs_energy_db: psycho_sum.ultrasonic_abs_energy_db,
+                ultrasonic_excess_p10_db: psycho_sum.ultrasonic_excess_p10_db,
+                ultrasonic_flatness,
+                ultrasonic_flatness_source,
+                mod_corr_audible_ultrasonic: psycho_sum.mod_corr_audible_ultrasonic,
+                mod_corr_diff_audible_ultrasonic: psycho_sum.mod_corr_diff_audible_ultrasonic,
+                mod_corr_diff_pair_count: psycho_sum.mod_corr_diff_pair_count,
+            };
+            spectrum.insert("_lab".into(), build_lab_json(&payload));
         }
 
         spectrum
@@ -5063,6 +6309,7 @@ fn apply_stationary_and_ms_guards(
     mean_side: Option<&[f64]>,
     gain_noise: f64,
     sr: u32,
+    mut lab_guards: Option<&mut Vec<&'static str>>,
 ) {
     let is_stat = spectrum
         .get("es_estacionario")
@@ -5079,6 +6326,9 @@ fn apply_stationary_and_ms_guards(
             .unwrap_or(0.0);
         if js && d_ms < 2500.0 {
             spectrum.insert("sospecha_joint_stereo".into(), json!(false));
+            if let Some(ref mut g) = lab_guards {
+                g.push("stationary_joint_stereo");
+            }
         }
         let rel = spectrum
             .get("techo_rel_nyquist")
@@ -5095,6 +6345,9 @@ fn apply_stationary_and_ms_guards(
             .unwrap_or(0.0);
         if rel >= 0.88 && cls == Some("far_cutoff") && fc < 0.85 * ceil {
             CutoffAssessment::none().write_to_map(spectrum);
+            if let Some(ref mut g) = lab_guards {
+                g.push("stationary_far_cutoff");
+            }
         }
     }
 
@@ -5109,6 +6362,9 @@ fn apply_stationary_and_ms_guards(
         .unwrap_or(0.0);
     if opus_20k && ceiling_val > 20600 && drop_opus < 20.0 {
         spectrum.insert("sospecha_corte_opus_20k".into(), json!(false));
+        if let Some(ref mut g) = lab_guards {
+            g.push("opus_20k_ceiling_guard");
+        }
     }
 
     let hires_clean_rolloff = sr >= 88200
@@ -5128,6 +6384,9 @@ fn apply_stationary_and_ms_guards(
             .unwrap_or(0.0);
         if cur_iqr > 350.0 {
             spectrum.insert("iqr_corte_hz".into(), json!(350.0));
+            if let Some(ref mut g) = lab_guards {
+                g.push("hires_rolloff_iqr");
+            }
         }
     }
 
@@ -5145,32 +6404,46 @@ fn apply_stationary_and_ms_guards(
     let mut narrow_midrange_stereo = false;
 
     if let (Some(mm), Some(ms)) = (mean_mid, mean_side) {
-        let diff_ms_db: Vec<f64> = mm
-            .iter()
-            .zip(ms.iter())
-            .map(|(&m, &s)| 10.0 * (m.max(FLOOR_F64) / s.max(FLOOR_F64)).log10())
-            .collect();
-        let (mr0, mr1) = freq_slice(freqs, 2000.0, Some(8000.0), true);
-        if mr1 > mr0 {
-            let med_mr = median_f64(&diff_ms_db[mr0..mr1]);
-            narrow_midrange_stereo = med_mr.is_finite() && med_mr >= 14.5;
-        }
-        if delta_cutoff < 800.0 && ms_p95.is_finite() && ms_p95 < 42.0 {
-            centered_hf_vocal = has_centered_upper_mid_vocal(freqs, &diff_ms_db);
-        }
-        if hires_clean_rolloff && delta_cutoff < 500.0 {
-            let (u0, u1) =
-                freq_slice(freqs, 24000.0, Some(36000.0_f64.min((sr as f64) * 0.42)), true);
-            if u1 > u0 {
-                let mid_us = spectrum_dbfs(&mm[u0..u1], gain_noise);
-                let side_us = spectrum_dbfs(&ms[u0..u1], gain_noise);
-                let diff_us: Vec<f64> = mid_us
-                    .iter()
-                    .zip(side_us.iter())
-                    .map(|(&m, &s)| m - s)
-                    .collect();
-                hires_ultrasonic_stereo =
-                    median_f64(&side_us) > -85.0 && median_f64(&diff_us) < 12.0;
+        if mm.len() == freqs.len()
+            && ms.len() == freqs.len()
+            && is_valid_power_slice_f64(mm)
+            && is_valid_power_slice_f64(ms)
+        {
+            let diff_ms_db: Vec<f64> = mm
+                .iter()
+                .zip(ms.iter())
+                .map(|(&m, &s)| 10.0 * (m.max(FLOOR_F64) / s.max(FLOOR_F64)).log10())
+                .collect();
+            let (mr0, mr1) = freq_slice(freqs, 2000.0, Some(8000.0), true);
+            if mr1 > mr0 {
+                let med_mr = median_f64(&diff_ms_db[mr0..mr1]);
+                narrow_midrange_stereo = med_mr.is_finite() && med_mr >= 14.5;
+            }
+            if delta_cutoff < 800.0 && ms_p95.is_finite() && ms_p95 < 42.0 {
+                centered_hf_vocal = has_centered_upper_mid_vocal(freqs, &diff_ms_db);
+            }
+            if hires_clean_rolloff
+                && delta_cutoff < 500.0
+                && gain_noise.is_finite()
+                && gain_noise > 0.0
+            {
+                let (u0, u1) =
+                    freq_slice(freqs, 24000.0, Some(36000.0_f64.min((sr as f64) * 0.42)), true);
+                if u1 > u0 {
+                    let mid_us = spectrum_dbfs(&mm[u0..u1], gain_noise);
+                    let side_us = spectrum_dbfs(&ms[u0..u1], gain_noise);
+                    let diff_us: Vec<f64> = mid_us
+                        .iter()
+                        .zip(side_us.iter())
+                        .map(|(&m, &s)| m - s)
+                        .collect();
+                    let med_side = median_f64(&side_us);
+                    let med_diff = median_f64(&diff_us);
+                    hires_ultrasonic_stereo = med_side.is_finite()
+                        && med_diff.is_finite()
+                        && med_side > -85.0
+                        && med_diff < 12.0;
+                }
             }
         }
     }
@@ -5198,6 +6471,346 @@ fn apply_stationary_and_ms_guards(
             spectrum.insert("caida_side_agudos_db".into(), json!(round_half_even(ms_p95, 2)));
         }
     }
+}
+
+#[cfg(feature = "lab-telemetry")]
+fn compute_ultrasonic_flatness_opt(
+    sr: u32,
+    freqs: &[f64],
+    effective_stereo: bool,
+    mean_l: &[f64],
+    mean_mid: Option<&[f64]>,
+    mean_total: Option<&[f64]>,
+) -> (Option<f64>, Option<&'static str>, u64, Option<&'static str>) {
+    if sr < 88200 {
+        return (None, None, 0, None);
+    }
+    let (u0, u1) = freq_slice(
+        freqs,
+        24000.0,
+        Some(42000.0_f64.min((sr as f64) * 0.45)),
+        true,
+    );
+    if u1 <= u0 {
+        return (None, None, 0, Some("insufficient_data"));
+    }
+    let floor_gate = (FLOOR_F32 as f64) * 2.0;
+    // Validate domain inside [u0..u1] BEFORE applying floor_gate so invalid data
+    // (NaN, +-inf, negative power) is never misclassified as legitimate silence.
+    let picked: Option<(&[f64], &'static str)> = if effective_stereo {
+        if let (Some(mm), Some(mt)) = (mean_mid, mean_total) {
+            if mm.len() < u1 || !mm[u0..u1].iter().all(|&p| is_valid_power_f64(p)) {
+                return (None, None, 1, Some("invalid"));
+            }
+            let max_mid = mm[u0..u1].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if max_mid > floor_gate {
+                Some((mm, "mid"))
+            } else {
+                if mt.len() < u1 || !mt[u0..u1].iter().all(|&p| is_valid_power_f64(p)) {
+                    return (None, None, 1, Some("invalid"));
+                }
+                let max_tot = mt[u0..u1].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                if max_tot > floor_gate {
+                    Some((mt, "total_fallback"))
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        if mean_l.len() < u1 || !mean_l[u0..u1].iter().all(|&p| is_valid_power_f64(p)) {
+            return (None, None, 1, Some("invalid"));
+        }
+        let max_l = mean_l[u0..u1]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        if max_l > floor_gate {
+            Some((mean_l, "mono"))
+        } else {
+            None
+        }
+    };
+    if let Some((spec_ref, src)) = picked {
+        let n_u = (u1 - u0) as f64;
+        let sum_ln: f64 = spec_ref[u0..u1].iter().map(|&p| p.max(FLOOR_F64).ln()).sum();
+        let sum_lin: f64 = spec_ref[u0..u1].iter().map(|&p| p.max(FLOOR_F64)).sum();
+        let ratio_fl = (sum_ln / n_u).exp() / (sum_lin / n_u);
+        if ratio_fl.is_finite() {
+            (Some(ratio_fl.clamp(0.0, 1.0)), Some(src), 0, None)
+        } else {
+            (None, None, 1, Some("invalid"))
+        }
+    } else {
+        (None, None, 0, Some("insufficient_data"))
+    }
+}
+
+#[cfg(feature = "lab-telemetry")]
+struct LabJsonPayload {
+    active_blocks_count: u64,
+    n_stft_frames: u64,
+    non_finite_count: u64,
+    raw_cutoff_hz: Option<i64>,
+    raw_cutoff_class: Option<&'static str>,
+    raw_iqr_corte_hz: Option<f64>,
+    iqr_state: &'static str,
+    iqr_fc_frames: u64,
+    raw_joint_stereo: bool,
+    stationary_guard_triggered: bool,
+    acoustic_guard_triggered: bool,
+    guard_reasons: Vec<&'static str>,
+    sbr: SbrLabTelemetry,
+    vocoder: VocoderLabTelemetry,
+    folding: FoldingLabTelemetry,
+    lattice: LatticeLabTelemetry,
+    lattice_families_attempted: Vec<&'static str>,
+    hires: HiresLabTelemetry,
+    dsd_contradictory_cutoff: bool,
+    ultrasonic_support_state: &'static str,
+    ultrasonic_frame_count: u64,
+    ultrasonic_p10_db: Option<f64>,
+    ultrasonic_p50_db: Option<f64>,
+    ultrasonic_p90_db: Option<f64>,
+    ultrasonic_abs_energy_db: Option<f64>,
+    ultrasonic_excess_p10_db: Option<f64>,
+    ultrasonic_flatness: Option<f64>,
+    ultrasonic_flatness_source: Option<&'static str>,
+    mod_corr_audible_ultrasonic: Option<f64>,
+    mod_corr_diff_audible_ultrasonic: Option<f64>,
+    mod_corr_diff_pair_count: u64,
+}
+
+#[cfg(feature = "lab-telemetry")]
+impl LabJsonPayload {
+    fn early_error(active_blocks_count: u64, n_stft_frames: u64, probe_state: &'static str) -> Self {
+        let mut sbr = SbrLabTelemetry::default();
+        let mut vocoder = VocoderLabTelemetry::default();
+        let mut folding = FoldingLabTelemetry::default();
+        let mut lattice = LatticeLabTelemetry::default();
+        let mut hires = HiresLabTelemetry::default();
+        sbr.state = "not_run";
+        vocoder.state = "not_run";
+        folding.state = "not_run";
+        lattice.state = "not_run";
+        hires.dsd_state = "not_run";
+        Self {
+            active_blocks_count,
+            n_stft_frames,
+            non_finite_count: 0,
+            raw_cutoff_hz: None,
+            raw_cutoff_class: None,
+            raw_iqr_corte_hz: None,
+            iqr_state: probe_state,
+            iqr_fc_frames: 0,
+            raw_joint_stereo: false,
+            stationary_guard_triggered: false,
+            acoustic_guard_triggered: false,
+            guard_reasons: Vec::new(),
+            sbr,
+            vocoder,
+            folding,
+            lattice,
+            lattice_families_attempted: Vec::new(),
+            hires,
+            dsd_contradictory_cutoff: false,
+            ultrasonic_support_state: probe_state,
+            ultrasonic_frame_count: 0,
+            ultrasonic_p10_db: None,
+            ultrasonic_p50_db: None,
+            ultrasonic_p90_db: None,
+            ultrasonic_abs_energy_db: None,
+            ultrasonic_excess_p10_db: None,
+            ultrasonic_flatness: None,
+            ultrasonic_flatness_source: None,
+            mod_corr_audible_ultrasonic: None,
+            mod_corr_diff_audible_ultrasonic: None,
+            mod_corr_diff_pair_count: 0,
+        }
+    }
+}
+
+#[cfg(feature = "lab-telemetry")]
+fn build_lab_json(p: &LabJsonPayload) -> Value {
+    let mut m = Map::new();
+    // Metadata & execution context
+    m.insert("lab_schema_version".into(), json!("18.0-lab-1"));
+    m.insert("active_blocks_count".into(), json!(p.active_blocks_count));
+    m.insert("n_stft_frames".into(), json!(p.n_stft_frames));
+    m.insert("non_finite_count".into(), json!(p.non_finite_count));
+
+    // Raw cutoff, IQR, joint stereo, and guards
+    m.insert("raw_cutoff_hz".into(), json!(p.raw_cutoff_hz));
+    m.insert("raw_cutoff_class".into(), json!(p.raw_cutoff_class));
+    m.insert("raw_iqr_corte_hz".into(), json!(p.raw_iqr_corte_hz));
+    m.insert("iqr_state".into(), json!(p.iqr_state));
+    m.insert("iqr_fc_frames".into(), json!(p.iqr_fc_frames));
+    m.insert("raw_joint_stereo".into(), json!(p.raw_joint_stereo));
+    m.insert("stationary_guard_triggered".into(), json!(p.stationary_guard_triggered));
+    m.insert("acoustic_guard_triggered".into(), json!(p.acoustic_guard_triggered));
+    m.insert("guard_reasons".into(), json!(p.guard_reasons));
+
+    // SBR QMF telemetry
+    m.insert("sbr_skipped".into(), json!(p.sbr.skipped));
+    m.insert("sbr_state".into(), json!(p.sbr.state));
+    m.insert("sbr_skip_reason".into(), json!(p.sbr.skip_reason));
+    m.insert("sbr_qmf_raw_corr".into(), json!(p.sbr.raw_corr));
+    m.insert("sbr_qmf_raw_z".into(), json!(p.sbr.raw_z));
+    m.insert("sbr_suppressed_by_ceiling".into(), json!(p.sbr.suppressed_by_ceiling));
+
+    // Neural vocoder & EnCodec 1200 Hz telemetry
+    m.insert("vocoder_skipped".into(), json!(p.vocoder.skipped));
+    m.insert("vocoder_state".into(), json!(p.vocoder.state));
+    m.insert("vocoder_skip_reason".into(), json!(p.vocoder.skip_reason));
+    m.insert("vocoder_raw_ph_diff".into(), json!(p.vocoder.raw_ph_diff));
+    m.insert("vocoder_masked_ph_diff".into(), json!(p.vocoder.masked_ph_diff));
+    m.insert("vocoder_hf_active_ratio".into(), json!(p.vocoder.hf_active_ratio));
+    m.insert(
+        "vocoder_hf_active_mask_triggered".into(),
+        json!(p.vocoder.hf_active_mask_triggered),
+    );
+    m.insert("vocoder_raw_hf_comb_z".into(), json!(p.vocoder.raw_hf_comb_z));
+    m.insert(
+        "vocoder_raw_hf_comb_spacing_hz".into(),
+        json!(p.vocoder.raw_hf_comb_spacing_hz),
+    );
+    m.insert("vocoder_raw_comb_diff".into(), json!(p.vocoder.raw_comb_diff));
+    m.insert("vocoder_raw_cb_diff".into(), json!(p.vocoder.raw_cb_diff));
+    m.insert("encodec_1200_evaluated".into(), json!(p.vocoder.encodec_1200_evaluated));
+    m.insert("encodec_1200_raw_z".into(), json!(p.vocoder.encodec_1200_raw_z));
+    m.insert(
+        "encodec_1200_detected_raw".into(),
+        json!(p.vocoder.encodec_1200_detected_raw),
+    );
+    m.insert("encodec_1200_promoted".into(), json!(p.vocoder.encodec_1200_promoted));
+    m.insert("encodec_1200_peak_db".into(), json!(p.vocoder.encodec_1200_peak_db));
+    m.insert(
+        "encodec_1200_prominence_db".into(),
+        json!(p.vocoder.encodec_1200_prominence_db),
+    );
+    m.insert(
+        "encodec_1200_upper_prominence_db".into(),
+        json!(p.vocoder.encodec_1200_upper_prominence_db),
+    );
+    m.insert("encodec_1200_dom_ok".into(), json!(p.vocoder.encodec_1200_dom_ok));
+    m.insert("encodec_1200_dom_ratio".into(), json!(p.vocoder.encodec_1200_dom_ratio));
+    m.insert("encodec_1200_h3".into(), json!(p.vocoder.encodec_1200_h3));
+    m.insert("encodec_1200_hu".into(), json!(p.vocoder.encodec_1200_hu));
+    m.insert(
+        "vocoder_second_block_attempted".into(),
+        json!(p.vocoder.second_block_attempted),
+    );
+    m.insert(
+        "vocoder_second_block_outcome".into(),
+        json!(p.vocoder.second_block_outcome),
+    );
+    m.insert(
+        "vocoder_second_block_raw_ph_diff".into(),
+        json!(p.vocoder.second_block_raw_ph_diff),
+    );
+    m.insert(
+        "vocoder_second_block_raw_hf_comb_z".into(),
+        json!(p.vocoder.second_block_raw_hf_comb_z),
+    );
+    m.insert(
+        "vocoder_second_block_encodec_z".into(),
+        json!(p.vocoder.second_block_encodec_z),
+    );
+
+    // 2D spectral folding telemetry
+    m.insert("folding_skipped".into(), json!(p.folding.skipped));
+    m.insert("folding_state".into(), json!(p.folding.state));
+    m.insert("folding_skip_reason".into(), json!(p.folding.skip_reason));
+    m.insert("folding_raw_corr".into(), json!(p.folding.raw_corr));
+    m.insert("folding_raw_z".into(), json!(p.folding.raw_z));
+    m.insert("folding_raw_pivot_hz".into(), json!(p.folding.raw_pivot_hz));
+    m.insert("folding_eligible_blocks".into(), json!(p.folding.eligible_blocks));
+    m.insert(
+        "folding_extra_blocks_attempted".into(),
+        json!(p.folding.extra_blocks_attempted),
+    );
+    m.insert("folding_positive_blocks".into(), json!(p.folding.positive_blocks));
+    m.insert("folding_consistent_hits".into(), json!(p.folding.consistent_hits));
+    m.insert(
+        "folding_persistence_passed".into(),
+        json!(p.folding.persistence_passed),
+    );
+
+    // Lapped codec lattice telemetry
+    m.insert("lattice_state".into(), json!(p.lattice.state));
+    m.insert("lattice_skip_reason".into(), json!(p.lattice.skip_reason));
+    m.insert("lattice_probe_count".into(), json!(p.lattice.probe_count));
+    m.insert("lattice_grid_evals".into(), json!(p.lattice.probe_count));
+    m.insert("lattice_effective_blocks".into(), json!(p.lattice.effective_blocks));
+    m.insert("lattice_candidate_evals".into(), json!(p.lattice.candidate_evals));
+    m.insert(
+        "lattice_families_attempted".into(),
+        json!(p.lattice_families_attempted),
+    );
+    m.insert(
+        "lattice_unsupported_rate_count".into(),
+        json!(p.lattice.unsupported_rate_count),
+    );
+    m.insert(
+        "lattice_insufficient_len_count".into(),
+        json!(p.lattice.insufficient_len_count),
+    );
+    m.insert("lattice_early_return".into(), json!(p.lattice.early_return));
+    m.insert(
+        "lattice_early_return_family".into(),
+        json!(p.lattice.early_return_family),
+    );
+    m.insert("lattice_best_z_unclipped".into(), json!(p.lattice.best_z_unclipped));
+    m.insert("lattice_wma_ran".into(), json!(p.lattice.wma_ran));
+    m.insert("lattice_wma_z".into(), json!(p.lattice.wma_z));
+    m.insert("lattice_wma_raw_z".into(), json!(p.lattice.wma_raw_z));
+    m.insert("lattice_wma_eligible".into(), json!(p.lattice.wma_eligible));
+    m.insert("lattice_wma_guard_passed".into(), json!(p.lattice.wma_guard_passed));
+    m.insert("lattice_celt_raw_z".into(), json!(p.lattice.celt_raw_z));
+    m.insert("lattice_celt_reported_z".into(), json!(p.lattice.celt_reported_z));
+    m.insert(
+        "lattice_celt_coarse_gate_passed".into(),
+        json!(p.lattice.celt_coarse_gate_passed),
+    );
+
+    // Hi-Res, DSD, and ultrasonic telemetry
+    m.insert("dsd_state".into(), json!(p.hires.dsd_state));
+    m.insert("dsd_raw_profile".into(), json!(p.hires.dsd_raw_profile));
+    m.insert("dsd_masked_by_jump".into(), json!(p.hires.dsd_masked_by_jump));
+    m.insert("dsd_contradictory_cutoff".into(), json!(p.dsd_contradictory_cutoff));
+    m.insert("dsd_raw_slope_db_khz".into(), json!(p.hires.dsd_raw_slope_db_khz));
+    m.insert("dsd_raw_rise_db".into(), json!(p.hires.dsd_raw_rise_db));
+    m.insert("dsd_raw_monotonic".into(), json!(p.hires.dsd_raw_monotonic));
+    m.insert("hires_raw_jump_db".into(), json!(p.hires.hires_raw_jump_db));
+    m.insert(
+        "ultrasonic_support_state".into(),
+        json!(p.ultrasonic_support_state),
+    );
+    m.insert("ultrasonic_frame_count".into(), json!(p.ultrasonic_frame_count));
+    m.insert("ultrasonic_p10_db".into(), json!(p.ultrasonic_p10_db));
+    m.insert("ultrasonic_p50_db".into(), json!(p.ultrasonic_p50_db));
+    m.insert("ultrasonic_p90_db".into(), json!(p.ultrasonic_p90_db));
+    m.insert("ultrasonic_abs_energy_db".into(), json!(p.ultrasonic_abs_energy_db));
+    m.insert("ultrasonic_excess_p10_db".into(), json!(p.ultrasonic_excess_p10_db));
+    m.insert("ultrasonic_flatness".into(), json!(p.ultrasonic_flatness));
+    m.insert("ultrasonic_flatness_source".into(), json!(p.ultrasonic_flatness_source));
+    m.insert(
+        "mod_corr_audible_ultrasonic".into(),
+        json!(p.mod_corr_audible_ultrasonic),
+    );
+    m.insert(
+        "mod_corr_diff_audible_ultrasonic".into(),
+        json!(p.mod_corr_diff_audible_ultrasonic),
+    );
+    m.insert(
+        "mod_corr_diff_pair_count".into(),
+        json!(p.mod_corr_diff_pair_count),
+    );
+    m.insert("mod_corr_method".into(), json!("levels+contiguous_first_diff"));
+
+    Value::Object(m)
 }
 
 #[cfg(test)]
@@ -5534,6 +7147,347 @@ mod tests {
             }
 
             assert_eq!(acc_inter.finalize_3a(), acc_planar.finalize_3a());
+        }
+    }
+
+    #[cfg(feature = "lab-telemetry")]
+    #[test]
+    fn ultrasonic_flatness_handles_antiphase_and_floor_clamped_fallback() {
+        let freqs: Vec<f64> = (0..512).map(|k| (k as f64) * 48000.0 / 512.0).collect();
+        let floor_spec = vec![FLOOR_F32 as f64; freqs.len()];
+        // Both Mid and Total floor-clamped -> returns None + insufficient_data instead of synthetic 1.0.
+        let (fl, src, nfc, ov) = compute_ultrasonic_flatness_opt(
+            96000,
+            &freqs,
+            true,
+            &floor_spec,
+            Some(&floor_spec),
+            Some(&floor_spec),
+        );
+        assert!(fl.is_none());
+        assert!(src.is_none());
+        assert_eq!(nfc, 0);
+        assert_eq!(ov, Some("insufficient_data"));
+
+        // Antiphase Mid floor-clamped, Total has valid non-flat ultrasonic energy -> total_fallback.
+        let total_spec: Vec<f64> = freqs
+            .iter()
+            .enumerate()
+            .map(|(k, _)| if k % 2 == 0 { 1e-4 } else { 1e-7 })
+            .collect();
+        let (fl_fb, src_fb, nfc_fb, ov_fb) = compute_ultrasonic_flatness_opt(
+            96000,
+            &freqs,
+            true,
+            &floor_spec,
+            Some(&floor_spec),
+            Some(&total_spec),
+        );
+        assert!(fl_fb.is_some());
+        assert!(fl_fb.unwrap() < 0.5);
+        assert_eq!(src_fb, Some("total_fallback"));
+        assert_eq!(nfc_fb, 0);
+        assert!(ov_fb.is_none());
+    }
+
+    #[test]
+    fn stage01_remediation_separates_spectral_from_diff_and_rejects_out_of_mask_nan() {
+        let f: Vec<f64> = (0..=2048).map(|i| (i as f64) * 96000.0 / 4096.0).collect();
+        let w = periodic_hann_f32(4096);
+        let full = vec![0.00001_f32; 2049];
+
+        // 1. 4 active frames + discontinuity (block reset or silence) + 5 active frames:
+        //    spectral_valid_frames = 9 (Valid) while diff_pairs = 7 (diff_state = InsufficientSupport).
+        for mode in 0..5 {
+            let mut a = PsychoacousticStftAccumulator::new(96000, true);
+            for _ in 0..4 {
+                a.add_frame(&full, &f, &w, None);
+            }
+            if mode == 0 {
+                a.end_block_segment();
+            } else {
+                let p = vec![[0.0, 0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN][mode]; 2049];
+                a.add_frame(&p, &f, &w, None);
+            }
+            for _ in 0..5 {
+                a.add_frame(&full, &f, &w, None);
+            }
+            let rep = a.stage01_support(true);
+            assert_eq!((rep.valid_frames, rep.diff_pairs), (9, 7));
+            if mode < 2 {
+                assert_eq!(rep.spectral_valid_frames, 9);
+                assert_eq!(rep.state, UltrasonicSupportState::Valid);
+                assert_eq!(rep.diff_state, UltrasonicSupportState::InsufficientSupport);
+            } else {
+                assert_eq!(rep.state, UltrasonicSupportState::NotEvaluable);
+                assert_eq!(rep.diff_state, UltrasonicSupportState::NotEvaluable);
+            }
+        }
+
+        // 2. Out-of-mask NaN (bin 1400, outside 4-11 kHz) must produce NotEvaluable and
+        //    spectrum_dbfs must preserve NaN rather than silently clamping to FLOOR_F64.
+        let mut a = PsychoacousticStftAccumulator::new(96000, true);
+        let mut v = full.clone();
+        v[1400] = f32::NAN;
+        for _ in 0..9 {
+            a.add_frame(&v, &f, &w, None);
+        }
+        let rep_nan = a.stage01_support(true);
+        assert_eq!(rep_nan.state, UltrasonicSupportState::NotEvaluable);
+        assert_eq!(rep_nan.diff_state, UltrasonicSupportState::NotEvaluable);
+
+        let mut p = vec![1.0_f64; 2049];
+        p[1400] = f64::NAN;
+        let db = spectrum_dbfs(&p, white_noise_gain(4096, &w));
+        assert!(db[1400].is_nan(), "spectrum_dbfs must not mask NaN to floor");
+        assert!(db[100].is_finite());
+
+        // 3. 4-11 kHz notched out, strong 11-20.8 kHz passband: spectral Valid, diff InsufficientSupport.
+        let mut pb_only = vec![0.0_f32; 2049];
+        for (i, &hz) in f.iter().enumerate() {
+            if (11500.0..=20500.0).contains(&hz) {
+                pb_only[i] = 0.00001_f32;
+            }
+        }
+        let mut a_pb = PsychoacousticStftAccumulator::new(96000, true);
+        for _ in 0..10 {
+            a_pb.add_frame(&pb_only, &f, &w, None);
+        }
+        let rep_pb = a_pb.stage01_support(true);
+        assert_eq!(rep_pb.spectral_valid_frames, 10);
+        assert_eq!(rep_pb.valid_frames, 0);
+        assert_eq!(rep_pb.diff_pairs, 0);
+        assert_eq!(rep_pb.state, UltrasonicSupportState::Valid);
+        assert_eq!(rep_pb.diff_state, UltrasonicSupportState::InsufficientSupport);
+    }
+
+    #[test]
+    fn nh1_astra_nan_counterexample_matrix_and_gain_invariants() {
+        use crate::verdict::{calculate_score, Verdict};
+
+        let f: Vec<f64> = (0..=2048).map(|i| (i as f64) * 96000.0 / 4096.0).collect();
+        let w = periodic_hann_f32(4096);
+        let g = white_noise_gain(4096, &w);
+        let v = vec![1e-6_f64; 2049];
+
+        // Bit-exact preservation on finite non-negative power (including exact zero and subnormal).
+        for x in [0.0, f64::MIN_POSITIVE * 0.5, 1e-35, 1e-28, 1e-13, 0.2, 1.0] {
+            assert_eq!(
+                spectrum_dbfs(&[x], g)[0],
+                10.0 * (x.max(FLOOR_F64) / g).log10()
+            );
+        }
+        // Invalid power values and invalid gains must yield NaN (never floor or gain=1.0).
+        for z in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1e-30, -1.0] {
+            assert!(spectrum_dbfs(&[z], g)[0].is_nan(), "input={z}");
+        }
+        for bad_g in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(spectrum_dbfs(&[1e-6], bad_g)[0].is_nan(), "bad_gain={bad_g}");
+        }
+
+        let cases = [
+            ("clean", 48001.0, 0.0),
+            ("nan_total", 21800.0, f64::NAN),
+            ("nan_all", 21800.0, f64::NAN),
+            ("nan_audible", 15500.0, f64::NAN),
+            ("inf_total", 21800.0, f64::INFINITY),
+            ("neg_inf_total", 21800.0, f64::NEG_INFINITY),
+            ("neg_power_audible", 15500.0, -1e-6),
+            ("inf_gain", 48001.0, 0.0),
+            ("nan_gain", 48001.0, 0.0),
+            ("zero_gain", 48001.0, 0.0),
+            ("neg_gain", 48001.0, 0.0),
+        ];
+
+        for (tag, cut, z) in cases {
+            let mut t = v.clone();
+            for i in 0..t.len() {
+                if f[i] > cut {
+                    t[i] = z;
+                }
+            }
+            let gain = match tag {
+                "inf_gain" => f64::INFINITY,
+                "nan_gain" => f64::NAN,
+                "zero_gain" => 0.0,
+                "neg_gain" => -g,
+                _ => g,
+            };
+            let u = if tag == "nan_all" || tag == "nan_audible" || tag == "neg_power_audible" {
+                &t
+            } else {
+                &v
+            };
+            let mut a = PsychoacousticStftAccumulator::new(96000, true);
+            for _ in 0..9 {
+                a.add_frame(&vec![1e-6_f32; 2049], &f, &w, None);
+            }
+            for gated in [false, true] {
+                let mut s = if gated {
+                    spectral_metrics_3a_impl(
+                        &f,
+                        u,
+                        u,
+                        96000,
+                        true,
+                        &t,
+                        Some(u),
+                        Some(u),
+                        gain,
+                        true,
+                        Some(a.stage01_support(true)),
+                    )
+                    .0
+                } else {
+                    spectral_metrics_3a(&f, u, u, 96000, true, &t, Some(u), Some(u), gain)
+                };
+                let meta = json!({"sample_rate": 96000, "bits_per_sample": 24});
+                let ev = calculate_score(meta.as_object().unwrap(), &mut s, &Map::new());
+                if tag == "clean" {
+                    assert_eq!(ev.verdict, Verdict::GenuineLossless);
+                    assert!(ev.finding_codes.is_empty());
+                    assert!(s.get("error").is_some_and(Value::is_null));
+                } else {
+                    let err_msg = s
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    assert!(
+                        err_msg.starts_with("invalid "),
+                        "case={tag} gated={gated}: expected distinct invalid error, got {err_msg:?}"
+                    );
+                    assert!(
+                        s.get("frecuencia_corte").is_none(),
+                        "case={tag} gated={gated}: must not emit fabricated cutoff"
+                    );
+                    assert_eq!(
+                        s.get("ultrasonic_support_state").and_then(Value::as_str),
+                        Some("not_evaluable"),
+                        "case={tag} gated={gated}: must explicitly mark ultrasonic not_evaluable"
+                    );
+                    assert_eq!(
+                        ev.verdict,
+                        Verdict::Indeterminate,
+                        "case={tag} gated={gated}: must not emit favorable or adverse verdict"
+                    );
+                    assert_eq!(ev.score, 0.0);
+                    assert!(
+                        ev.finding_codes.is_empty(),
+                        "case={tag} gated={gated}: must not emit spurious findings: {:?}",
+                        ev.finding_codes
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nh1_psycho_rejects_invalid_frame_before_pushing_and_simd_matches_scalar() {
+        let f: Vec<f64> = (0..=2048).map(|i| (i as f64) * 44100.0 / 4096.0).collect();
+        let w = periodic_hann_f32(4096);
+        let mut a = PsychoacousticStftAccumulator::new(44100, true);
+
+        // Inject NaN strictly inside 16-19.5 kHz while 4-11 kHz is valid and loud.
+        let mut bad_nan = vec![1e-4_f32; 2049];
+        bad_nan[1650] = f32::NAN;
+        a.add_frame(&bad_nan, &f, &w, None);
+        assert!(a.stage01_non_finite);
+        assert!(
+            a.e_16_195.is_empty() && a.e_202_218.is_empty(),
+            "invalid frame must not push masked dB values into mod_sl vectors"
+        );
+
+        // Negative/NaN power inside power_side M/S bands (2-8 kHz) must invalidate M/S collapse
+        // WITHOUT dropping valid Total-derived frames or tainting Stage 0.1 support (C2).
+        let mut a2 = PsychoacousticStftAccumulator::new(44100, true);
+        let good = vec![1e-4_f32; 2049];
+        let mut bad_side_inband = vec![1e-5_f32; 2049];
+        bad_side_inband[500] = -1e-6_f32; // ~5.38 kHz, inside M/S 2-8 kHz band
+        a2.add_frame(&good, &f, &w, Some(&bad_side_inband));
+        assert!(!a2.stage01_non_finite);
+        assert!(a2.ms_side_invalid);
+        assert_eq!(a2.frames, 1);
+        assert!(a2.ms_excess.is_empty());
+
+        // Out-of-band power_side corruption (>16.5 kHz) must not even taint M/S collapse.
+        let mut a3 = PsychoacousticStftAccumulator::new(96000, true);
+        let f96: Vec<f64> = (0..=2048).map(|i| (i as f64) * 96000.0 / 4096.0).collect();
+        let mut bad_side_oob = vec![1e-5_f32; 2049];
+        bad_side_oob[2000] = f32::NAN; // 46,875 Hz, outside M/S bands
+        for _ in 0..9 {
+            a3.add_frame(&good, &f96, &w, Some(&bad_side_oob));
+        }
+        let rep3 = a3.stage01_support(true);
+        assert!(!a3.stage01_non_finite);
+        assert!(!a3.ms_side_invalid);
+        assert_eq!(rep3.state, UltrasonicSupportState::Valid);
+        assert_eq!(rep3.diff_state, UltrasonicSupportState::Valid);
+        assert_eq!(rep3.spectral_valid_frames, 9);
+        assert_eq!(rep3.valid_frames, 9);
+        assert_eq!(rep3.diff_pairs, 8);
+
+        // SIMD vs scalar parity on mean_db_prod8 across finite, zero, subnormal, huge, and invalid inputs.
+        let finite_vecs: [&[f32]; 4] = [
+            &[0.0_f32; 16],
+            &[f32::MIN_POSITIVE * 0.25; 16],
+            &[1e-6, 1e-4, 1e-2, 1.0, 1e-12, 0.0, 1e-30, 0.5, 0.25, 1e-8],
+            &[1e30_f32; 16],
+        ];
+        for sl in finite_vecs {
+            let d = mean_db_prod8(sl);
+            let s = mean_db_prod8_scalar(sl);
+            assert!(d.is_finite() && s.is_finite());
+            assert!(
+                (d - s).abs() <= 1e-11,
+                "mean_db_prod8 dispatch={d} vs scalar={s}"
+            );
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1e-12_f32] {
+            let mut v = vec![1e-4_f32; 16];
+            v[7] = bad;
+            assert!(mean_db_prod8(&v).is_nan(), "bad={bad} must yield NaN");
+        }
+    }
+
+    #[test]
+    fn nh1_order_stats_cutoff_spc_and_flatness_reject_invalid_values() {
+        // percentile_in_place must never hide NaN at the tail via total_cmp.
+        let mut vals = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, f64::NAN];
+        assert!(percentile_in_place(&mut vals, 50.0).is_nan());
+        assert!(median_f64(&[1.0, 2.0, f64::NAN, 4.0]).is_nan());
+
+        // CutoffAssessment must never treat NaN or +Inf as FarCutoff.
+        assert!(!CutoffAssessment::from_cutoff(Some(f64::NAN), 22050.0).detected());
+        assert!(!CutoffAssessment::from_cutoff(Some(f64::INFINITY), 22050.0).detected());
+        assert!(!CutoffAssessment::from_cutoff(Some(15000.0), f64::NAN).detected());
+
+        // Stereo phase coupling must reject NaN / negative powers neutrally.
+        let freqs: Vec<f64> = (0..64).map(|i| (i as f64) * 350.0).collect();
+        let mut l64 = vec![1e-4_f64; 64];
+        l64[10] = -1.0;
+        let r64 = vec![1e-4_f64; 64];
+        let cre = vec![1e-4_f64; 64];
+        let cim = vec![0.0_f64; 64];
+        let spc = analyze_stereo_phase_coupling(&freqs, &l64, &r64, &cre, &cim, 44100, false, false);
+        assert_eq!(spc["stereo_phase_coupling"], false);
+
+        #[cfg(feature = "lab-telemetry")]
+        {
+            let f96: Vec<f64> = (0..=2048).map(|i| (i as f64) * 96000.0 / 4096.0).collect();
+            let mut mean_l = vec![1e-6_f64; 2049];
+            mean_l[1500] = f64::NAN;
+            let (fl, src, nfc, ov) =
+                compute_ultrasonic_flatness_opt(96000, &f96, false, &mean_l, None, None);
+            assert!(fl.is_none() && src.is_none());
+            assert_eq!(nfc, 1);
+            assert_eq!(ov, Some("invalid"));
+
+            mean_l[1500] = -1e-6_f64;
+            let (fl2, _, nfc2, ov2) =
+                compute_ultrasonic_flatness_opt(96000, &f96, false, &mean_l, None, None);
+            assert!(fl2.is_none());
+            assert_eq!(nfc2, 1);
+            assert_eq!(ov2, Some("invalid"));
         }
     }
 }

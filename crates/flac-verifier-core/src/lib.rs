@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FLAC VERIFIER Contributors
-//! Core Rust engine facade for FLAC VERIFIER (Engine 17.6).
+//! Core Rust engine facade for FLAC VERIFIER (Engine 18.0).
 //!
 //! Native targets expose disk streaming, LPT parallel batching (`batch`), and
 //! Windows-safe per-track caching (`cache`). All forensic DSP, RFC 9639 32-bit
@@ -53,8 +53,8 @@ use crate::model::{ForensicBitsReport, Md5Status};
 use crate::spectral::{SpectralAccumulator, SpectralMode};
 use crate::verdict::finalize_track_verdict;
 
-pub const ENGINE_VERSION: &str = "17.6";
-pub const RUST_PORT_PHASE: &str = "phase5e-engine-17.6-native+wasm32+desktop+pdf+updater";
+pub const ENGINE_VERSION: &str = "18.0";
+pub const RUST_PORT_PHASE: &str = "phase7-engine-18.0-native+wasm32+desktop+pdf+updater";
 
 /// Options controlling optional single-pass extras and intra-track parallel finalization.
 #[cfg(not(target_arch = "wasm32"))]
@@ -327,6 +327,7 @@ fn analyze_stream_metrics<R: Read + Seek>(
     cancel: Option<&AtomicBool>,
     mut grid_acc: Option<spectrogram::FullTrackSpectrogramAccumulator>,
     parallel_finalize: bool,
+    lab_telemetry: bool,
 ) -> (Value, Option<spectrogram::SpectrogramGrid>) {
     let meta = header.to_metadata();
     let wrapper_note = match detect_flac_wrapper_for_header(&mut reader, header) {
@@ -375,6 +376,10 @@ fn analyze_stream_metrics<R: Read + Seek>(
         None
     };
     let mut spec_acc = SpectralAccumulator::new(sr, channels, bits, mode, seconds);
+    #[cfg(feature = "lab-telemetry")]
+    spec_acc.set_lab_telemetry(lab_telemetry);
+    #[cfg(not(feature = "lab-telemetry"))]
+    let _ = lab_telemetry;
     let mut peak_abs_int: u32 = 0;
 
     let spec_max_sample: Option<u64> = if mode == SpectralMode::Seconds {
@@ -601,6 +606,12 @@ pub fn analyze_file_phase3a(path: &Path, mode: SpectralMode, seconds: Option<f64
     analyze_file_phase3a_cancellable(path, mode, seconds, None)
 }
 
+/// Lab-telemetry variant of `analyze_file_phase3a` populating `esp._lab`.
+#[cfg(all(feature = "lab-telemetry", not(target_arch = "wasm32")))]
+pub fn analyze_file_phase3a_lab(path: &Path, mode: SpectralMode, seconds: Option<f64>) -> Value {
+    analyze_file_phase3a_impl(path, mode, seconds, None, true)
+}
+
 /// Cancellable variant of `analyze_file_phase3a` that aborts mid-track when `cancel` is set.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn analyze_file_phase3a_cancellable(
@@ -608,6 +619,17 @@ pub fn analyze_file_phase3a_cancellable(
     mode: SpectralMode,
     seconds: Option<f64>,
     cancel: Option<&AtomicBool>,
+) -> Value {
+    analyze_file_phase3a_impl(path, mode, seconds, cancel, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn analyze_file_phase3a_impl(
+    path: &Path,
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    cancel: Option<&AtomicBool>,
+    lab_telemetry: bool,
 ) -> Value {
     let filename = path
         .file_name()
@@ -670,11 +692,12 @@ pub fn analyze_file_phase3a_cancellable(
         cancel,
         None,
         false,
+        lab_telemetry,
     );
     val
 }
 
-/// Runs the complete Engine 17.6 single-pass planar forensic analysis on one FLAC
+/// Runs the complete Engine 18.0 single-pass planar forensic analysis on one FLAC
 /// file on disk with optional single-open header bundle and spectrogram capture.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn analyze_file_full_with_options(
@@ -683,6 +706,30 @@ pub fn analyze_file_full_with_options(
     seconds: Option<f64>,
     cancel: Option<&AtomicBool>,
     options: &FileAnalysisOptions,
+) -> FileAnalysisOutput {
+    analyze_file_full_with_options_impl(path, mode, seconds, cancel, options, false)
+}
+
+/// Lab-telemetry variant of `analyze_file_full_with_options` populating `esp._lab`.
+#[cfg(all(feature = "lab-telemetry", not(target_arch = "wasm32")))]
+pub fn analyze_file_full_with_options_lab(
+    path: &Path,
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    cancel: Option<&AtomicBool>,
+    options: &FileAnalysisOptions,
+) -> FileAnalysisOutput {
+    analyze_file_full_with_options_impl(path, mode, seconds, cancel, options, true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn analyze_file_full_with_options_impl(
+    path: &Path,
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    cancel: Option<&AtomicBool>,
+    options: &FileAnalysisOptions,
+    lab_telemetry: bool,
 ) -> FileAnalysisOutput {
     let filename = path
         .file_name()
@@ -808,6 +855,7 @@ pub fn analyze_file_full_with_options(
         cancel,
         grid_acc,
         options.parallel_finalize,
+        lab_telemetry,
     );
     if let Some(obj) = val.as_object_mut() {
         if obj.contains_key("error") {
@@ -827,10 +875,31 @@ pub fn analyze_file_full_with_options(
     }
 }
 
-/// Runs the complete Engine 17.6 single-pass forensic analysis on one FLAC file on disk.
+/// Runs the complete Engine 18.0 single-pass forensic analysis on one FLAC file on disk.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn analyze_file_full(path: &Path, mode: SpectralMode, seconds: Option<f64>) -> Value {
     analyze_file_full_cancellable(path, mode, seconds, None)
+}
+
+/// Lab-telemetry variant of `analyze_file_full` populating `esp._lab`.
+#[cfg(all(feature = "lab-telemetry", not(target_arch = "wasm32")))]
+pub fn analyze_file_full_lab(path: &Path, mode: SpectralMode, seconds: Option<f64>) -> Value {
+    let par = std::thread::available_parallelism()
+        .map(|n| n.get() >= 2)
+        .unwrap_or(false);
+    analyze_file_full_with_options_lab(
+        path,
+        mode,
+        seconds,
+        None,
+        &FileAnalysisOptions {
+            capture_spectrogram: None,
+            capture_header_bundle: false,
+            capture_picture: false,
+            parallel_finalize: par,
+        },
+    )
+    .result
 }
 
 /// Cancellable variant of `analyze_file_full` that aborts mid-track when `cancel` is set.
@@ -859,13 +928,34 @@ pub fn analyze_file_full_cancellable(
     .result
 }
 
-/// Runs the complete Engine 17.6 single-pass forensic analysis directly over an
+/// Runs the complete Engine 18.0 single-pass forensic analysis directly over an
 /// in-memory FLAC byte slice (used by `wasm32` and zero-disk tests).
 pub fn analyze_flac_bytes(
     bytes: &[u8],
     filename: &str,
     mode: SpectralMode,
     seconds: Option<f64>,
+) -> Value {
+    analyze_flac_bytes_impl(bytes, filename, mode, seconds, false)
+}
+
+/// Lab-telemetry variant of `analyze_flac_bytes` populating `esp._lab`.
+#[cfg(feature = "lab-telemetry")]
+pub fn analyze_flac_bytes_lab(
+    bytes: &[u8],
+    filename: &str,
+    mode: SpectralMode,
+    seconds: Option<f64>,
+) -> Value {
+    analyze_flac_bytes_impl(bytes, filename, mode, seconds, true)
+}
+
+fn analyze_flac_bytes_impl(
+    bytes: &[u8],
+    filename: &str,
+    mode: SpectralMode,
+    seconds: Option<f64>,
+    lab_telemetry: bool,
 ) -> Value {
     let mut cursor = Cursor::new(bytes);
     if !verify_signature_reader(&mut cursor) {
@@ -896,6 +986,7 @@ pub fn analyze_flac_bytes(
         None,
         None,
         false,
+        lab_telemetry,
     );
     if let Some(obj) = val.as_object_mut() {
         if obj.contains_key("error") {
@@ -907,7 +998,7 @@ pub fn analyze_flac_bytes(
     val
 }
 
-/// Runs the complete Engine 17.6 forensic analysis AND computes a `[height, width]`
+/// Runs the complete Engine 18.0 forensic analysis AND computes a `[height, width]`
 /// uint8 dBFS spectrogram grid over an in-memory FLAC byte slice in a single
 /// streaming FLAC decode pass (eliminating the second decode pass in Web Workers).
 pub fn analyze_flac_bytes_with_spectrogram(
@@ -970,6 +1061,7 @@ pub fn analyze_flac_bytes_with_spectrogram(
         seconds,
         None,
         Some(grid_acc),
+        false,
         false,
     );
     if let Some(obj) = val.as_object_mut() {
@@ -1315,5 +1407,313 @@ mod tests {
         assert_eq!(seq.bundle.unwrap().tags.album, "Bundle Album");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_entrypoints_never_emit_lab_key() {
+        let sr = 44100u32;
+        let n_frames = 44_100usize;
+        let scale = 32767.0 * 0.4;
+        let mut pcm = Vec::with_capacity(n_frames * 2);
+        for i in 0..n_frames {
+            let t = (i as f64) / (sr as f64);
+            pcm.push((scale * (2.0 * PI * 880.0 * t).sin()).round() as i32);
+            pcm.push((scale * (2.0 * PI * 1320.0 * t).cos()).round() as i32);
+        }
+        let flac_bytes = encode_test_verbatim_flac(sr, 2, 16, &pcm, 4096, Some("No Lab"));
+        let res = analyze_flac_bytes(&flac_bytes, "no_lab.flac", SpectralMode::Full, None);
+        assert!(res["esp"].get("_lab").is_none());
+    }
+
+    #[cfg(feature = "lab-telemetry")]
+    #[test]
+    fn lab_telemetry_entrypoints_populate_all_keys_and_leave_default_unchanged() {
+        let expected_keys = [
+            "lab_schema_version",
+            "active_blocks_count",
+            "n_stft_frames",
+            "non_finite_count",
+            "raw_cutoff_hz",
+            "raw_cutoff_class",
+            "raw_iqr_corte_hz",
+            "iqr_state",
+            "iqr_fc_frames",
+            "raw_joint_stereo",
+            "stationary_guard_triggered",
+            "acoustic_guard_triggered",
+            "guard_reasons",
+            "sbr_skipped",
+            "sbr_state",
+            "sbr_skip_reason",
+            "sbr_qmf_raw_corr",
+            "sbr_qmf_raw_z",
+            "sbr_suppressed_by_ceiling",
+            "vocoder_skipped",
+            "vocoder_state",
+            "vocoder_skip_reason",
+            "vocoder_raw_ph_diff",
+            "vocoder_masked_ph_diff",
+            "vocoder_hf_active_ratio",
+            "vocoder_hf_active_mask_triggered",
+            "vocoder_raw_hf_comb_z",
+            "vocoder_raw_hf_comb_spacing_hz",
+            "vocoder_raw_comb_diff",
+            "vocoder_raw_cb_diff",
+            "encodec_1200_evaluated",
+            "encodec_1200_raw_z",
+            "encodec_1200_detected_raw",
+            "encodec_1200_promoted",
+            "encodec_1200_peak_db",
+            "encodec_1200_prominence_db",
+            "encodec_1200_upper_prominence_db",
+            "encodec_1200_dom_ok",
+            "encodec_1200_dom_ratio",
+            "encodec_1200_h3",
+            "encodec_1200_hu",
+            "vocoder_second_block_attempted",
+            "vocoder_second_block_outcome",
+            "vocoder_second_block_raw_ph_diff",
+            "vocoder_second_block_raw_hf_comb_z",
+            "vocoder_second_block_encodec_z",
+            "folding_skipped",
+            "folding_state",
+            "folding_skip_reason",
+            "folding_raw_corr",
+            "folding_raw_z",
+            "folding_raw_pivot_hz",
+            "folding_eligible_blocks",
+            "folding_extra_blocks_attempted",
+            "folding_positive_blocks",
+            "folding_consistent_hits",
+            "folding_persistence_passed",
+            "lattice_state",
+            "lattice_skip_reason",
+            "lattice_probe_count",
+            "lattice_grid_evals",
+            "lattice_effective_blocks",
+            "lattice_candidate_evals",
+            "lattice_families_attempted",
+            "lattice_unsupported_rate_count",
+            "lattice_insufficient_len_count",
+            "lattice_early_return",
+            "lattice_early_return_family",
+            "lattice_best_z_unclipped",
+            "lattice_wma_ran",
+            "lattice_wma_z",
+            "lattice_wma_raw_z",
+            "lattice_wma_eligible",
+            "lattice_wma_guard_passed",
+            "lattice_celt_raw_z",
+            "lattice_celt_reported_z",
+            "lattice_celt_coarse_gate_passed",
+            "dsd_state",
+            "dsd_raw_profile",
+            "dsd_masked_by_jump",
+            "dsd_contradictory_cutoff",
+            "dsd_raw_slope_db_khz",
+            "dsd_raw_rise_db",
+            "dsd_raw_monotonic",
+            "hires_raw_jump_db",
+            "ultrasonic_support_state",
+            "ultrasonic_frame_count",
+            "ultrasonic_p10_db",
+            "ultrasonic_p50_db",
+            "ultrasonic_p90_db",
+            "ultrasonic_abs_energy_db",
+            "ultrasonic_excess_p10_db",
+            "ultrasonic_flatness",
+            "ultrasonic_flatness_source",
+            "mod_corr_audible_ultrasonic",
+            "mod_corr_diff_audible_ultrasonic",
+            "mod_corr_diff_pair_count",
+            "mod_corr_method",
+        ];
+
+        // 1. Low-ceiling 44.1 kHz (< 4.5 kHz) exercises skipped SBR/vocoder/folding/lattice.
+        let sr_44 = 44100u32;
+        let n_44 = 44_100usize;
+        let scale = 32767.0 * 0.4;
+        let mut pcm_44 = Vec::with_capacity(n_44 * 2);
+        for i in 0..n_44 {
+            let t = (i as f64) / (sr_44 as f64);
+            let l = (scale * (2.0 * PI * 440.0 * t).sin()).round() as i32;
+            let r = (scale * (2.0 * PI * 660.0 * t).cos()).round() as i32;
+            pcm_44.push(l);
+            pcm_44.push(r);
+        }
+        let bytes_44 = encode_test_verbatim_flac(sr_44, 2, 16, &pcm_44, 4096, Some("Lab 44"));
+        let def_44 = analyze_flac_bytes(&bytes_44, "lab44.flac", SpectralMode::Full, None);
+        let mut lab_44 = analyze_flac_bytes_lab(&bytes_44, "lab44.flac", SpectralMode::Full, None);
+        assert!(def_44["esp"].get("_lab").is_none());
+        let lab_obj_44 = lab_44["esp"]["_lab"].as_object().expect("_lab object");
+        assert_eq!(lab_obj_44.len(), expected_keys.len());
+        for k in expected_keys {
+            assert!(lab_obj_44.contains_key(k), "missing _lab key `{k}`");
+        }
+        assert_eq!(lab_obj_44["lab_schema_version"], json!("18.0-lab-1"));
+        assert_eq!(lab_obj_44["sbr_skipped"], json!(true));
+        assert_eq!(lab_obj_44["sbr_state"], json!("not_run"));
+        assert_eq!(lab_obj_44["sbr_skip_reason"], json!("low_ceiling"));
+        assert!(lab_obj_44["sbr_qmf_raw_corr"].is_null());
+        assert_eq!(lab_obj_44["vocoder_skipped"], json!(true));
+        assert_eq!(lab_obj_44["vocoder_state"], json!("not_run"));
+        assert_eq!(lab_obj_44["folding_skipped"], json!(true));
+        assert_eq!(lab_obj_44["folding_state"], json!("not_run"));
+        assert_eq!(lab_obj_44["lattice_state"], json!("not_run"));
+        assert_eq!(lab_obj_44["lattice_skip_reason"], json!("low_ceiling"));
+        assert_eq!(lab_obj_44["dsd_state"], json!("not_run"));
+        assert_eq!(lab_obj_44["ultrasonic_support_state"], json!("not_run"));
+        assert_eq!(lab_obj_44["mod_corr_method"], json!("levels+contiguous_first_diff"));
+        // 440/660 Hz stays below 4-11 kHz -52 dBFS gate -> psycho accumulator frames == 0 ("not_run").
+        assert_eq!(lab_obj_44["iqr_state"], json!("not_run"));
+        assert!(lab_obj_44["raw_iqr_corte_hz"].is_null());
+
+        // Removing `_lab` must match default output bit-for-bit.
+        lab_44["esp"].as_object_mut().unwrap().remove("_lab");
+        assert_eq!(lab_44, def_44);
+
+        // 1b. Stationary 44.1 kHz signal with 6 kHz + 12 kHz preserves real 0.0 IQR (`iqr_state == "ok"`).
+        let mut pcm_zero_iqr = Vec::with_capacity(n_44 * 2);
+        for i in 0..n_44 {
+            let t = (i as f64) / (sr_44 as f64);
+            let s = (scale * (0.4 * (2.0 * PI * 6000.0 * t).sin() + 0.4 * (2.0 * PI * 12000.0 * t).sin()))
+                .round() as i32;
+            pcm_zero_iqr.push(s);
+            pcm_zero_iqr.push(s);
+        }
+        let bytes_zero_iqr =
+            encode_test_verbatim_flac(sr_44, 2, 16, &pcm_zero_iqr, 4096, Some("Zero IQR"));
+        let lab_zero_iqr =
+            analyze_flac_bytes_lab(&bytes_zero_iqr, "zero_iqr.flac", SpectralMode::Full, None);
+        let z_obj = lab_zero_iqr["esp"]["_lab"].as_object().unwrap();
+        assert_eq!(z_obj["iqr_state"], json!("ok"));
+        assert_eq!(z_obj["raw_iqr_corte_hz"], json!(0.0));
+        assert!(z_obj["iqr_fc_frames"].as_u64().unwrap() >= 8);
+
+        // 2. Broadband 96 kHz Hi-Res with antiphase ultrasonic energy exercises Mid fallback.
+        let sr_96 = 96000u32;
+        let n_96 = 96_000usize;
+        let mut state = 0x1234_5678_9ABC_DEF1_u64;
+        let mut next_f = || -> f64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f64 / ((1u32 << 24) as f64)) * 2.0 - 1.0
+        };
+        let mut pcm_96 = Vec::with_capacity(n_96 * 2);
+        for i in 0..n_96 {
+            let t = (i as f64) / (sr_96 as f64);
+            let mod_env = 0.5 + 0.5 * (2.0 * PI * 3.0 * t).sin();
+            let base = 0.25 * (2.0 * PI * 1000.0 * t).sin() + 0.15 * (2.0 * PI * 15000.0 * t).cos();
+            let ultra = 0.08 * mod_env * next_f();
+            let l = (scale * (base + ultra)).round() as i32;
+            let r = (scale * (base - ultra)).round() as i32;
+            pcm_96.push(l);
+            pcm_96.push(r);
+        }
+        let bytes_96 = encode_test_verbatim_flac(sr_96, 2, 16, &pcm_96, 4096, Some("Lab 96"));
+        let mut lab_96 = analyze_flac_bytes_lab(&bytes_96, "lab96.flac", SpectralMode::Full, None);
+        let def_96 = analyze_flac_bytes(&bytes_96, "lab96.flac", SpectralMode::Full, None);
+        let lab_obj_96 = lab_96["esp"]["_lab"].as_object().expect("_lab 96 object");
+        assert_eq!(lab_obj_96.len(), expected_keys.len());
+        for k in expected_keys {
+            assert!(lab_obj_96.contains_key(k), "missing 96k _lab key `{k}`");
+        }
+        assert_eq!(lab_obj_96["ultrasonic_support_state"], json!("ok"));
+        assert!(lab_obj_96["ultrasonic_flatness"].as_f64().unwrap() > 0.0);
+        assert!(lab_obj_96["ultrasonic_p10_db"].as_f64().is_some());
+        assert!(lab_obj_96["ultrasonic_p50_db"].as_f64().is_some());
+        assert!(lab_obj_96["ultrasonic_p90_db"].as_f64().is_some());
+        assert!(lab_obj_96["ultrasonic_abs_energy_db"].as_f64().is_some());
+        assert!(lab_obj_96["mod_corr_diff_pair_count"].as_u64().unwrap() >= 8);
+        assert!(lab_obj_96["active_blocks_count"].as_u64().unwrap() >= 1);
+        assert!(lab_obj_96["n_stft_frames"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            lab_obj_96["lattice_probe_count"],
+            lab_obj_96["lattice_grid_evals"]
+        );
+        lab_96["esp"].as_object_mut().unwrap().remove("_lab");
+        assert_eq!(lab_96, def_96);
+
+        // 2b. True antiphase 96 kHz stereo (`R == -L`, exact Mid cancellation) falls back to `total_fallback`.
+        let mut pcm_96_anti = Vec::with_capacity(n_96 * 2);
+        for i in 0..n_96 {
+            let t = (i as f64) / (sr_96 as f64);
+            let mod_env = 0.5 + 0.5 * (2.0 * PI * 3.0 * t).sin();
+            let base = 0.25 * (2.0 * PI * 1000.0 * t).sin() + 0.15 * (2.0 * PI * 15000.0 * t).cos();
+            let ultra = 0.08 * mod_env * next_f();
+            let l = (scale * (base + ultra)).round() as i32;
+            pcm_96_anti.push(l);
+            pcm_96_anti.push(-l);
+        }
+        let bytes_96_anti =
+            encode_test_verbatim_flac(sr_96, 2, 16, &pcm_96_anti, 4096, Some("Lab 96 Anti"));
+        let lab_96_anti =
+            analyze_flac_bytes_lab(&bytes_96_anti, "lab96_anti.flac", SpectralMode::Full, None);
+        let obj_96_anti = lab_96_anti["esp"]["_lab"].as_object().unwrap();
+        assert_eq!(
+            obj_96_anti["ultrasonic_flatness_source"],
+            json!("total_fallback")
+        );
+        assert!(obj_96_anti["ultrasonic_flatness"].as_f64().unwrap() > 0.0);
+
+        // 3. Pure audible 96 kHz tone (no modulated ultrasonic correlation) emits null mod_corr.
+        let mut pcm_96_quiet_us = Vec::with_capacity(n_96 * 2);
+        for i in 0..n_96 {
+            let t = (i as f64) / (sr_96 as f64);
+            let s = (scale * 0.4 * (2.0 * PI * 1000.0 * t).sin()).round() as i32;
+            pcm_96_quiet_us.push(s);
+            pcm_96_quiet_us.push(s);
+        }
+        let bytes_96_q =
+            encode_test_verbatim_flac(sr_96, 2, 16, &pcm_96_quiet_us, 4096, Some("Lab 96 Floor"));
+        let lab_96_q = analyze_flac_bytes_lab(&bytes_96_q, "lab96q.flac", SpectralMode::Full, None);
+        let obj_96_q = lab_96_q["esp"]["_lab"].as_object().unwrap();
+        assert!(obj_96_q["mod_corr_audible_ultrasonic"].is_null());
+        assert!(obj_96_q["mod_corr_diff_audible_ultrasonic"].is_null());
+    }
+
+    #[cfg(feature = "lab-telemetry")]
+    #[test]
+    fn lab_telemetry_handles_early_finalize3a_errors_without_synthesizing_top_level_esp() {
+        // 1. Short non-silent FLAC (16 frames < min STFT window 32) triggers early finalize_3a error.
+        let sr = 44100u32;
+        let mut pcm_short = Vec::with_capacity(16 * 2);
+        for i in 0..16 {
+            let v = if i % 2 == 0 { 8000 } else { -8000 };
+            pcm_short.push(v);
+            pcm_short.push(v);
+        }
+        let short_bytes = encode_test_verbatim_flac(sr, 2, 16, &pcm_short, 16, Some("Short"));
+        let def_short = analyze_flac_bytes(&short_bytes, "short.flac", SpectralMode::Full, None);
+        let mut lab_short =
+            analyze_flac_bytes_lab(&short_bytes, "short.flac", SpectralMode::Full, None);
+        assert!(def_short["esp"]["error"].as_str().is_some());
+        assert!(def_short["esp"].get("_lab").is_none());
+        let lab_err = lab_short["esp"]["_lab"]
+            .as_object()
+            .expect("early finalize_3a error must include _lab");
+        assert_eq!(lab_err["lab_schema_version"], json!("18.0-lab-1"));
+        assert_eq!(lab_err["sbr_state"], json!("not_run"));
+        assert_eq!(lab_err["vocoder_state"], json!("not_run"));
+        assert_eq!(lab_err["folding_state"], json!("not_run"));
+        assert_eq!(lab_err["lattice_state"], json!("not_run"));
+        assert!(lab_err["raw_cutoff_class"].is_null());
+        assert!(lab_err["raw_iqr_corte_hz"].is_null());
+        lab_short["esp"].as_object_mut().unwrap().remove("_lab");
+        assert_eq!(lab_short, def_short);
+
+        // 2. Top-level digital silence and invalid signature must NOT synthesize `esp`.
+        let silence_pcm = vec![0i32; 4096 * 2];
+        let silence_bytes =
+            encode_test_verbatim_flac(sr, 2, 16, &silence_pcm, 4096, Some("Silence"));
+        let lab_sil =
+            analyze_flac_bytes_lab(&silence_bytes, "silence.flac", SpectralMode::Full, None);
+        assert!(lab_sil.get("error").is_some());
+        assert!(lab_sil.get("esp").is_none());
+
+        let lab_bad = analyze_flac_bytes_lab(b"NOTFLAC", "bad.flac", SpectralMode::Full, None);
+        assert!(lab_bad.get("error").is_some());
+        assert!(lab_bad.get("esp").is_none());
     }
 }

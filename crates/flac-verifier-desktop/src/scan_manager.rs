@@ -2789,7 +2789,7 @@ mod tests {
         let ev_sink = Arc::clone(&events);
         let mgr = ScanManager::new(
             Arc::clone(&db),
-            "17.6",
+            "18.0",
             covers_dir.to_string_lossy().into_owned(),
             specs_dir.to_string_lossy().into_owned(),
             Arc::new(move |ev| ev_sink.lock().unwrap().push(ev)),
@@ -2835,7 +2835,7 @@ mod tests {
         fs::create_dir_all(&cold_specs).unwrap();
         let mgr_cold = ScanManager::new(
             Arc::clone(&db),
-            "17.6",
+            "18.0",
             covers_dir.to_string_lossy().into_owned(),
             cold_specs.to_string_lossy().into_owned(),
             Arc::new(|_| {}),
