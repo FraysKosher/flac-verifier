@@ -12,7 +12,7 @@
 [![Version: 4.3.0](https://img.shields.io/badge/version-4.3.0-blue)](CHANGELOG.md)
 [![Engine: 18.0 Rust](https://img.shields.io/badge/engine-18.0_pure_Rust-orange)](docs/REFERENCE.md)
 [![License: AGPL v3+](https://img.shields.io/badge/license-AGPL_v3%2B-blue)](LICENSE)
-[![Tests: 235 Rust + 52 Web](https://img.shields.io/badge/tests-235_Rust_%2B_52_Web-brightgreen)](#tests--building)
+[![Tests: 237 Rust + 54 Web](https://img.shields.io/badge/tests-237_Rust_%2B_54_Web-brightgreen)](#tests--building)
 
 **FLAC VERIFIER v4.3.0** is a free, open-source **fake FLAC detector** and lossless audio verifier written in pure Rust (**Engine 18.0**, zero external DSP/C dependencies, native RFC 9639 8/16/24/32-bit FLAC streaming, runtime AVX2 / ARM64 NEON / WebAssembly SIMD128). It detects lossy transcodes (MP3 128-320 kbps including `--lowpass -1` fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural bandwidth extensions, and inflated bit-depth/sample-rate containers (16-in-24/32 zero-padding, dither/gain-comb, 44.1/48 to 96/192 kHz upscales) while separating `STREAMINFO MD5` container integrity from spectral origin analysis. Every analysis runs 100% locally in your browser, desktop library, or CLI with zero uploads.
 
@@ -58,10 +58,16 @@
   overhead vs `17.7` (`+2.77%` vs `17.6`; `+6.46%` on mono `n = 15`) with near-identical
   peak RSS (`+0.023 MiB` median), accepted as an engineering trade-off for numerical
   robustness.
+- **Desktop Missing-Album Reconciliation & Forensic UX Clarity (`ui_v3/`, `web/`):**
+  adds chained SQLite `v2 -> v3` migration and root-scoped missing-album detection during
+  `Rescan` (with an offline-root guard for SMB/NAS drives, `Missing` badges, and manual
+  `Prune missing albums` cleanup), plus `EN` / `ES` contextual guidance for
+  `truncated FLAC stream` errors, `PROBABLY LOSSLESS` Pass clarity, and *Forensic
+  Evidence* micro-help across Desktop and Web.
 - **Expanded Verification Suite (`v4.3.0` / `Engine 18.0`):**
-  expanded to **235 native Rust tests** on Windows (`234` on Unix; `192` core tests with
+  expanded to **237 native Rust tests** on Windows (`236` on Unix; `192` core tests with
   `--features lab-telemetry`), strict zero-warning Clippy, byte-identical `wasm32 +simd128`
-  release build, and **52 passing Web Node/WASM tests** (`46` core/WASM/scheduler/UI/i18n
+  release build, and **54 passing Web Node/WASM tests** (`48` core/WASM/scheduler/UI/i18n
   + `6` bilingual SEO/guide checks, plus `1` skipped optional corpus parity test).
   Existing Desktop `library.db` users receive automatic Engine `18.0` re-verification
   prompts while preserving all prior review notes and `v4.2.3` `EN`/`ES` localization.
@@ -407,7 +413,7 @@ FLAC VERIFIER/
 ## Tests & building
 
 ```bash
-# Run all 235 native Rust unit & integration tests (234 on Unix; zero external audio required)
+# Run all 237 native Rust unit & integration tests (236 on Unix; zero external audio required)
 cargo test --workspace --release
 
 # Run core tests including opt-in lab-telemetry diagnostics (192 tests)
@@ -416,7 +422,7 @@ cargo test -p flac-verifier-core --features lab-telemetry --release
 # Run strict Clippy across every workspace crate and target
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Build SIMD128 WebAssembly module and run all 52 Web Node/WASM tests (+ 1 skipped optional corpus parity)
+# Build SIMD128 WebAssembly module and run all 54 Web Node/WASM tests (+ 1 skipped optional corpus parity)
 RUSTFLAGS="-C target-feature=+simd128" \
   cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
 bash web/tools/assemble.sh

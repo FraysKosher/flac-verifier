@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [4.3.0] - 2026-12-18
 
+### Added
+
+- **Desktop Missing-Album Reconciliation on `Rescan` (`crates/flac-verifier-desktop`, SQLite schema `v3`):**
+  - Added chained SQLite schema migration `v1 -> v2 -> v3` (`is_missing`, `missing_since`, `idx_albums_is_missing`) that upgrades existing `v2` databases additively without re-running the `v1 -> v2` table rebuild or losing composite `album_key` identities or `Reviewed` history.
+  - Added root-scoped missing-album reconciliation during `Rescan` (`LibraryDb::reconcile_root_missing_albums`) guarded by `fs::read_dir(root_path).is_ok()` so offline SMB/NAS/external drives never falsely flag albums as missing; albums that reappear on disk clear `is_missing` automatically.
+  - Added dimmed `Missing` badges in Desktop Album Grid/List, contextual `Prune missing albums` action (`fv_prune_missing_albums` IPC command + cover/PDF cache cleanup), and `up_to_date` UI refresh/toasts with full `EN` / `ES` localization.
+- **Forensic UX Clarity across Desktop & Web (`crates/flac-verifier-desktop/ui_v3/`, `web/`):**
+  - Added `EN` / `ES` contextual guidance in Desktop and Web Track Inspectors when a file fails with `truncated FLAC stream`, explaining early EOF / cut downloads and how to cross-check with `flac -t` or foobar2000 Verify Integrity (leaving the core decoder untouched).
+  - Clarified `PROBABLY LOSSLESS` (`Prob. Lossless`) chips and inspector headers as a **Pass** (not a warning) with tooltips and subtitle hints, and added concise *Forensic Evidence* micro-help explaining why acoustic notes appear on passing tracks.
+
 ### Changed
 
 - **Forensic Engine bumped from `17.6` to `18.0` (`crates/flac-verifier-core`, validated candidate `0000`: Engine `17.7` audit fixes + `H02.1` + `NH1.1`):**
@@ -20,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Blind single-shot holdout validation (`TEST`, `n = 6,422` tracks across `C = 61` lineage-disjoint connected components, `0` lineage overlaps with development sets):** passed all Tier 1 and Tier 2 acceptance gates (`OUTCOME = GO`, `46/46` Tier 2 readings, `0/6,422` verdict/score/finding-code discordances vs `17.7` and `17.6`; `TEST_CLEAN` `TNR_no_strong = TNR_strict = 97.541%` component-macro / `99.190%` micro with `0` abstentions and `0` new strong alerts; `POS_STRICT` `TPR_any = 99.330%`, `TPR_strong = 85.730%`). Honest statistical bounds: `C = 61 < 2,995` does not certify a binomial `FPR < 0.1%`, and `TEST_CLEAN` contains `0` native `> 48 kHz` clean tracks.
 - **Multi-architecture parity & performance trade-off:** verified exact `218/218` parity on native `ARM64 NEON` vs `Windows x86_64` (`217/217` vs `Linux x86_64`) and `WASM32` scalar / SIMD128 (`0` new discrepancies beyond previously characterized cross-platform edge cases). Measured local single-track analysis overhead is `+2.31%` vs `17.7` (`+2.77%` vs `17.6`; `+6.46%` on mono `n = 15`) with near-identical peak RSS (`+0.023 MiB` median), explicitly accepted as an engineering trade-off for numerical robustness.
-- **Test coverage:** expanded to **235 native Rust tests** on Windows (`234` on Unix; `192` core tests with `--features lab-telemetry`), strict zero-warning Clippy, byte-identical `wasm32 +simd128` release build, and **52 passing Web Node/WASM tests** (`+ 1` optional skipped corpus parity test).
+- **Test coverage:** expanded to **237 native Rust tests** on Windows (`236` on Unix; `192` core tests with `--features lab-telemetry`), strict zero-warning Clippy, byte-identical `wasm32 +simd128` release build, and **54 passing Web Node/WASM tests** (`48` core/WASM/scheduler/UI/i18n + `6` guide/SEO, plus `1` optional skipped corpus parity test).
 
 ## [4.2.3] - 2026-12-08
 
