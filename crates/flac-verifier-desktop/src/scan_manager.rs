@@ -478,7 +478,33 @@ impl ScanManager {
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        // Explicitly probe directory readability before discovering or reconciling
+        // missing albums so offline SMB/NAS mounts or unplugged drives never mark
+        // indexed albums as missing.
+        if fs::read_dir(root_path).is_err() {
+            self.emit(json!({
+                "lane": "library",
+                "event": "root_offline",
+                "root_id": root_id,
+                "path": root_path,
+            }));
+            return Ok(json!({
+                "queued": 0,
+                "skipped": 0,
+                "discovered": 0,
+                "missing_marked": 0,
+                "restored": 0,
+                "offline": true,
+            }));
+        }
         let discovered = discover_albums(root_path);
+        let discovered_folder_keys: HashSet<String> = discovered
+            .iter()
+            .map(|item| path_key(&item.folder_path))
+            .collect();
+        let (missing_marked, restored) = self
+            .db
+            .reconcile_root_missing_albums(root_id, &discovered_folder_keys)?;
         let effective_force = force || no_cache;
         let clean_mode = if pdf_dest_mode == "custom" {
             "custom".to_string()
@@ -522,11 +548,16 @@ impl ScanManager {
                 "root_id": root_id,
                 "discovered": discovered.len(),
                 "skipped": skipped,
+                "missing_marked": missing_marked,
+                "restored": restored,
             }));
             return Ok(json!({
                 "queued": 0,
                 "skipped": skipped,
                 "discovered": discovered.len(),
+                "missing_marked": missing_marked,
+                "restored": restored,
+                "offline": false,
             }));
         }
 
@@ -536,6 +567,9 @@ impl ScanManager {
             "queued": queued,
             "skipped": skipped,
             "discovered": discovered.len(),
+            "missing_marked": missing_marked,
+            "restored": restored,
+            "offline": false,
         }))
     }
 
@@ -551,6 +585,8 @@ impl ScanManager {
         let mut total_queued = 0u64;
         let mut total_skipped = 0u64;
         let mut total_discovered = 0u64;
+        let mut total_missing_marked = 0u64;
+        let mut total_restored = 0u64;
         let mut scanned_root_keys: Vec<String> = Vec::new();
         for root in self.db.list_roots() {
             let enabled = root.get("enabled").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
@@ -577,6 +613,8 @@ impl ScanManager {
                     total_queued += info.get("queued").and_then(|v| v.as_u64()).unwrap_or(0);
                     total_skipped += info.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0);
                     total_discovered += info.get("discovered").and_then(|v| v.as_u64()).unwrap_or(0);
+                    total_missing_marked += info.get("missing_marked").and_then(|v| v.as_u64()).unwrap_or(0);
+                    total_restored += info.get("restored").and_then(|v| v.as_u64()).unwrap_or(0);
                 }
             }
         }
@@ -649,6 +687,8 @@ impl ScanManager {
             "queued": total_queued,
             "skipped": total_skipped,
             "discovered": total_discovered,
+            "missing_marked": total_missing_marked,
+            "restored": total_restored,
         })
     }
 

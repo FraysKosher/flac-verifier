@@ -812,6 +812,34 @@ fn fv_remove_albums(
 }
 
 #[tauri::command]
+fn fv_prune_missing_albums(state: State<'_, AppState>, root_id: Option<i64>) -> Value {
+    match state.db.prune_missing_albums(root_id) {
+        Ok(removed_ids) => {
+            let removed_count = removed_ids.len();
+            for &aid in &removed_ids {
+                state.scanner.clear_album_pdf_state(aid);
+            }
+            if removed_count > 0 {
+                let active = state.db.active_cover_hashes();
+                covers::prune_unused_covers(&active, Some(&state.covers_dir));
+            }
+            json!({
+                "ok": true,
+                "removed_count": removed_count,
+                "removed_ids": removed_ids,
+                "roots": state.db.list_roots(),
+                "counts": state.db.get_sidebar_counts(),
+                "outdated": state.db.count_outdated_albums(ENGINE_VERSION),
+            })
+        }
+        Err(err) => json!({
+            "ok": false,
+            "error": err,
+        }),
+    }
+}
+
+#[tauri::command]
 fn fv_reverify_albums(state: State<'_, AppState>, album_ids: Vec<i64>) -> Value {
     let workers = state.settings.lock().unwrap_or_else(|e| e.into_inner()).workers as usize;
     let mut queued_total = 0usize;
@@ -2297,6 +2325,7 @@ fn main() {
             fv_remove_library_folder,
             fv_remove_album,
             fv_remove_albums,
+            fv_prune_missing_albums,
             fv_rescan_library,
             fv_rescan_outdated,
             fv_reverify_album,
@@ -2393,7 +2422,7 @@ mod tests {
 
         // 1. Open Python-written `library.db` in Rust and verify 100% path_key / incremental match!
         let py_db = LibraryDb::open(Some(&py_db_path.to_string_lossy())).unwrap();
-        assert_eq!(py_db.schema_version(), 1);
+        assert_eq!(py_db.schema_version(), library_db::SCHEMA_VERSION);
         let py_counts = py_db.get_sidebar_counts();
         assert_eq!(py_counts["albums"], 1, "Rust must read Python album count");
         assert_eq!(py_counts["tracks"], 3, "Rust must read Python track count");

@@ -89,6 +89,7 @@ const EN = {
   'verdict.corruptMd5': 'CORRUPT MD5',
   'verdict.indeterminate': 'INDETERMINATE',
   'verdict.error': 'ERROR',
+  'verdictTip.probablyLossless': 'Pass (not a warning): clean lossless audio with a warm or darker mix, natural roll-off, or verified by album coherence.',
 
   'axis.originTitle': 'Origin Analysis',
   'axis.integrityTitle': 'Stream Integrity (MD5)',
@@ -113,6 +114,8 @@ const EN = {
   'inspector.dbTo': 'to',
   'inspector.noSpectrogram': 'No spectrogram',
   'inspector.evidence': 'Forensic Evidence',
+  'inspector.evidenceHelp': 'Combines STREAMINFO MD5 integrity, bit-depth analysis, spectral modeling, and codec lattices (not just a simple kHz cutoff). Authentic masters can still include individual tracks with studio filters or band-limited stems.',
+  'inspector.truncatedNote': 'This file ended before reaching the total samples declared in STREAMINFO. Players and tools such as Spek or FFmpeg often still open truncated FLAC files by tolerating early EOF. Verify stream integrity with \'flac -t\' or foobar2000\'s Verify Integrity.',
   'inspector.telemetry': 'Telemetry',
   'inspector.copyDiag': 'Copy Diagnostic JSON',
   'inspector.reportIssue': 'Report Verdict Issue...',
@@ -279,6 +282,7 @@ const ES = {
   'verdict.corruptMd5': 'MD5 CORRUPTO',
   'verdict.indeterminate': 'INDETERMINADO',
   'verdict.error': 'ERROR',
+  'verdictTip.probablyLossless': 'Aprobado (no es una alerta): audio lossless limpio con mezcla cálida u oscura, techo natural más bajo o respaldado por coherencia de álbum.',
 
   'axis.originTitle': 'Análisis de origen',
   'axis.integrityTitle': 'Integridad del flujo (MD5)',
@@ -303,6 +307,8 @@ const ES = {
   'inspector.dbTo': 'a',
   'inspector.noSpectrogram': 'Sin espectrograma',
   'inspector.evidence': 'Evidencia forense',
+  'inspector.evidenceHelp': 'Combina integridad STREAMINFO MD5, análisis de profundidad de bits, modelado espectral y rejillas de códec (no solo un corte simple en kHz). Un máster auténtico puede incluir pistas puntuales con filtros de estudio o stems de banda limitada.',
+  'inspector.truncatedNote': 'Este archivo terminó antes de alcanzar el total de muestras declaradas en STREAMINFO. Reproductores o herramientas como Spek o FFmpeg suelen abrirlo igual al tolerar cortes finales. Verifica su integridad con \'flac -t\' o Verify Integrity en foobar2000.',
   'inspector.telemetry': 'Telemetría',
   'inspector.copyDiag': 'Copiar JSON diagnóstico',
   'inspector.reportIssue': 'Reportar veredicto...',
@@ -872,6 +878,14 @@ const CORE_REGEX_ES = [
   [
     /^Could not read FLAC metadata: (.+)$/,
     (_, err) => `No se pudieron leer los metadatos FLAC: ${err}`,
+  ],
+  [
+    /^Could not decode the audio: truncated FLAC stream: (.+); file ended before completing declared audio frames$/,
+    (_, detail) => `No se pudo decodificar el audio: flujo FLAC truncado (${detail}); el archivo terminó antes de completar las tramas de audio declaradas`,
+  ],
+  [
+    /^Could not decode the audio: truncated FLAC stream: (.+)$/,
+    (_, detail) => `No se pudo decodificar el audio: flujo FLAC truncado (${detail})`,
   ],
   [
     /^Spectral ceiling ([\d.]+ kHz)(?: \((\d+%) of Nyquist\))?$/,

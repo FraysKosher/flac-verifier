@@ -533,9 +533,10 @@ fn sqlite_v1_to_v2_migration_preserves_all_data_with_zero_loss() {
         .unwrap();
     }
 
-    // 2. Open with v2 LibraryDb -> must migrate in-place with ZERO data loss
-    let db = LibraryDb::open(Some(&db_path.to_string_lossy())).expect("migrate v1 -> v2");
-    assert_eq!(db.schema_version(), 2);
+    // 2. Open with v3 LibraryDb -> must chain v1 -> v2 -> v3 in-place with ZERO data loss
+    let db = LibraryDb::open(Some(&db_path.to_string_lossy())).expect("migrate v1 -> v3");
+    assert_eq!(db.schema_version(), SCHEMA_VERSION);
+    assert_eq!(db.schema_version(), 3);
 
     let roots = db.list_roots();
     assert_eq!(roots.len(), 1);
@@ -547,6 +548,8 @@ fn sqlite_v1_to_v2_migration_preserves_all_data_with_zero_loss() {
     assert_eq!(alb["artist"], "Classic Artist");
     assert_eq!(alb["cover_hash"], "0123456789abcdef");
     assert_eq!(alb["reviewed_count"], 1);
+    assert_eq!(alb["is_missing"], false);
+    assert!(alb["missing_since"].is_null());
 
     let t1 = db.get_track(100, true).expect("track 100 must survive");
     assert_eq!(t1["title"], "Opening");
@@ -1272,4 +1275,332 @@ fn batch_set_tracks_reviewed_updates_multiple_albums_atomically_and_preserves_no
     assert_eq!(db.get_album(alb1_id).unwrap()["reviewed_count"], 1);
     assert_eq!(db.get_album(alb2_id).unwrap()["flagged_count"], 1);
     assert_eq!(db.get_album(alb2_id).unwrap()["reviewed_count"], 0);
+}
+
+#[test]
+fn sqlite_v2_to_v3_migration_preserves_composite_album_key_and_reviews() {
+    let dir = TempTestDir::new("libdb_mig_v2_v3");
+    let db_path = dir.path().join("library.db");
+    let flat_dir = dir.path().join("FlatMultiAlbum");
+    fs::create_dir_all(&flat_dir).unwrap();
+    let fkey = path_key(&flat_dir.to_string_lossy());
+    let akey_alpha = format!("{fkey}::album:alpha");
+    let akey_beta = format!("{fkey}::album:beta");
+    let t1_path = flat_dir.join("01 - Alpha.flac");
+    let t2_path = flat_dir.join("02 - Beta.flac");
+
+    // 1. Seed an exact schema v2 database (with composite album_key UNIQUE, no is_missing column)
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw v2 sqlite");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO schema_meta(key, value) VALUES('schema_version', '2');
+             CREATE TABLE library_roots (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 path TEXT NOT NULL,
+                 path_key TEXT NOT NULL UNIQUE,
+                 label TEXT NOT NULL,
+                 added_at TEXT NOT NULL,
+                 last_scanned_at TEXT,
+                 enabled INTEGER NOT NULL DEFAULT 1
+             );
+             CREATE TABLE albums (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 root_id INTEGER REFERENCES library_roots(id) ON DELETE SET NULL,
+                 folder_path TEXT NOT NULL,
+                 folder_key TEXT NOT NULL,
+                 album_key TEXT NOT NULL UNIQUE,
+                 title TEXT NOT NULL,
+                 artist TEXT NOT NULL,
+                 year TEXT NOT NULL DEFAULT '',
+                 cover_hash TEXT,
+                 track_count INTEGER NOT NULL DEFAULT 0,
+                 flagged_count INTEGER NOT NULL DEFAULT 0,
+                 suspicious_count INTEGER NOT NULL DEFAULT 0,
+                 reviewed_count INTEGER NOT NULL DEFAULT 0,
+                 sample_rate INTEGER,
+                 bit_depth INTEGER,
+                 coherence_summary TEXT NOT NULL DEFAULT '',
+                 engine_version TEXT NOT NULL DEFAULT '',
+                 updated_at TEXT NOT NULL
+             );
+             CREATE TABLE tracks (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+                 file_path TEXT NOT NULL,
+                 file_key TEXT NOT NULL UNIQUE,
+                 filename TEXT NOT NULL,
+                 track_number TEXT NOT NULL DEFAULT '',
+                 disc_number TEXT NOT NULL DEFAULT '',
+                 title TEXT NOT NULL,
+                 artist TEXT NOT NULL DEFAULT '',
+                 file_size INTEGER NOT NULL DEFAULT 0,
+                 file_mtime REAL NOT NULL DEFAULT 0.0,
+                 engine_version TEXT NOT NULL DEFAULT '',
+                 verdict TEXT NOT NULL DEFAULT '',
+                 verdict_class TEXT NOT NULL DEFAULT 'neutral',
+                 score REAL,
+                 bit_depth INTEGER,
+                 sample_rate INTEGER,
+                 dr REAL,
+                 ceiling_hz REAL,
+                 md5_status TEXT NOT NULL DEFAULT '',
+                 accuraterip_json TEXT,
+                 primary_finding TEXT NOT NULL DEFAULT '',
+                 finding_codes_json TEXT NOT NULL DEFAULT '[]',
+                 smart_tags_json TEXT NOT NULL DEFAULT '[]',
+                 evidence_json TEXT NOT NULL DEFAULT '[]',
+                 raw_result_json TEXT NOT NULL DEFAULT '{}',
+                 spec_cache_path TEXT,
+                 reviewed INTEGER NOT NULL DEFAULT 0,
+                 reviewed_note TEXT NOT NULL DEFAULT '',
+                 reviewed_at TEXT,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE TABLE recent_quick_drops (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 path TEXT NOT NULL,
+                 path_key TEXT NOT NULL,
+                 label TEXT NOT NULL,
+                 track_count INTEGER NOT NULL DEFAULT 0,
+                 flagged_count INTEGER NOT NULL DEFAULT 0,
+                 engine_version TEXT NOT NULL DEFAULT '',
+                 scanned_at TEXT NOT NULL,
+                 summary_json TEXT NOT NULL DEFAULT '{}'
+             );",
+        )
+        .expect("create exact v2 schema");
+
+        let flat_s = flat_dir.to_string_lossy().into_owned();
+        conn.execute(
+            "INSERT INTO albums(
+                id, root_id, folder_path, folder_key, album_key, title, artist, year,
+                track_count, flagged_count, suspicious_count, reviewed_count,
+                sample_rate, bit_depth, coherence_summary, engine_version, updated_at
+             ) VALUES
+             (11, NULL, ?1, ?2, ?3, 'Alpha', 'Artist A', '2020', 1, 0, 0, 1, 44100, 16, '', '17.6', '2026-06-01T00:00:00Z'),
+             (12, NULL, ?1, ?2, ?4, 'Beta', 'Artist B', '2021', 1, 0, 0, 0, 96000, 24, '', '17.6', '2026-06-01T00:00:00Z')",
+            rusqlite::params![flat_s, fkey, akey_alpha, akey_beta],
+        )
+        .unwrap();
+        let t1_s = t1_path.to_string_lossy().into_owned();
+        let t2_s = t2_path.to_string_lossy().into_owned();
+        conn.execute(
+            "INSERT INTO tracks(
+                id, album_id, file_path, file_key, filename, track_number, disc_number,
+                title, artist, file_size, file_mtime, engine_version, verdict, verdict_class,
+                score, bit_depth, sample_rate, md5_status, raw_result_json,
+                reviewed, reviewed_note, reviewed_at, updated_at
+             ) VALUES
+             (201, 11, ?1, ?2, '01 - Alpha.flac', '01', '01', 'Alpha Track', 'Artist A',
+              1000, 1700000000.0, '17.6', 'SUSPICIOUS', 'warn', 55.0, 16, 44100, 'match', '{}',
+              1, 'Keep v2 review note', '2026-06-02T00:00:00Z', '2026-06-01T00:00:00Z'),
+             (202, 12, ?3, ?4, '02 - Beta.flac', '02', '01', 'Beta Track', 'Artist B',
+              2000, 1700000000.0, '17.6', 'GENUINE LOSSLESS', 'ok', 96.0, 24, 96000, 'match', '{}',
+              0, '', NULL, '2026-06-01T00:00:00Z')",
+            rusqlite::params![t1_s, path_key(&t1_s), t2_s, path_key(&t2_s)],
+        )
+        .unwrap();
+    }
+
+    // 2. Open with v3 LibraryDb -> additive migration must preserve composite album_keys and tracks
+    let db = LibraryDb::open(Some(&db_path.to_string_lossy())).expect("migrate v2 -> v3");
+    assert_eq!(db.schema_version(), 3);
+
+    let a11 = db.get_album(11).expect("album 11 survived");
+    let a12 = db.get_album(12).expect("album 12 survived");
+    assert_eq!(a11["title"], "Alpha");
+    assert_eq!(a11["is_missing"], false);
+    assert!(a11["missing_since"].is_null());
+    assert_eq!(a12["title"], "Beta");
+    assert_eq!(a12["is_missing"], false);
+
+    let tr1 = db.get_track(201, false).expect("track 201 survived");
+    assert_eq!(tr1["reviewed"], true);
+    assert_eq!(tr1["reviewed_note"], "Keep v2 review note");
+    assert_eq!(db.get_track(202, false).expect("track 202 survived")["title"], "Beta Track");
+
+    // Verify directly in SQLite that composite album_key values were NEVER overwritten with folder_key
+    let conn = rusqlite::Connection::open(&db_path).expect("inspect migrated sqlite");
+    let k11: String = conn
+        .query_row("SELECT album_key FROM albums WHERE id = 11", [], |r| r.get(0))
+        .unwrap();
+    let k12: String = conn
+        .query_row("SELECT album_key FROM albums WHERE id = 12", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(k11, akey_alpha);
+    assert_eq!(k12, akey_beta);
+}
+
+#[test]
+fn reconcile_missing_albums_offline_guard_upsert_restore_and_prune() {
+    let dir = TempTestDir::new("libdb_missing_reconcile");
+    let db_path = dir.path().join("library.db");
+    let covers_dir = dir.path().join("covers");
+    let specs_dir = dir.path().join("specs");
+    fs::create_dir_all(&covers_dir).unwrap();
+    fs::create_dir_all(&specs_dir).unwrap();
+
+    let root1_dir = dir.path().join("RootOne");
+    let root2_dir = dir.path().join("RootTwo");
+    let alb_present = root1_dir.join("Album Present");
+    let alb_gone = root1_dir.join("Album Gone");
+    let alb_other_root = root2_dir.join("Other Root Album");
+    let alb_standalone = dir.path().join("Standalone Album");
+    fs::create_dir_all(&alb_present).unwrap();
+    fs::create_dir_all(&alb_gone).unwrap();
+    fs::create_dir_all(&alb_other_root).unwrap();
+    fs::create_dir_all(&alb_standalone).unwrap();
+
+    let sig = gen_clean_stereo_program(44100, 0.25, 1811);
+    let flac_bytes = encode_flac_f64(&sig, &FlacEncodeOptions::new(44100, 2, 16));
+    let p_present = alb_present.join("01.flac");
+    let p_gone = alb_gone.join("01.flac");
+    let p_other = alb_other_root.join("01.flac");
+    let p_standalone = alb_standalone.join("01.flac");
+    fs::write(&p_present, &flac_bytes).unwrap();
+    fs::write(&p_gone, &flac_bytes).unwrap();
+    fs::write(&p_other, &flac_bytes).unwrap();
+    fs::write(&p_standalone, &flac_bytes).unwrap();
+
+    let db = Arc::new(LibraryDb::open(Some(&db_path.to_string_lossy())).unwrap());
+    let root1_id = db
+        .add_root(&root1_dir.to_string_lossy(), Some("Root One"))
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let root2_id = db
+        .add_root(&root2_dir.to_string_lossy(), Some("Root Two"))
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let mk_res = |p: &std::path::Path| {
+        vec![json!({
+            "archivo": "01.flac",
+            "ruta": p.to_string_lossy(),
+            "veredicto": "GENUINE LOSSLESS",
+            "score": 0.96,
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+            "md5": {"estado": "match"},
+            "esp": {"techo_hz": 22050.0},
+            "problemas": [],
+            "notes": [],
+        })]
+    };
+
+    let id_present = db
+        .upsert_album_results(&alb_present.to_string_lossy(), &mk_res(&p_present), "18.0", Some(root1_id), None, true, false)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let id_gone = db
+        .upsert_album_results(&alb_gone.to_string_lossy(), &mk_res(&p_gone), "18.0", Some(root1_id), None, true, false)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let id_other = db
+        .upsert_album_results(&alb_other_root.to_string_lossy(), &mk_res(&p_other), "18.0", Some(root2_id), None, true, false)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let id_standalone = db
+        .upsert_album_results(&alb_standalone.to_string_lossy(), &mk_res(&p_standalone), "18.0", None, None, true, false)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let ev_sink = Arc::clone(&events);
+    let scanner = ScanManager::new(
+        Arc::clone(&db),
+        "18.0",
+        covers_dir.to_string_lossy().into_owned(),
+        specs_dir.to_string_lossy().into_owned(),
+        Arc::new(move |ev| {
+            ev_sink.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        }),
+    );
+
+    // 1. Delete Album Gone on disk, rescan RootOne (online) -> marks only Album Gone missing
+    fs::remove_dir_all(&alb_gone).unwrap();
+    let scan1 = scanner
+        .enqueue_root_scan(root1_id, false, 2, false, false, "album", None)
+        .unwrap();
+    assert_eq!(scan1["queued"], 0);
+    assert_eq!(scan1["offline"], false);
+    assert_eq!(scan1["missing_marked"], 1);
+    assert_eq!(scan1["restored"], 0);
+    assert_eq!(db.get_album(id_gone).unwrap()["is_missing"], true);
+    assert!(db.get_album(id_gone).unwrap()["missing_since"].is_string());
+    assert_eq!(db.get_album(id_present).unwrap()["is_missing"], false);
+    assert_eq!(db.get_album(id_other).unwrap()["is_missing"], false);
+    assert_eq!(db.get_album(id_standalone).unwrap()["is_missing"], false);
+    assert_eq!(db.get_sidebar_counts()["missing_albums"], 1);
+
+    // Verify up_to_date event carried missing_marked=1, restored=0
+    {
+        let evs = events.lock().unwrap();
+        let up_ev = evs.iter().rev().find(|e| e["event"] == "up_to_date").expect("up_to_date event");
+        assert_eq!(up_ev["missing_marked"], 1);
+        assert_eq!(up_ev["restored"], 0);
+    }
+
+    // 2. Re-appear Album Gone on disk -> reconcile restores is_missing=0, missing_since=NULL
+    let mut disc_keys = std::collections::HashSet::new();
+    disc_keys.insert(path_key(&alb_present.to_string_lossy()));
+    disc_keys.insert(path_key(&alb_gone.to_string_lossy()));
+    let (marked2, restored2) = db.reconcile_root_missing_albums(root1_id, &disc_keys).unwrap();
+    assert_eq!((marked2, restored2), (0, 1));
+    assert_eq!(db.get_album(id_gone).unwrap()["is_missing"], false);
+    assert!(db.get_album(id_gone).unwrap()["missing_since"].is_null());
+    assert_eq!(db.get_sidebar_counts()["missing_albums"], 0);
+
+    // 3. Mark Album Gone missing again, then take RootOne completely offline -> Album Present stays NOT missing
+    let mut only_present = std::collections::HashSet::new();
+    only_present.insert(path_key(&alb_present.to_string_lossy()));
+    assert_eq!(db.reconcile_root_missing_albums(root1_id, &only_present).unwrap(), (1, 0));
+    fs::remove_dir_all(&root1_dir).unwrap();
+    let scan_offline = scanner
+        .enqueue_root_scan(root1_id, false, 2, false, false, "album", None)
+        .unwrap();
+    assert_eq!(scan_offline["offline"], true);
+    assert_eq!(scan_offline["missing_marked"], 0);
+    assert_eq!(scan_offline["restored"], 0);
+    assert_eq!(
+        db.get_album(id_present).unwrap()["is_missing"],
+        false,
+        "offline root must never mark remaining albums as missing"
+    );
+
+    // 4. upsert_folder_results_with_bundles resets is_missing=0 and missing_since=NULL
+    db.upsert_folder_results_with_bundles(
+        &alb_gone.to_string_lossy(),
+        &mk_res(&p_gone),
+        "18.0",
+        Some(root1_id),
+        true,
+        false,
+        None,
+        None,
+        |_, _, _| None,
+    )
+    .unwrap();
+    assert_eq!(db.get_album(id_gone).unwrap()["is_missing"], false);
+    assert!(db.get_album(id_gone).unwrap()["missing_since"].is_null());
+
+    // 5. Mark Album Gone missing again and prune_missing_albums -> deletes ONLY Album Gone
+    assert_eq!(db.reconcile_root_missing_albums(root1_id, &only_present).unwrap(), (1, 0));
+    assert_eq!(db.get_sidebar_counts()["missing_albums"], 1);
+    let pruned = db.prune_missing_albums(None).unwrap();
+    assert_eq!(pruned, vec![id_gone]);
+    assert!(db.get_album(id_gone).is_none());
+    assert!(db.get_album(id_present).is_some());
+    assert!(db.get_album(id_other).is_some());
+    assert!(db.get_album(id_standalone).is_some());
+    assert_eq!(db.get_sidebar_counts()["missing_albums"], 0);
+    assert_eq!(db.get_sidebar_counts()["albums"], 3);
+
+    scanner.shutdown();
 }

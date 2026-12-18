@@ -24,7 +24,7 @@ use serde_json::{json, Map, Value};
 
 use crate::paths::{basename_of, default_db_path, normalize_path, parent_dir_of, path_key, utc_now_iso};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 static EXPORT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const LOSSY_FINDING_CODES: &[&str] = &[
@@ -125,7 +125,9 @@ const V1_STATEMENTS: &[&str] = &[
         bit_depth INTEGER,
         coherence_summary TEXT NOT NULL DEFAULT '',
         engine_version TEXT NOT NULL DEFAULT '',
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        is_missing INTEGER NOT NULL DEFAULT 0,
+        missing_since TEXT
     )",
     "CREATE TABLE IF NOT EXISTS tracks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,6 +176,7 @@ const V1_STATEMENTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_albums_root_id ON albums(root_id)",
     "CREATE INDEX IF NOT EXISTS idx_albums_engine_ver ON albums(engine_version)",
     "CREATE INDEX IF NOT EXISTS idx_albums_folder_key ON albums(folder_key)",
+    "CREATE INDEX IF NOT EXISTS idx_albums_is_missing ON albums(is_missing)",
     "CREATE INDEX IF NOT EXISTS idx_tracks_album_id ON tracks(album_id)",
     "CREATE INDEX IF NOT EXISTS idx_tracks_verdict_class ON tracks(verdict_class)",
     "CREATE INDEX IF NOT EXISTS idx_tracks_reviewed ON tracks(reviewed)",
@@ -284,100 +287,152 @@ impl LibraryDb {
                 }
             }
         } else if current < SCHEMA_VERSION {
-            // Safe SQLite 12-step rebuild of `albums` to add composite `album_key UNIQUE`
-            // while removing UNIQUE from `folder_key`. Disabling foreign keys OUTSIDE the
-            // transaction guarantees `DROP TABLE albums` never cascades to `tracks`.
-            conn.execute_batch("PRAGMA foreign_keys = OFF;")
-                .map_err(|e| format!("disable FK for v2 migration: {e}"))?;
-            let mig_res = (|| -> Result<(), String> {
+            if current < 2 {
+                // Safe SQLite 12-step rebuild of `albums` to add composite `album_key UNIQUE`
+                // while removing UNIQUE from `folder_key`. Disabling foreign keys OUTSIDE the
+                // transaction guarantees `DROP TABLE albums` never cascades to `tracks`.
+                conn.execute_batch("PRAGMA foreign_keys = OFF;")
+                    .map_err(|e| format!("disable FK for v2 migration: {e}"))?;
+                let mig_res = (|| -> Result<(), String> {
+                    conn.execute_batch("BEGIN IMMEDIATE")
+                        .map_err(|e| e.to_string())?;
+                    let inner: Result<(), rusqlite::Error> = (|| {
+                        conn.execute_batch(
+                            "CREATE TABLE albums_v2 (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                root_id INTEGER REFERENCES library_roots(id) ON DELETE SET NULL,
+                                folder_path TEXT NOT NULL,
+                                folder_key TEXT NOT NULL,
+                                album_key TEXT NOT NULL UNIQUE,
+                                title TEXT NOT NULL,
+                                artist TEXT NOT NULL,
+                                year TEXT NOT NULL DEFAULT '',
+                                cover_hash TEXT,
+                                track_count INTEGER NOT NULL DEFAULT 0,
+                                flagged_count INTEGER NOT NULL DEFAULT 0,
+                                suspicious_count INTEGER NOT NULL DEFAULT 0,
+                                reviewed_count INTEGER NOT NULL DEFAULT 0,
+                                sample_rate INTEGER,
+                                bit_depth INTEGER,
+                                coherence_summary TEXT NOT NULL DEFAULT '',
+                                engine_version TEXT NOT NULL DEFAULT '',
+                                updated_at TEXT NOT NULL
+                            );
+                            INSERT INTO albums_v2 (
+                                id, root_id, folder_path, folder_key, album_key,
+                                title, artist, year, cover_hash, track_count,
+                                flagged_count, suspicious_count, reviewed_count,
+                                sample_rate, bit_depth, coherence_summary,
+                                engine_version, updated_at
+                            )
+                            SELECT
+                                id, root_id, folder_path, folder_key, folder_key,
+                                title, artist, year, cover_hash, track_count,
+                                flagged_count, suspicious_count, reviewed_count,
+                                sample_rate, bit_depth, coherence_summary,
+                                engine_version, updated_at
+                            FROM albums;
+                            DROP TABLE albums;
+                            ALTER TABLE albums_v2 RENAME TO albums;
+                            CREATE INDEX IF NOT EXISTS idx_albums_root_id ON albums(root_id);
+                            CREATE INDEX IF NOT EXISTS idx_albums_engine_ver ON albums(engine_version);
+                            CREATE INDEX IF NOT EXISTS idx_albums_folder_key ON albums(folder_key);",
+                        )?;
+                        conn.execute(
+                            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '2')
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            [],
+                        )?;
+                        Ok(())
+                    })();
+                    match inner {
+                        Ok(()) => {
+                            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+                            Ok(())
+                        }
+                        Err(err) => {
+                            let _ = conn.execute_batch("ROLLBACK");
+                            Err(format!("schema migration v1->v2 failed: {err}"))
+                        }
+                    }
+                })();
+                let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+                mig_res?;
+                let fk_violations: i64 = conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .and_then(|mut st| {
+                        let rows = st.query_map([], |_| Ok(1i64))?;
+                        Ok(rows.flatten().count() as i64)
+                    })
+                    .unwrap_or(0);
+                if fk_violations > 0 {
+                    return Err(format!(
+                        "schema migration v1->v2 detected {fk_violations} foreign key violation(s)"
+                    ));
+                }
+            }
+            if current < 3 {
+                // Additive idempotent v2->v3 migration: track missing albums without rebuilding
+                // the `albums` table or overwriting existing composite `album_key` values.
                 conn.execute_batch("BEGIN IMMEDIATE")
                     .map_err(|e| e.to_string())?;
                 let inner: Result<(), rusqlite::Error> = (|| {
+                    let mut existing_cols: HashSet<String> = HashSet::new();
+                    {
+                        let mut st = conn.prepare("PRAGMA table_info(albums)")?;
+                        let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+                        for col in rows.flatten() {
+                            existing_cols.insert(col);
+                        }
+                    }
+                    if !existing_cols.contains("is_missing") {
+                        conn.execute_batch(
+                            "ALTER TABLE albums ADD COLUMN is_missing INTEGER NOT NULL DEFAULT 0;",
+                        )?;
+                    }
+                    if !existing_cols.contains("missing_since") {
+                        conn.execute_batch(
+                            "ALTER TABLE albums ADD COLUMN missing_since TEXT;",
+                        )?;
+                    }
                     conn.execute_batch(
-                        "CREATE TABLE albums_v2 (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            root_id INTEGER REFERENCES library_roots(id) ON DELETE SET NULL,
-                            folder_path TEXT NOT NULL,
-                            folder_key TEXT NOT NULL,
-                            album_key TEXT NOT NULL UNIQUE,
-                            title TEXT NOT NULL,
-                            artist TEXT NOT NULL,
-                            year TEXT NOT NULL DEFAULT '',
-                            cover_hash TEXT,
-                            track_count INTEGER NOT NULL DEFAULT 0,
-                            flagged_count INTEGER NOT NULL DEFAULT 0,
-                            suspicious_count INTEGER NOT NULL DEFAULT 0,
-                            reviewed_count INTEGER NOT NULL DEFAULT 0,
-                            sample_rate INTEGER,
-                            bit_depth INTEGER,
-                            coherence_summary TEXT NOT NULL DEFAULT '',
-                            engine_version TEXT NOT NULL DEFAULT '',
-                            updated_at TEXT NOT NULL
-                        );
-                        INSERT INTO albums_v2 (
-                            id, root_id, folder_path, folder_key, album_key,
-                            title, artist, year, cover_hash, track_count,
-                            flagged_count, suspicious_count, reviewed_count,
-                            sample_rate, bit_depth, coherence_summary,
-                            engine_version, updated_at
-                        )
-                        SELECT
-                            id, root_id, folder_path, folder_key, folder_key,
-                            title, artist, year, cover_hash, track_count,
-                            flagged_count, suspicious_count, reviewed_count,
-                            sample_rate, bit_depth, coherence_summary,
-                            engine_version, updated_at
-                        FROM albums;
-                        DROP TABLE albums;
-                        ALTER TABLE albums_v2 RENAME TO albums;
-                        CREATE INDEX IF NOT EXISTS idx_albums_root_id ON albums(root_id);
-                        CREATE INDEX IF NOT EXISTS idx_albums_engine_ver ON albums(engine_version);
-                        CREATE INDEX IF NOT EXISTS idx_albums_folder_key ON albums(folder_key);",
+                        "CREATE INDEX IF NOT EXISTS idx_albums_is_missing ON albums(is_missing);",
                     )?;
                     conn.execute(
-                        "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?1)
+                        "INSERT INTO schema_meta(key, value) VALUES('schema_version', '3')
                          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        params![SCHEMA_VERSION.to_string()],
+                        [],
                     )?;
                     Ok(())
                 })();
                 match inner {
                     Ok(()) => {
-                        conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
-                        Ok(())
+                        if let Err(e) = conn.execute_batch("COMMIT") {
+                            let _ = conn.execute_batch("ROLLBACK");
+                            return Err(e.to_string());
+                        }
                     }
                     Err(err) => {
                         let _ = conn.execute_batch("ROLLBACK");
-                        Err(format!("schema migration v1->v2 failed: {err}"))
+                        return Err(format!("schema migration v2->v3 failed: {err}"));
                     }
                 }
-            })();
-            let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
-            mig_res?;
-            let fk_violations: i64 = conn
-                .prepare("PRAGMA foreign_key_check")
-                .and_then(|mut st| {
-                    let rows = st.query_map([], |_| Ok(1i64))?;
-                    Ok(rows.flatten().count() as i64)
-                })
-                .unwrap_or(0);
-            if fk_violations > 0 {
-                return Err(format!(
-                    "schema migration v1->v2 detected {fk_violations} foreign key violation(s)"
-                ));
             }
         }
-        // Covering composite indexes (safe idempotent DDL for both fresh and existing v2 DBs):
+        // Covering composite indexes (safe idempotent DDL for both fresh and migrated DBs):
         // 1. `idx_tracks_verdict_rev_album`: turns per-album neutral/indeterminate counts into O(1) index seeks.
         // 2. `idx_tracks_album_agg`: covers per-album aggregate recomputation without reading `raw_result_json`.
         // 3. `idx_tracks_sidebar_cover`: covers `get_sidebar_counts` via compact index-only scan.
+        // 4. `idx_albums_is_missing`: speeds up missing-album counts and pruning.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_tracks_verdict_rev_album
                  ON tracks(verdict_class, reviewed, album_id);
              CREATE INDEX IF NOT EXISTS idx_tracks_album_agg
                  ON tracks(album_id, verdict_class, reviewed, sample_rate, bit_depth);
              CREATE INDEX IF NOT EXISTS idx_tracks_sidebar_cover
-                 ON tracks(verdict_class, reviewed, md5_status, smart_tags_json);",
+                 ON tracks(verdict_class, reviewed, md5_status, smart_tags_json);
+             CREATE INDEX IF NOT EXISTS idx_albums_is_missing
+                 ON albums(is_missing);",
         )
         .map_err(|e| format!("create covering indexes: {e}"))?;
         Ok(())
@@ -494,6 +549,104 @@ impl LibraryDb {
                     return Err(e.to_string());
                 }
                 Ok(n)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn reconcile_root_missing_albums(
+        &self,
+        root_id: i64,
+        discovered_folder_keys: &HashSet<String>,
+    ) -> Result<(usize, usize), String> {
+        let now = utc_now_iso();
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| e.to_string())?;
+        let res = (|| -> Result<(usize, usize), rusqlite::Error> {
+            let rows: Vec<(i64, String, i64)> = {
+                let mut st = conn.prepare_cached(
+                    "SELECT id, folder_key, is_missing FROM albums WHERE root_id = ?1",
+                )?;
+                let it = st.query_map(params![root_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                })?;
+                it.flatten().collect()
+            };
+
+            let mut newly_marked = 0usize;
+            let mut restored = 0usize;
+            let mut mark_stmt = conn.prepare_cached(
+                "UPDATE albums
+                 SET is_missing = 1, missing_since = COALESCE(missing_since, ?1)
+                 WHERE id = ?2",
+            )?;
+            let mut restore_stmt = conn.prepare_cached(
+                "UPDATE albums SET is_missing = 0, missing_since = NULL WHERE id = ?1",
+            )?;
+
+            for (aid, fkey, is_missing) in rows {
+                if discovered_folder_keys.contains(&fkey) {
+                    if is_missing != 0 {
+                        restore_stmt.execute(params![aid])?;
+                        restored += 1;
+                    }
+                } else if is_missing == 0 {
+                    mark_stmt.execute(params![now, aid])?;
+                    newly_marked += 1;
+                }
+            }
+            Ok((newly_marked, restored))
+        })();
+        match res {
+            Ok(counts) => {
+                if let Err(e) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e.to_string());
+                }
+                Ok(counts)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn prune_missing_albums(&self, root_id: Option<i64>) -> Result<Vec<i64>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| e.to_string())?;
+        let res = (|| -> Result<Vec<i64>, rusqlite::Error> {
+            let ids: Vec<i64> = if let Some(rid) = root_id {
+                let mut st = conn.prepare_cached(
+                    "SELECT id FROM albums WHERE is_missing = 1 AND root_id = ?1 ORDER BY id ASC",
+                )?;
+                let rows = st.query_map(params![rid], |r| r.get::<_, i64>(0))?;
+                rows.flatten().collect()
+            } else {
+                let mut st = conn.prepare_cached(
+                    "SELECT id FROM albums WHERE is_missing = 1 ORDER BY id ASC",
+                )?;
+                let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
+                rows.flatten().collect()
+            };
+            for &aid in &ids {
+                conn.execute("DELETE FROM tracks WHERE album_id = ?1", params![aid])?;
+                conn.execute("DELETE FROM albums WHERE id = ?1", params![aid])?;
+            }
+            Ok(ids)
+        })();
+        match res {
+            Ok(ids) => {
+                if let Err(e) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e.to_string());
+                }
+                Ok(ids)
             }
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK");
@@ -1003,7 +1156,8 @@ impl LibraryDb {
                         "UPDATE albums SET
                             root_id = ?1, folder_path = ?2, folder_key = ?3, title = ?4,
                             artist = ?5, year = ?6, cover_hash = ?7, coherence_summary = ?8,
-                            engine_version = ?9, updated_at = ?10
+                            engine_version = ?9, updated_at = ?10,
+                            is_missing = 0, missing_since = NULL
                          WHERE id = ?11",
                     )?
                     .execute(params![
@@ -1024,8 +1178,9 @@ impl LibraryDb {
                     conn.prepare_cached(
                         "INSERT INTO albums(
                             root_id, folder_path, folder_key, album_key, title, artist, year,
-                            cover_hash, coherence_summary, engine_version, updated_at
-                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                            cover_hash, coherence_summary, engine_version, updated_at,
+                            is_missing, missing_since
+                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, NULL)",
                     )?
                     .execute(params![
                         effective_root_id,
@@ -1246,7 +1401,8 @@ impl LibraryDb {
                         "SELECT a.id, a.root_id, a.folder_path, a.folder_key, a.title, a.artist, a.year,
                                 a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
                                 a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
-                                a.engine_version, a.updated_at, r.label, ?2
+                                a.engine_version, a.updated_at, r.label, ?2,
+                                a.is_missing, a.missing_since
                          FROM albums a
                          LEFT JOIN library_roots r ON r.id = a.root_id
                          WHERE a.id = ?1",
@@ -1626,7 +1782,8 @@ impl LibraryDb {
                     a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
                     a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
                     a.engine_version, a.updated_at, r.label,
-                    COALESCE(ind.cnt, 0)
+                    COALESCE(ind.cnt, 0),
+                    a.is_missing, a.missing_since
              FROM albums a
              LEFT JOIN library_roots r ON r.id = a.root_id
              LEFT JOIN (
@@ -1652,10 +1809,13 @@ impl LibraryDb {
         let Ok(conn) = self.conn.lock() else {
             return json!({});
         };
-        let album_count: i64 = conn
-            .prepare_cached("SELECT COUNT(*) FROM albums")
-            .and_then(|mut st| st.query_row([], |r| r.get(0)))
-            .unwrap_or(0);
+        let (album_count, missing_albums): (i64, i64) = conn
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_missing != 0 THEN 1 ELSE 0 END), 0)
+                 FROM albums",
+            )
+            .and_then(|mut st| st.query_row([], |r| Ok((r.get(0)?, r.get(1)?))))
+            .unwrap_or((0, 0));
         let agg = conn
             .prepare_cached(
                 "SELECT
@@ -1676,6 +1836,7 @@ impl LibraryDb {
                 st.query_row([], |r| {
                     Ok(json!({
                         "albums": album_count,
+                        "missing_albums": missing_albums,
                         "tracks": r.get::<_, i64>(0)?,
                         "genuine": r.get::<_, i64>(1)?,
                         "suspicious": r.get::<_, i64>(2)?,
@@ -1692,7 +1853,8 @@ impl LibraryDb {
             });
         agg.unwrap_or_else(|_| {
             json!({
-                "albums": album_count, "tracks": 0, "genuine": 0, "suspicious": 0,
+                "albums": album_count, "missing_albums": missing_albums,
+                "tracks": 0, "genuine": 0, "suspicious": 0,
                 "flagged": 0, "needs_review": 0, "reviewed": 0, "corrupt_md5": 0,
                 "lossy": 0, "hires_upscaled": 0, "fake_24bit": 0, "ai_neural": 0
             })
@@ -1708,7 +1870,8 @@ impl LibraryDb {
                         a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
                         a.engine_version, a.updated_at, r.label,
                         (SELECT COUNT(*) FROM tracks t
-                         WHERE t.verdict_class = 'neutral' AND t.reviewed = 0 AND t.album_id = a.id)
+                         WHERE t.verdict_class = 'neutral' AND t.reviewed = 0 AND t.album_id = a.id),
+                        a.is_missing, a.missing_since
                  FROM albums a
                  LEFT JOIN library_roots r ON r.id = a.root_id
                  WHERE a.id = ?1",
@@ -1809,7 +1972,8 @@ impl LibraryDb {
                     a.cover_hash, a.track_count, a.flagged_count, a.suspicious_count,
                     a.reviewed_count, a.sample_rate, a.bit_depth, a.coherence_summary,
                     a.engine_version, a.updated_at, r.label,
-                    COALESCE(ind.cnt, 0)
+                    COALESCE(ind.cnt, 0),
+                    a.is_missing, a.missing_since
              FROM albums a
              LEFT JOIN library_roots r ON r.id = a.root_id
              LEFT JOIN (
@@ -2555,6 +2719,8 @@ fn row_to_album_json(r: &Row<'_>) -> Result<Value, rusqlite::Error> {
         "updated_at": r.get::<_, String>(16)?,
         "root_label": r.get::<_, Option<String>>(17)?,
         "indeterminate_count": r.get::<_, i64>(18).unwrap_or(0),
+        "is_missing": r.get::<_, i64>(19).unwrap_or(0) != 0,
+        "missing_since": r.get::<_, Option<String>>(20).unwrap_or(None),
     }))
 }
 
@@ -3516,7 +3682,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let db_path = dir.join("library.db");
         let db = LibraryDb::open(Some(&db_path.to_string_lossy())).unwrap();
-        assert_eq!(db.schema_version(), 2);
+        assert_eq!(db.schema_version(), SCHEMA_VERSION);
 
         let root = db.add_root(&dir.to_string_lossy(), Some("TestRoot")).unwrap();
         let root_id = root["id"].as_i64().unwrap();

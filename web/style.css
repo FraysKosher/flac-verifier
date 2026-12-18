@@ -926,6 +926,28 @@ td.num, th.num {
 #inspector .origin-sub[data-tone="bad"] { color: var(--bad); }
 #inspector .origin-sub[data-tone="danger"] { color: var(--danger); }
 #inspector .origin-sub[data-tone="unknown"] { color: var(--unknown); }
+#inspector .verdict-pass-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  margin: -2px 0 0;
+}
+#inspector .ev-micro-help {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-tertiary);
+  margin: -4px 0 -4px;
+}
+#inspector .ev-context-note {
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-left: 2px solid var(--warn);
+  font-size: 11.4px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
 #inspector .score {
   font-family: var(--font-mono);
   font-size: 24px;

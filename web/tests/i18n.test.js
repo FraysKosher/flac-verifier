@@ -816,3 +816,88 @@ test('Live EN -> ES -> EN switch re-renders active UI, inspector, and report mod
     globalThis.Worker = prevGlobals.Worker;
   }
 });
+
+test('Web UX v4.3.0: truncated FLAC translation/note, PROBABLY LOSSLESS Pass hint, and Forensic Evidence micro-help', async () => {
+  const truncEn = 'Could not decode the audio: truncated FLAC stream: unexpected EOF; file ended before completing declared audio frames';
+  const truncEs = translateCoreMessage('es', truncEn);
+  assert.match(truncEs, /flujo FLAC truncado/i);
+  assert.match(truncEs, /unexpected EOF/);
+  assert.match(truncEs, /tramas de audio declaradas/i);
+
+  assert.match(t('en', 'verdictTip.probablyLossless'), /^Pass \(not a warning\)/);
+  assert.match(t('es', 'verdictTip.probablyLossless'), /^Aprobado \(no es una alerta\)/);
+  assert.match(t('en', 'inspector.truncatedNote'), /flac -t/);
+  assert.match(t('es', 'inspector.truncatedNote'), /foobar2000/);
+  assert.match(t('en', 'inspector.evidenceHelp'), /STREAMINFO MD5/);
+  assert.match(t('es', 'inspector.evidenceHelp'), /STREAMINFO MD5/);
+
+  const html = readWebText('index.html');
+  const { document, Option } = createMinimalDomFromHtml(html);
+  const storage = createMemoryStorage();
+  const prevGlobals = {
+    document: globalThis.document,
+    window: globalThis.window,
+    localStorage: globalThis.localStorage,
+    Option: globalThis.Option,
+    location: globalThis.location,
+  };
+  globalThis.document = document;
+  globalThis.window = { open() {} };
+  globalThis.localStorage = storage;
+  globalThis.Option = Option;
+  globalThis.location = { hostname: '', pathname: '/', search: '' };
+
+  try {
+    const app = await import(`../app.js?t=${Date.now()}_ux`);
+    const { state, applyLanguage, renderInspector, renderTable } = app;
+
+    state.rows = new Map([
+      ['Album/01_warm.flac', {
+        album: 'Album',
+        relPath: 'Album/01_warm.flac',
+        result: {
+          archivo: '01_warm.flac',
+          veredicto: 'PROBABLY LOSSLESS',
+          score: 0.78,
+          md5: { estado: 'match' },
+          meta: { bits_per_sample: 16, sample_rate: 44100, canales: 2 },
+          esp: { techo_hz: 17500, techo_rel_nyquist: 0.79, corte_detectado: false },
+          problemas: [],
+          notes: [],
+        },
+        url: null, spec: null, coherenceFailed: false,
+      }],
+      ['Album/02_trunc.flac', {
+        album: 'Album',
+        relPath: 'Album/02_trunc.flac',
+        result: {
+          archivo: '02_trunc.flac',
+          error: truncEn,
+        },
+        url: null, spec: null, coherenceFailed: false,
+      }],
+    ]);
+
+    state.selected = 'Album/01_warm.flac';
+    applyLanguage('en', { persist: false });
+    renderTable();
+    renderInspector();
+    const inspWarmEn = document.getElementById('inspector').textContent;
+    assert.match(inspWarmEn, /Pass \(not a warning\)/);
+    assert.match(inspWarmEn, /Combines STREAMINFO MD5 integrity/);
+
+    state.selected = 'Album/02_trunc.flac';
+    applyLanguage('es', { persist: false });
+    renderInspector();
+    const inspTruncEs = document.getElementById('inspector').textContent;
+    assert.match(inspTruncEs, /flujo FLAC truncado/i);
+    assert.match(inspTruncEs, /foobar2000/);
+    assert.match(inspTruncEs, /Combina integridad STREAMINFO MD5/);
+  } finally {
+    globalThis.document = prevGlobals.document;
+    globalThis.window = prevGlobals.window;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.Option = prevGlobals.Option;
+    globalThis.location = prevGlobals.location;
+  }
+});

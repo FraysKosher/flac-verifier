@@ -375,9 +375,17 @@ function selectRow(relPath) {
   renderInspector();
 }
 
-function chip(tone, text) {
+function chip(tone, text, title = '') {
   const s = document.createElement('span');
-  s.className = `chip tone-${tone}`; s.textContent = text; return s;
+  s.className = `chip tone-${tone}`; s.textContent = text;
+  if (title) s.setAttribute('title', title);
+  return s;
+}
+
+function isProbablyLosslessPass(e) {
+  return !e?.error
+    && e?.md5?.estado !== 'mismatch'
+    && String(e?.veredicto || '').toUpperCase() === 'PROBABLY LOSSLESS';
 }
 
 export function renderFilters() {
@@ -450,7 +458,8 @@ function getRowElement(r, multi) {
   if (multi) cell(r.album.split('/').pop());
   cell(rowFile(r));
   const vd = verdictDisplay(e, lang);
-  cell(chip(vd.tone, vd.label));
+  const probTip = isProbablyLosslessPass(e) ? t(lang, 'verdictTip.probablyLossless') : '';
+  cell(chip(vd.tone, vd.label, probTip));
   cell(scoreText(e, lang), 'num');
   cell(issueCountText(e, lang), 'num');
   tr.onclick = () => selectRow(r.relPath);
@@ -695,7 +704,8 @@ export function renderInspector() {
 
   const head = document.createElement('div');
   head.className = 'head';
-  head.append(chip(tone, vd.label));
+  const probPassTip = isProbablyLosslessPass(e) ? t(lang, 'verdictTip.probablyLossless') : '';
+  head.append(chip(tone, vd.label, probPassTip));
   const score = document.createElement('span');
   score.className = 'score';
   const rawScore = scoreText(e, lang);
@@ -706,6 +716,13 @@ export function renderInspector() {
   originSub.className = 'origin-sub';
   originSub.dataset.tone = tone;
   originSub.textContent = originAxisLabel(e, lang);
+
+  let passHint = null;
+  if (probPassTip) {
+    passHint = document.createElement('div');
+    passHint.className = 'verdict-pass-hint';
+    passHint.textContent = probPassTip;
+  }
 
   const title = document.createElement('h2');
   title.className = 'track-filename';
@@ -750,7 +767,11 @@ export function renderInspector() {
   }
   integrityRow.append(integrityK, integrityVal);
 
-  hero.append(axisKicker, head, originSub, title, specsStrip, integrityRow);
+  if (passHint) {
+    hero.append(axisKicker, head, originSub, passHint, title, specsStrip, integrityRow);
+  } else {
+    hero.append(axisKicker, head, originSub, title, specsStrip, integrityRow);
+  }
   panel.append(hero);
 
   // 2. Magma Spectrogram directly below the Verdict Hero Card
@@ -779,6 +800,10 @@ export function renderInspector() {
   evTitle.textContent = t(state.lang, 'inspector.evidence');
   evHead.append(evTitle);
 
+  const evHelp = document.createElement('div');
+  evHelp.className = 'ev-micro-help';
+  evHelp.textContent = t(lang, 'inspector.evidenceHelp');
+
   const list = document.createElement('ul'); list.className = 'problems';
   const items = e.error ? [[translateCoreMessage(lang, String(e.error)), isSilenceError(e) ? 'unknown' : 'danger']] : [
     ...(e.problemas || []).map((p) => [translateCoreMessage(lang, String(p)), tone === 'bad' || tone === 'danger' ? 'bad' : 'warn']),
@@ -793,7 +818,13 @@ export function renderInspector() {
     const li = document.createElement('li'); li.textContent = text;
     li.style.setProperty('--dot', `var(--${dotTone})`); list.append(li);
   }
-  panel.append(evHead, list);
+  panel.append(evHead, evHelp, list);
+  if (typeof e.error === 'string' && /truncated flac stream/i.test(e.error)) {
+    const truncNote = document.createElement('div');
+    truncNote.className = 'ev-context-note';
+    truncNote.textContent = t(lang, 'inspector.truncatedNote');
+    panel.append(truncNote);
+  }
 
   // 4. Clean Telemetry section
   const telHead = document.createElement('div');

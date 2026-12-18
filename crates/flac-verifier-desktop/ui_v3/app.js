@@ -85,7 +85,7 @@ const state = {
     report_include_folder_names: true,
   },
   counts: {
-    albums: 0, tracks: 0, genuine: 0, suspicious: 0, flagged: 0,
+    albums: 0, missing_albums: 0, tracks: 0, genuine: 0, suspicious: 0, flagged: 0,
     needs_review: 0, reviewed: 0, corrupt_md5: 0,
     lossy: 0, hires_upscaled: 0, fake_24bit: 0, ai_neural: 0,
   },
@@ -511,6 +511,77 @@ function renderSidebarChrome() {
   }
 
   renderIndexerFooter();
+  updatePruneMissingButtonUI();
+}
+
+function updatePruneMissingButtonUI() {
+  const btn = $("#btn-prune-missing");
+  if (!btn) return;
+  const missingCount = Number(state.counts?.missing_albums || 0);
+  if (missingCount > 0) {
+    btn.hidden = false;
+    btn.textContent = t(state.lang, "subbar.pruneMissing", { n: missingCount });
+    btn.title = t(state.lang, "subbar.pruneMissingTitle");
+  } else {
+    btn.hidden = true;
+    btn.textContent = "";
+    btn.title = "";
+  }
+}
+
+function formatMissingReconcileToast(missingMarked, restored) {
+  const m = Number(missingMarked || 0);
+  const r = Number(restored || 0);
+  if (m > 0 && r > 0) {
+    return t(state.lang, "toast.missingReconciledBoth", { marked: m, restored: r });
+  }
+  if (m > 0) {
+    return t(state.lang, m === 1 ? "toast.missingMarkedOne" : "toast.missingMarkedMany", { n: m });
+  }
+  return t(state.lang, r === 1 ? "toast.missingRestoredOne" : "toast.missingRestoredMany", { n: r });
+}
+
+async function pruneMissingAlbums() {
+  if (!api() || typeof api().prune_missing_albums !== "function") return;
+  const btn = $("#btn-prune-missing");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api().prune_missing_albums(null);
+    if (!res || !res.ok) {
+      showToast((res && res.error) || t(state.lang, "toast.couldNotPruneMissing"));
+      return;
+    }
+    const removedIds = Array.isArray(res.removed_ids) ? res.removed_ids.map((x) => Number(x)) : [];
+    const removedSet = new Set(removedIds);
+    const removedCount = Number(res.removed_count ?? removedIds.length);
+    if (res.counts) state.counts = res.counts;
+    if (res.roots) state.roots = res.roots;
+    if (res.outdated) state.outdated = res.outdated;
+    for (const id of removedSet) {
+      state.selectedAlbumIds.delete(id);
+      state.albumPdfPaths.delete(id);
+    }
+    if (state.view === "album_detail" && removedSet.has(Number(state.albumId))) {
+      state.view = "albums";
+      state.albumId = null;
+      state.activeAlbum = null;
+    }
+    if (state.selectedTrack && removedSet.has(Number(state.selectedTrack.album_id))) {
+      closeInspector();
+    }
+    if (state.albumSelectMode && state.selectedAlbumIds.size === 0) {
+      exitAlbumSelectMode(true);
+    }
+    renderSidebarChrome();
+    await refreshCurrentView();
+    if (removedCount > 0) {
+      showToast(t(state.lang, removedCount === 1 ? "toast.prunedMissingOne" : "toast.prunedMissingMany", { n: removedCount }));
+    } else {
+      showToast(t(state.lang, "toast.noMissingToPrune"));
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function computeLibraryProgress(st) {
@@ -1603,21 +1674,28 @@ function renderAlbumsGrid() {
     return;
   }
   const actionsTitle = t(state.lang, "albums.actionsTitle");
+  const missingLabel = t(state.lang, "albums.badgeMissing");
+  const missingTitle = t(state.lang, "albums.badgeMissingTitle");
   const cards = state.albums.map((a) => {
     const health = albumHealthBadge(a);
     const seed = `${a.artist || ""}-${a.title || ""}`;
     const isSel = state.albumSelectMode && state.selectedAlbumIds.has(Number(a.id));
+    const isMissing = Boolean(a.is_missing);
     const checkHTML = state.albumSelectMode
       ? `<span class="album-select-check" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M20 6 9 17l-5-5"/></svg></span>`
       : "";
+    const missingHTML = isMissing
+      ? `<span class="album-missing-badge" title="${esc(missingTitle)}">${esc(missingLabel)}</span>`
+      : "";
     return `
-      <div class="album-card${isSel ? " is-selected" : ""}" role="button" tabindex="0" data-open-album="${a.id}">
+      <div class="album-card${isSel ? " is-selected" : ""}${isMissing ? " album-missing" : ""}" role="button" tabindex="0" data-open-album="${a.id}"${isMissing ? ` title="${esc(missingTitle)}"` : ""}>
         <div class="album-cover-wrap">
           ${renderCoverHTML(a.cover_hash, seed)}
           ${checkHTML}
           <button type="button" class="album-more-btn" data-album-menu="${a.id}" title="${esc(actionsTitle)}" aria-label="${esc(actionsTitle)}">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
           </button>
+          ${missingHTML}
           <span class="album-badge"><i class="chip-dot" style="background:${health.dot}"></i>${esc(health.label)}</span>
         </div>
         <div class="album-title" title="${esc(a.title)}">${esc(a.title)}</div>
@@ -1694,22 +1772,28 @@ function renderAlbumsList() {
     return;
   }
   const actionsTitle = t(state.lang, "albums.actionsTitle");
+  const missingLabel = t(state.lang, "albums.badgeMissing");
+  const missingTitle = t(state.lang, "albums.badgeMissingTitle");
   const rowsHTML = state.albums.map((a) => {
     const health = albumHealthBadge(a);
     const seed = `${a.artist || ""}-${a.title || ""}`;
     const trkCount = Number(a.track_count || 0);
     const isSel = state.albumSelectMode && state.selectedAlbumIds.has(Number(a.id));
+    const isMissing = Boolean(a.is_missing);
     const checkHTML = state.albumSelectMode
       ? `<span class="album-row-check" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M20 6 9 17l-5-5"/></svg></span>`
       : "";
+    const missingChipHTML = isMissing
+      ? `<span class="chip missing-chip" title="${esc(missingTitle)}">${esc(missingLabel)}</span>`
+      : "";
     return `
-      <tr class="album-list-row${isSel ? " is-selected" : ""}" data-open-album="${a.id}">
+      <tr class="album-list-row${isSel ? " is-selected" : ""}${isMissing ? " album-missing" : ""}" data-open-album="${a.id}">
         <td>
           <div class="cell-track">
             ${checkHTML}
             <div class="album-list-cover">${renderCoverHTML(a.cover_hash, seed)}</div>
             <div class="track-text">
-              <div class="track-name" title="${esc(a.title)}">${esc(a.title)}</div>
+              <div class="track-name" title="${esc(a.title)}">${esc(a.title)}${missingChipHTML}</div>
               <div class="track-sub" title="${esc(a.artist)}">${esc(a.artist || t(state.lang, "albums.unknownArtist"))}</div>
             </div>
           </div>
@@ -2358,6 +2442,10 @@ function renderTrackRowHTML(tr, showAlbum) {
     ? (displayArtist + (tr.album_title ? (displayArtist ? " — " : "") + tr.album_title : ""))
     : (showDetailArtist ? trackArtist : "");
   const findingLabel = tr.primary_finding ? translatePrimaryFinding(state.lang, tr.primary_finding) : "—";
+  const isProbLossless = !tr.reviewed && String(tr.verdict || "").toUpperCase() === "PROBABLY LOSSLESS";
+  const verdictTipAttr = isProbLossless
+    ? ` title="${esc(t(state.lang, "verdictTip.PROBABLY LOSSLESS"))}"`
+    : "";
 
   return `
     <tr class="track-row ${sel} ${multiSel} ${rev}" data-track-id="${tr.id}"${ariaSel}>
@@ -2371,7 +2459,7 @@ function renderTrackRowHTML(tr, showAlbum) {
           </div>
         </div>
       </td>
-      <td><span class="chip ${chipCls}"><i class="chip-dot"></i>${esc(shortVerdictLabel(tr))}</span></td>
+      <td><span class="chip ${chipCls}"${verdictTipAttr}><i class="chip-dot"></i>${esc(shortVerdictLabel(tr))}</span></td>
       <td class="right mono" style="font-weight:550">${scoreTxt}</td>
       <td class="col-format mono" style="color:var(--text-secondary)">${esc(fmtText)}</td>
       <td class="col-ceiling">
@@ -3049,7 +3137,12 @@ function renderInspector(tr, opts = {}) {
   const inspSub = formatInspectorSubtitle(tr);
   const drTip = translateTechGlossaryTerm(state.lang, "DR");
   const arTip = translateTechGlossaryTerm(state.lang, "AccurateRip");
-  const verdictDisplay = translateVerdict(state.lang, tr.verdict || "INDETERMINATE", false);
+  const verdictUpper = String(tr.verdict || "INDETERMINATE").toUpperCase();
+  const verdictDisplay = translateVerdict(state.lang, verdictUpper, false);
+  const isProbLossless = verdictUpper === "PROBABLY LOSSLESS";
+  const probPassTip = isProbLossless ? t(state.lang, "verdictTip.PROBABLY LOSSLESS") : "";
+  const hasTruncatedError = evidence.some((e) => /truncated flac stream/i.test(String(e?.text || "")))
+    || /truncated flac stream/i.test(String(tr.raw_result?.error || ""));
   const findingTxt = tr.primary_finding ? translatePrimaryFinding(state.lang, tr.primary_finding) : "—";
   const cohRaw = (tr.album_coherence || "").split("·")[0].trim();
   const cohTxt = cohRaw ? translateCoherenceSummary(state.lang, cohRaw) : "—";
@@ -3066,10 +3159,11 @@ function renderInspector(tr, opts = {}) {
     <div class="verdict-card">
       <div class="verdict-axis-kicker">${esc(t(state.lang, "insp.originAnalysis"))}</div>
       <div class="verdict-row">
-        <span class="verdict-word" style="color:${verdictColor}">${esc(verdictDisplay)}</span>
+        <span class="verdict-word" style="color:${verdictColor}"${probPassTip ? ` title="${esc(probPassTip)}"` : ""}>${esc(verdictDisplay)}</span>
         <span class="verdict-score">${(cls !== "neutral" && tr.score != null) ? `${Math.round(Number(tr.score))}<small> /100</small>` : "—"}</span>
       </div>
       <div class="verdict-axis-sub">${esc(originLabel)}</div>
+      ${probPassTip ? `<div class="verdict-pass-hint">${esc(probPassTip)}</div>` : ""}
       <div class="specs-grid">
         <div><span class="spec-k">${esc(t(state.lang, "insp.depth"))}</span><span class="spec-v">${tr.bit_depth ? esc(t(state.lang, "insp.bitUnit", { n: tr.bit_depth })) : "—"}</span></div>
         <div><span class="spec-k">${esc(t(state.lang, "insp.rate"))}</span><span class="spec-v">${esc(formatRateFull(tr.sample_rate))}</span></div>
@@ -3102,6 +3196,7 @@ function renderInspector(tr, opts = {}) {
     </div>
 
     <div class="section-head"><span class="section-title">${esc(t(state.lang, "insp.evidence"))}</span></div>
+    <div class="ev-micro-help">${esc(t(state.lang, "insp.evidenceHelp"))}</div>
     <div class="evidence-list">
       ${evidence.length ? evidence.map((e) => {
         const c = resolveEvidenceDotColor(e, cls);
@@ -3111,6 +3206,7 @@ function renderInspector(tr, opts = {}) {
         : (cls === "bad" || cls === "warn"
           ? `<div class="ev-item"><span class="ev-dot" style="background:var(--neutral)"></span><span>${esc(t(state.lang, "insp.emptyWarnBad"))}</span></div>`
           : `<div class="ev-item"><span class="ev-dot" style="background:var(--ok)"></span><span>${esc(t(state.lang, "insp.emptyClean"))}</span></div>`))}
+      ${hasTruncatedError ? `<div class="ev-context-note">${esc(t(state.lang, "insp.truncatedNote"))}</div>` : ""}
     </div>
 
     <div class="section-head"><span class="section-title">${esc(t(state.lang, "insp.telemetry"))}</span></div>
@@ -3689,7 +3785,14 @@ const onBackendEvent = async (ev) => {
     } else if (ev.event === "finished" || ev.event === "cancelled") {
       scheduleLibraryViewRefresh(ev.event);
     } else if (ev.event === "up_to_date") {
-      showToast(t(state.lang, "toast.albumsUpToDate"));
+      const missingMarked = Number(ev.missing_marked || 0);
+      const restored = Number(ev.restored || 0);
+      if (missingMarked > 0 || restored > 0) {
+        scheduleLibraryViewRefresh();
+        showToast(formatMissingReconcileToast(missingMarked, restored));
+      } else {
+        showToast(t(state.lang, "toast.albumsUpToDate"));
+      }
     }
   } else if (ev.lane === "quick_drop") {
     if (ev.event === "track_result" && ev.result) {
@@ -4585,11 +4688,22 @@ function bindStaticEvents() {
     else {
       const res = await api().rescan_library(null, false);
       if (res && res.scan && res.scan.queued === 0) {
-        const empty = Number(res.scan.discovered || 0) === 0 && Number(state.counts.albums || 0) === 0;
-        showToast(t(state.lang, empty ? "toast.noFoldersToScan" : "toast.libraryUpToDateToast"));
+        const missingMarked = Number(res.scan.missing_marked || 0);
+        const restored = Number(res.scan.restored || 0);
+        if (missingMarked > 0 || restored > 0) {
+          scheduleLibraryViewRefresh();
+          showToast(formatMissingReconcileToast(missingMarked, restored));
+        } else {
+          const empty = Number(res.scan.discovered || 0) === 0 && Number(state.counts.albums || 0) === 0;
+          showToast(t(state.lang, empty ? "toast.noFoldersToScan" : "toast.libraryUpToDateToast"));
+        }
       }
     }
   };
+  const pruneBtn = $("#btn-prune-missing");
+  if (pruneBtn) {
+    pruneBtn.onclick = () => pruneMissingAlbums();
+  }
   $("#idx-cancel").onclick = async (e) => {
     e.stopPropagation();
     if (api()) await api().cancel_library_scan();
@@ -4970,4 +5084,6 @@ export {
   enterTrackSelectMode,
   exitTrackSelectMode,
   refreshCurrentView,
+  onBackendEvent,
+  pruneMissingAlbums,
 };

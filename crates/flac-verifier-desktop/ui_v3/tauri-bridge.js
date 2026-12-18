@@ -150,6 +150,9 @@
       albumIds: (Array.isArray(albumIds) ? albumIds : []).map((x) => Number(x)),
       deletePdf: Boolean(deletePdf),
     }),
+    prune_missing_albums: (rootId = null) => invoke("fv_prune_missing_albums", {
+      rootId: rootId == null ? null : Number(rootId),
+    }),
 
     rescan_library: (rootId = null, force = false) =>
       invoke("fv_rescan_library", {

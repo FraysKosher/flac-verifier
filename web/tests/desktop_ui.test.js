@@ -745,6 +745,21 @@ test('R3 i18n dictionary parity, zero U+2014 in new UI/test files, Settings sele
     ),
     /65%/,
   );
+
+  // v4.3.0 UX: truncated FLAC Spanish regex, PROBABLY LOSSLESS Pass tooltip, missing-album keys
+  const truncEs = translateCoreEvidence(
+    'es',
+    'Could not decode the audio: truncated FLAC stream: unexpected EOF; file ended before completing declared audio frames',
+  );
+  assert.match(truncEs, /flujo FLAC truncado/i);
+  assert.match(truncEs, /unexpected EOF/);
+  assert.match(truncEs, /tramas de audio declaradas/i);
+  assert.match(t('en', 'verdictTip.PROBABLY LOSSLESS'), /^Pass \(not a warning\)/);
+  assert.match(t('es', 'verdictTip.PROBABLY LOSSLESS'), /^Aprobado \(no es una alerta\)/);
+  assert.equal(t('en', 'albums.badgeMissing'), 'Missing');
+  assert.equal(t('es', 'albums.badgeMissing'), 'Desaparecido');
+  assert.equal(t('en', 'subbar.pruneMissing', { n: 2 }), 'Prune missing albums (2)');
+  assert.equal(t('es', 'subbar.pruneMissing', { n: 2 }), 'Limpiar faltantes (2)');
 });
 
 test('R1 Shift+Click range selection & R3 live EN -> ES -> EN re-render in Desktop ui_v3 DOM harness', async () => {
@@ -1080,6 +1095,183 @@ test('R1 Shift+Click range selection & R3 live EN -> ES -> EN re-render in Deskt
     assert.equal(state.selectedTrack.id, 102);
   } finally {
     await new Promise((r) => setTimeout(r, 220));
+    globalThis.document = prevGlobals.document;
+    globalThis.window = prevGlobals.window;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.location = prevGlobals.location;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+  }
+});
+
+test('Desktop v4.3.0 UX: missing albums badge, up_to_date reconciliation, prune_missing_albums, Prob. Lossless pass hint & truncated FLAC note', async () => {
+  const html = readUiText('index.html');
+  const { document, selection, winListeners } = createDesktopDom(html);
+  const storage = createMemoryStorage();
+
+  let overviewCalls = 0;
+  let pruneCalls = [];
+  let currentAlbums = [
+    { id: 1, title: 'Album Present', artist: 'Artist One', bit_depth: 16, sample_rate: 44100, year: '2020', track_count: 2, flagged_count: 0, suspicious_count: 0, indeterminate_count: 0, reviewed_count: 0, is_missing: false, missing_since: null },
+    { id: 2, title: 'Album Missing', artist: 'Artist Two', bit_depth: 24, sample_rate: 96000, year: '2021', track_count: 2, flagged_count: 0, suspicious_count: 0, indeterminate_count: 0, reviewed_count: 0, is_missing: true, missing_since: '2026-12-18T00:00:00Z' },
+  ];
+  let currentCounts = {
+    albums: 2, missing_albums: 1, tracks: 4, genuine: 4, suspicious: 0, flagged: 0,
+    needs_review: 0, reviewed: 0, corrupt_md5: 0, lossy: 0, hires_upscaled: 0, fake_24bit: 0, ai_neural: 0,
+  };
+
+  const prevGlobals = {
+    document: globalThis.document,
+    window: globalThis.window,
+    localStorage: globalThis.localStorage,
+    location: globalThis.location,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+  };
+
+  const mockWindow = {
+    location: { search: '' },
+    devicePixelRatio: 1,
+    getSelection: () => selection,
+    addEventListener(type, fn, capture) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      fn._capture = Boolean(capture);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = winListeners.get(type);
+      if (arr) winListeners.set(type, arr.filter((f) => f !== fn));
+    },
+    pywebview: {
+      api: {
+        async bootstrap() {
+          return {
+            ok: true, app_version: '4.3.0', engine_version: '18.0', portable: false, cpu_count: 8, theme: 'dark',
+            settings: { theme: 'dark', language: 'en', startup_view: 'albums', workers: 0, pdf_dest_mode: 'album', custom_pdf_dir: '', quick_drop_pdf: false, offline_mode: false, albums_view: 'grid', albums_sort: 'artist', albums_sort_desc: false, library_pdf: false, library_no_cache: false, report_include_drive_path: false, report_include_folder_names: true },
+            counts: currentCounts,
+            roots: [],
+            outdated: { total_outdated: 0, flagged_outdated: 0, versions: [] },
+            library_status: { state: 'idle', paused: false, queued_albums: 0, total_albums: 0, done_albums: 0, tracks_done: 0, tracks_total: 0, progress_pct: 0, current_album: '', current_album_path: '', current_track_file: '', current_track_index: 0, current_track_total: 0, active_workers: 0, up_next: [] },
+            recent_quick_drops: [],
+            update_info: null,
+          };
+        },
+        async get_overview() {
+          overviewCalls += 1;
+          return {
+            ok: true,
+            counts: currentCounts,
+            roots: [],
+            outdated: { total_outdated: 0, flagged_outdated: 0, versions: [] },
+            library_status: { state: 'idle', paused: false, queued_albums: 0, total_albums: 0, done_albums: 0, tracks_done: 0, tracks_total: 0, progress_pct: 0, current_album: '', current_album_path: '', current_track_file: '', current_track_index: 0, current_track_total: 0, active_workers: 0, up_next: [] },
+          };
+        },
+        async get_albums() {
+          return { ok: true, albums: currentAlbums, pill_counts: { all: currentAlbums.length, ok: currentAlbums.length, warn: 0, bad: 0 } };
+        },
+        async prune_missing_albums(rootId = null) {
+          pruneCalls.push(rootId);
+          const removedIds = currentAlbums.filter((a) => a.is_missing).map((a) => a.id);
+          currentAlbums = currentAlbums.filter((a) => !a.is_missing);
+          currentCounts = { ...currentCounts, albums: currentAlbums.length, missing_albums: 0 };
+          return {
+            ok: true,
+            removed_count: removedIds.length,
+            removed_ids: removedIds,
+            roots: [],
+            counts: currentCounts,
+            outdated: { total_outdated: 0, flagged_outdated: 0, versions: [] },
+          };
+        },
+        async save_preferences() { return { ok: true }; },
+        async check_updates() { return { ok: true, available: false }; },
+        async prefetch_spectrogram() {},
+      },
+    },
+  };
+
+  globalThis.document = document;
+  globalThis.window = mockWindow;
+  globalThis.localStorage = storage;
+  globalThis.location = mockWindow.location;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = setTimeout(cb, 0);
+    id.unref?.();
+    return id;
+  };
+
+  try {
+    const appUrl = new URL('../../crates/flac-verifier-desktop/ui_v3/app.js', import.meta.url);
+    const app = await import(`${appUrl.href}?t=${Date.now()}_v430ux`);
+    await new Promise((r) => setTimeout(r, 35));
+
+    const { state, applyLanguage, renderAlbumsGrid, renderAlbumsList, renderVirtualizedTrackTable, renderInspector, onBackendEvent, pruneMissingAlbums } = app;
+
+    // 1) Missing album badge & dimmed class in Grid + List, plus visible Prune missing button
+    const pruneBtn = document.getElementById('btn-prune-missing');
+    assert.ok(pruneBtn, 'Expected #btn-prune-missing button');
+    assert.equal(pruneBtn.hidden, false);
+    assert.equal(pruneBtn.textContent, 'Prune missing albums (1)');
+
+    state.albums = currentAlbums.slice();
+    renderAlbumsGrid();
+    const missingCard = document.querySelector('.album-card[data-open-album="2"]');
+    assert.ok(missingCard && missingCard.classList.contains('album-missing'));
+    assert.equal(missingCard.querySelector('.album-missing-badge')?.textContent, 'Missing');
+
+    renderAlbumsList();
+    const missingRow = document.querySelector('tr.album-list-row[data-open-album="2"]');
+    assert.ok(missingRow && missingRow.classList.contains('album-missing'));
+    assert.equal(missingRow.querySelector('.missing-chip')?.textContent, 'Missing');
+
+    // 2) up_to_date event with missing_marked > 0 triggers library refresh & toast
+    const ovBefore = overviewCalls;
+    await onBackendEvent({ lane: 'library', event: 'up_to_date', root_id: 1, discovered: 1, skipped: 1, missing_marked: 1, restored: 0 });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.ok(overviewCalls > ovBefore, 'up_to_date with missing_marked > 0 must schedule library refresh');
+    assert.match(document.getElementById('toast').textContent, /1 album marked as missing/);
+
+    // 3) Prune missing albums calls IPC, hides button, and refreshes view
+    await pruneMissingAlbums();
+    assert.deepEqual(pruneCalls, [null]);
+    assert.equal(pruneBtn.hidden, true);
+    assert.equal(state.albums.length, 1);
+    assert.match(document.getElementById('toast').textContent, /Pruned 1 missing album/);
+
+    // 4) Prob. Lossless tooltip + Pass hint + Forensic Evidence micro-help + Truncated FLAC note (EN & ES)
+    const probTrack = {
+      id: 501, album_id: 1, track_number: '01', title: 'Warm Acoustic', artist: 'Artist One', album_title: 'Album Present',
+      verdict: 'PROBABLY LOSSLESS', verdict_class: 'ok', score: 78, bit_depth: 16, sample_rate: 44100, dr: 12,
+      ceiling_hz: 17500, primary_finding: 'Acoustic / archival', md5_status: 'match', file_path: 'C:\\Music\\01.flac',
+      evidence: [], album_coherence: 'Album verified', engine_version: '18.0', reviewed: false,
+    };
+    const truncTrack = {
+      id: 502, album_id: 1, track_number: '02', title: 'Truncated Track', artist: 'Artist One', album_title: 'Album Present',
+      verdict: 'ERROR', verdict_class: 'bad', score: null, bit_depth: 16, sample_rate: 44100, dr: null,
+      ceiling_hz: null, primary_finding: 'Decode error', md5_status: '', file_path: 'C:\\Music\\02.flac',
+      evidence: [{ level: 'bad', text: 'Could not decode the audio: truncated FLAC stream: unexpected EOF; file ended before completing declared audio frames' }],
+      album_coherence: '', engine_version: '18.0', reviewed: false,
+    };
+
+    state.view = 'tracks';
+    state.tracks = [probTrack, truncTrack];
+    renderVirtualizedTrackTable(state.tracks, true);
+    const probChip = document.querySelector('tr.track-row[data-track-id="501"] .chip');
+    assert.match(probChip.getAttribute('title') || '', /Pass \(not a warning\)/);
+
+    renderInspector(probTrack, { skipSpectrogram: true });
+    assert.match(document.getElementById('inspector').textContent, /Pass \(not a warning\)/);
+    assert.match(document.getElementById('inspector').textContent, /Combines STREAMINFO MD5 integrity/);
+
+    renderInspector(truncTrack, { skipSpectrogram: true });
+    assert.match(document.getElementById('inspector').textContent, /flac -t/);
+
+    applyLanguage('es', { persist: false });
+    renderInspector(truncTrack, { skipSpectrogram: true });
+    const inspEs = document.getElementById('inspector').textContent;
+    assert.match(inspEs, /flujo FLAC truncado/i);
+    assert.match(inspEs, /foobar2000/);
+    assert.match(inspEs, /Combina integridad STREAMINFO MD5/);
+  } finally {
+    await new Promise((r) => setTimeout(r, 120));
     globalThis.document = prevGlobals.document;
     globalThis.window = prevGlobals.window;
     globalThis.localStorage = prevGlobals.localStorage;

@@ -102,6 +102,8 @@ const EN = {
   "subbar.statGenuine": "Genuine",
   "subbar.statFlagged": "Flagged",
   "subbar.statEngine": "Engine",
+  "subbar.pruneMissing": "Prune missing albums ({n})",
+  "subbar.pruneMissingTitle": "Remove missing album entries from the library index (audio files on disk are never deleted)",
 
   "select.count": "{n} selected",
   "select.all": "Select all",
@@ -148,6 +150,8 @@ const EN = {
   "albums.badgeReviewed": "{n} Reviewed",
   "albums.badgeGenuine": "Genuine",
   "albums.badgeVerified": "Album Verified",
+  "albums.badgeMissing": "Missing",
+  "albums.badgeMissingTitle": "Album folder was not found during the last online rescan (kept in index until pruned or restored)",
   "albums.footTracks": "{n} trk",
   "albums.colAlbumArtist": "Album / Artist",
   "albums.colFormat": "Format",
@@ -265,6 +269,8 @@ const EN = {
   "insp.hoverPrompt": "Hover to inspect Hz / dBFS",
   "insp.hoverPromptOffline": "Hover to inspect Hz / dBFS (offline cache)",
   "insp.evidence": "Forensic Evidence",
+  "insp.evidenceHelp": "Combines STREAMINFO MD5 integrity, bit-depth analysis, spectral modeling, and codec lattices (not just a simple kHz cutoff). Authentic masters can still include individual tracks with studio filters or band-limited stems.",
+  "insp.truncatedNote": "This file ended before reaching the total samples declared in STREAMINFO. Players and tools such as Spek or FFmpeg often still open truncated FLAC files by tolerating early EOF. Verify stream integrity with 'flac -t' or foobar2000's Verify Integrity.",
   "insp.emptyIndeterminate": "Indeterminate: insufficient analyzable audio to issue a verdict.",
   "insp.emptyWarnBad": "No detailed evidence recorded.",
   "insp.emptyClean": "No forensic defects detected.",
@@ -430,6 +436,7 @@ const EN = {
   "verdictShort.CORRUPT MD5": "Corrupt MD5",
   "verdictShort.INDETERMINATE": "Indeterminate",
   "verdictShort.ERROR": "Error",
+  "verdictTip.PROBABLY LOSSLESS": "Pass (not a warning): clean lossless audio with a warm or darker mix, natural roll-off, or verified by album coherence.",
 
   "axis.originClean": "No lossy evidence detected",
   "axis.originUpscale": "Lossy or upscale evidence detected",
@@ -517,6 +524,15 @@ const EN = {
   "toast.libraryUpToDateToast": "Library already up to date",
   "toast.queuedFlaggedOutdated": "Queued {n} flagged album(s) for Engine {ver}",
   "toast.queuedAllOutdated": "Queued {n} album(s) for Engine {ver}",
+  "toast.missingMarkedOne": "1 album marked as missing",
+  "toast.missingMarkedMany": "{n} albums marked as missing",
+  "toast.missingRestoredOne": "1 missing album restored",
+  "toast.missingRestoredMany": "{n} missing albums restored",
+  "toast.missingReconciledBoth": "{marked} marked as missing · {restored} restored",
+  "toast.prunedMissingOne": "Pruned 1 missing album from library index",
+  "toast.prunedMissingMany": "Pruned {n} missing albums from library index",
+  "toast.noMissingToPrune": "No missing albums to prune",
+  "toast.couldNotPruneMissing": "Could not prune missing albums",
 };
 
 const ES = {
@@ -614,6 +630,8 @@ const ES = {
   "subbar.statGenuine": "Genuinos",
   "subbar.statFlagged": "Marcados",
   "subbar.statEngine": "Motor",
+  "subbar.pruneMissing": "Limpiar faltantes ({n})",
+  "subbar.pruneMissingTitle": "Quitar del índice de biblioteca los álbumes desaparecidos (nunca borra archivos de audio en disco)",
 
   "select.count": "{n} seleccionados",
   "select.all": "Seleccionar todo",
@@ -660,6 +678,8 @@ const ES = {
   "albums.badgeReviewed": "{n} revisados",
   "albums.badgeGenuine": "Genuino",
   "albums.badgeVerified": "Álbum verificado",
+  "albums.badgeMissing": "Desaparecido",
+  "albums.badgeMissingTitle": "La carpeta del álbum no se encontró en el último reanálisis en línea (se conserva en el índice hasta limpiarla o restaurarla)",
   "albums.footTracks": "{n} p.",
   "albums.colAlbumArtist": "Álbum / Artista",
   "albums.colFormat": "Formato",
@@ -777,6 +797,8 @@ const ES = {
   "insp.hoverPrompt": "Pasa el cursor para inspeccionar Hz / dBFS",
   "insp.hoverPromptOffline": "Pasa el cursor para inspeccionar Hz / dBFS (caché offline)",
   "insp.evidence": "Evidencia forense",
+  "insp.evidenceHelp": "Combina integridad STREAMINFO MD5, análisis de profundidad de bits, modelado espectral y rejillas de códec (no solo un corte simple en kHz). Un máster auténtico puede incluir pistas puntuales con filtros de estudio o stems de banda limitada.",
+  "insp.truncatedNote": "Este archivo terminó antes de alcanzar el total de muestras declaradas en STREAMINFO. Reproductores o herramientas como Spek o FFmpeg suelen abrirlo igual al tolerar cortes finales. Verifica su integridad con 'flac -t' o Verify Integrity en foobar2000.",
   "insp.emptyIndeterminate": "Indeterminado: audio analizable insuficiente para emitir un veredicto.",
   "insp.emptyWarnBad": "No se registró evidencia detallada.",
   "insp.emptyClean": "No se detectaron defectos forenses.",
@@ -942,6 +964,7 @@ const ES = {
   "verdictShort.CORRUPT MD5": "MD5 corrupto",
   "verdictShort.INDETERMINATE": "Indeterminado",
   "verdictShort.ERROR": "Error",
+  "verdictTip.PROBABLY LOSSLESS": "Aprobado (no es una alerta): audio lossless limpio con mezcla cálida u oscura, techo natural más bajo o respaldado por coherencia de álbum.",
 
   "axis.originClean": "Sin evidencia lossy detectada",
   "axis.originUpscale": "Evidencia lossy o de reescalado detectada",
@@ -1029,6 +1052,15 @@ const ES = {
   "toast.libraryUpToDateToast": "La biblioteca ya está al día",
   "toast.queuedFlaggedOutdated": "{n} álbum(es) marcados añadidos para Motor {ver}",
   "toast.queuedAllOutdated": "{n} álbum(es) añadidos para Motor {ver}",
+  "toast.missingMarkedOne": "1 álbum marcado como desaparecido",
+  "toast.missingMarkedMany": "{n} álbumes marcados como desaparecidos",
+  "toast.missingRestoredOne": "1 álbum desaparecido restaurado",
+  "toast.missingRestoredMany": "{n} álbumes desaparecidos restaurados",
+  "toast.missingReconciledBoth": "{marked} marcados como desaparecidos · {restored} restaurados",
+  "toast.prunedMissingOne": "Se limpió 1 álbum desaparecido del índice",
+  "toast.prunedMissingMany": "Se limpiaron {n} álbumes desaparecidos del índice",
+  "toast.noMissingToPrune": "No hay álbumes desaparecidos para limpiar",
+  "toast.couldNotPruneMissing": "No se pudieron limpiar los álbumes desaparecidos",
 };
 
 export const DICTIONARIES = { en: EN, es: ES };
@@ -1590,6 +1622,14 @@ const CORE_REGEX_ES = [
   [
     /^Could not read FLAC metadata: (.+)$/,
     (_, err) => `No se pudieron leer los metadatos FLAC: ${err}`,
+  ],
+  [
+    /^Could not decode the audio: truncated FLAC stream: (.+); file ended before completing declared audio frames$/,
+    (_, detail) => `No se pudo decodificar el audio: flujo FLAC truncado (${detail}); el archivo terminó antes de completar las tramas de audio declaradas`,
+  ],
+  [
+    /^Could not decode the audio: truncated FLAC stream: (.+)$/,
+    (_, detail) => `No se pudo decodificar el audio: flujo FLAC truncado (${detail})`,
   ],
   [
     /^Spectral ceiling ([\d.]+ kHz)(?: \((\d+%) of Nyquist\))?$/,

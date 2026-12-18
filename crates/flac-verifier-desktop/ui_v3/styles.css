@@ -3042,3 +3042,80 @@ textarea,
   user-select: text;
   -webkit-user-select: text;
 }
+
+/* ==========================================================================
+   MISSING ALBUMS, PASS CLARITY & CONTEXTUAL EVIDENCE NOTES (v4.3.0 UX)
+   ========================================================================== */
+.prune-missing-btn {
+  font-size: 11.5px;
+  padding: 4px 10px;
+  color: var(--warn);
+  border-color: var(--warn-border, rgba(245, 166, 35, 0.35));
+  background: var(--warn-bg, rgba(245, 166, 35, 0.08));
+  white-space: nowrap;
+}
+.prune-missing-btn:hover:not(:disabled) {
+  background: var(--warn-bg-hover, rgba(245, 166, 35, 0.16));
+  color: var(--text-primary);
+}
+.prune-missing-btn[hidden] { display: none; }
+
+.album-card.album-missing .album-cover-wrap img,
+.album-card.album-missing .album-cover-wrap .cover-ph,
+.album-list-row.album-missing .album-list-cover {
+  opacity: 0.52;
+  filter: grayscale(0.45);
+}
+.album-card.album-missing .album-title,
+.album-list-row.album-missing .track-name {
+  opacity: 0.82;
+}
+.album-missing-badge {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  z-index: 2;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--warn);
+  background: rgba(16, 17, 19, 0.86);
+  border: 1px solid rgba(245, 166, 35, 0.45);
+  pointer-events: none;
+}
+.chip.missing-chip {
+  color: var(--warn);
+  background: rgba(245, 166, 35, 0.12);
+  border-color: rgba(245, 166, 35, 0.35);
+  margin-left: 6px;
+}
+
+.verdict-pass-hint {
+  margin-top: 3px;
+  font-size: 11.2px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.ev-micro-help {
+  margin: -2px 0 8px;
+  font-size: 11px;
+  line-height: 1.42;
+  color: var(--text-tertiary);
+}
+
+.ev-context-note {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-left: 2px solid var(--warn);
+  font-size: 11.4px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  user-select: text;
+  -webkit-user-select: text;
+}
