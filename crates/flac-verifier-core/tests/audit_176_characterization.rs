@@ -228,7 +228,7 @@ fn dr_interleaved_planar_and_lr_swap_parity() {
     let mut left = Vec::with_capacity(n_frames);
     let mut right = Vec::with_capacity(n_frames);
     let mut swapped = Vec::with_capacity(pcm.len());
-    for pair in pcm.chunks_exact(2) {
+    for pair in pcm.as_chunks::<2>().0 {
         left.push(pair[0]);
         right.push(pair[1]);
         swapped.push(pair[1]);
