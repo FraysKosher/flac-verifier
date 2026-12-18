@@ -42,9 +42,9 @@ ffmpeg -v error -y -i /tmp/demo_320.mp3 \
 rm -f /tmp/demo_320.mp3
 ```
 
-## Checksums & Expected Engine 17.6 Verdicts
+## Checksums & Expected Engine 18.0 Verdicts
 
-| File | SHA-256 | Format | MD5 Integrity | Engine 17.6 Origin Verdict |
+| File | SHA-256 | Format | MD5 Integrity | Engine 18.0 Origin Verdict |
 |---|---|---|---|---|
 | `demo_lossless_reference.flac` | `355ca64231be97b7c0c222d22616578354c80b03c58a9256450840e231a2f354` | 12.0s, 44.1 kHz, 16-bit stereo FLAC | `match` (`Verified (MD5 match)`) | `GENUINE LOSSLESS` (`score: 1.0`, fullband 22.1 kHz ceiling) |
 | `demo_mp3_320_transcode.flac` | `f96d5ed89d279da49a7c00508944f7cdbbd597b1860defc6ccb6cee90af68f67` | 12.0s, 44.1 kHz, 16-bit stereo FLAC | `match` (`Verified (MD5 match)`) | `PROBABLE UPSCALE` (`score: 0.0`, `PQMF-576 (MP3)` lattice + `20 kHz` shelf) |

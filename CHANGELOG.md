@@ -9,13 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Desktop Missing-Album Reconciliation on `Rescan` (`crates/flac-verifier-desktop`, SQLite schema `v3`):**
+- **Desktop Missing-Album Reconciliation on `Rescan` (`crates/flac-verifier-desktop`, SQLite schema `v3`, thanks to `u/blinker57`):**
   - Added chained SQLite schema migration `v1 -> v2 -> v3` (`is_missing`, `missing_since`, `idx_albums_is_missing`) that upgrades existing `v2` databases additively without re-running the `v1 -> v2` table rebuild or losing composite `album_key` identities or `Reviewed` history.
   - Added root-scoped missing-album reconciliation during `Rescan` (`LibraryDb::reconcile_root_missing_albums`) guarded by `fs::read_dir(root_path).is_ok()` so offline SMB/NAS/external drives never falsely flag albums as missing; albums that reappear on disk clear `is_missing` automatically.
   - Added dimmed `Missing` badges in Desktop Album Grid/List, contextual `Prune missing albums` action (`fv_prune_missing_albums` IPC command + cover/PDF cache cleanup), and `up_to_date` UI refresh/toasts with full `EN` / `ES` localization.
 - **Forensic UX Clarity across Desktop & Web (`crates/flac-verifier-desktop/ui_v3/`, `web/`):**
-  - Added `EN` / `ES` contextual guidance in Desktop and Web Track Inspectors when a file fails with `truncated FLAC stream`, explaining early EOF / cut downloads and how to cross-check with `flac -t` or foobar2000 Verify Integrity (leaving the core decoder untouched).
-  - Clarified `PROBABLY LOSSLESS` (`Prob. Lossless`) chips and inspector headers as a **Pass** (not a warning) with tooltips and subtitle hints, and added concise *Forensic Evidence* micro-help explaining why acoustic notes appear on passing tracks.
+  - Added `EN` / `ES` contextual guidance in Desktop and Web Track Inspectors when a file fails with `truncated FLAC stream`, explaining early EOF / cut downloads and how to cross-check with `flac -t` or foobar2000 Verify Integrity (leaving the core decoder untouched; thanks to `u/Thomas_the_chemist`).
+  - Clarified `PROBABLY LOSSLESS` (`Prob. Lossless`) chips and inspector headers as a **Pass** (not a warning) with tooltips and subtitle hints, and added concise *Forensic Evidence* micro-help explaining why acoustic notes appear on passing tracks (thanks to `u/blinker57` and `u/NicholasLabbri`).
 
 ### Changed
 
