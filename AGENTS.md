@@ -9,7 +9,7 @@ code, comments, docstrings, docs, workflows, commit messages - is **English**.
 
 ## Project
 
-FLAC VERIFIER (`v4.3.0`, `ENGINE_VERSION = "18.0"`): a pure-Rust forensic audio tool
+FLAC VERIFIER (`v4.3.1`, `ENGINE_VERSION = "18.0"`): a pure-Rust forensic audio tool
 (core engine + Tri-OS Tauri v2 desktop studio + multi-OS CLI + WebAssembly SIMD128 web
 app) that decides whether a FLAC file is genuine lossless or a lossy transcode / fake
 Hi-Res / fake 24-bit container.
@@ -29,12 +29,12 @@ The legacy Python `v3.0.2` codebase is archived untouched on the `v3-python-lega
 ## Commands
 
 ```bash
-cargo test --workspace --release                          # 237 native Rust tests on Windows / 236 on Unix (run first)
+cargo test --workspace --release                          # 238 native Rust tests on Windows / 237 on Unix (run first)
 cargo test -p flac-verifier-core --features lab-telemetry --release # 192 core tests with opt-in telemetry
 cargo clippy --workspace --all-targets -- -D warnings     # strict zero-warning lint gate
 RUSTFLAGS="-C target-feature=+simd128" cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
 RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
-npm --prefix web test                                     # 54 Node & WASM integration tests (plus 1 optional corpus parity test)
+npm --prefix web test                                     # 56 Node & WASM integration tests (plus 1 optional corpus parity test)
 ```
 
 Native Rust tests need no external audio files or `ffmpeg`; synthetic FLAC fixtures are
@@ -93,8 +93,8 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 
 ## Known state
 
-- App version is **`4.3.0`**, `ENGINE_VERSION = "18.0"`, native Rust test suite is
-  **237 tests** on Windows / **236 tests** on Unix (`cargo test --workspace --release`,
+- App version is **`4.3.1`**, `ENGINE_VERSION = "18.0"`, native Rust test suite is
+  **238 tests** on Windows / **237 tests** on Unix (`cargo test --workspace --release`,
   plus **192 core tests** with `--features lab-telemetry`), and the Web test suite is
-  **54 passing Node/WASM tests** (`48` core/WASM/scheduler/UI/i18n + `6` guide/SEO, plus
+  **56 passing Node/WASM tests** (`50` core/WASM/scheduler/UI/i18n + `6` guide/SEO, plus
   `1` optional skipped corpus parity test via `npm --prefix web test`).

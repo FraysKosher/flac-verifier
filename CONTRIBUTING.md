@@ -52,7 +52,7 @@ No Python runtime, `ffmpeg`, or external C DSP libraries are required to build o
 ## Running tests & linters
 
 ```bash
-# 1. Full native Rust test suite (237 tests on Windows / 236 on Unix)
+# 1. Full native Rust test suite (238 tests on Windows / 237 on Unix)
 cargo test --workspace --release
 
 # 2. Strict Clippy across all workspace targets (must exit 0)
@@ -62,7 +62,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 RUSTFLAGS="-C target-feature=+simd128 -D warnings" \
   cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
 
-# 4. Run Web Node & WASM integration tests (54 tests + 1 skipped optional corpus parity)
+# 4. Run Web Node & WASM integration tests (56 tests + 1 skipped optional corpus parity)
 npm --prefix web test
 ```
 
@@ -129,7 +129,7 @@ On Windows with Inno Setup 6 installed:
 ```powershell
 New-Item -ItemType Directory -Force -Path dist\FLAC_Verifier | Out-Null
 Copy-Item target\release\flac-verifier-desktop.exe dist\FLAC_Verifier\FLAC_Verifier.exe -Force
-ISCC.exe /DMyAppVersion=4.3.0 installer\flac_verifier.iss
+ISCC.exe /DMyAppVersion=4.3.1 installer\flac_verifier.iss
 ```
 
 ---
