@@ -110,6 +110,10 @@
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px rgba(0, 0, 0, 0.22);
   --shadow-popover: 0 20px 56px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.09);
   --cover-ring: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --scrollbar-track: rgba(255, 255, 255, 0.04);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.28);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.46);
+  --scrollbar-thumb-active: rgba(255, 255, 255, 0.64);
 }
 
 [data-theme="light"] {
@@ -168,6 +172,10 @@
   --shadow-card: 0 1px 2px rgba(16, 24, 32, 0.05), 0 6px 18px rgba(16, 24, 32, 0.05);
   --shadow-popover: 0 20px 50px rgba(16, 24, 32, 0.16), 0 0 0 1px rgba(16, 24, 32, 0.09);
   --cover-ring: inset 0 0 0 1px rgba(16, 24, 32, 0.08);
+  --scrollbar-track: rgba(16, 24, 32, 0.05);
+  --scrollbar-thumb: rgba(16, 24, 32, 0.26);
+  --scrollbar-thumb-hover: rgba(16, 24, 32, 0.44);
+  --scrollbar-thumb-active: rgba(16, 24, 32, 0.60);
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -210,19 +218,29 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 
 .tabular { font-variant-numeric: tabular-nums; }
 
-::-webkit-scrollbar { width: 8px; height: 8px; }
-::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar { width: 11px; height: 11px; }
+::-webkit-scrollbar-track { background: var(--scrollbar-track); }
 ::-webkit-scrollbar-thumb {
-  background: transparent;
+  min-height: 44px;
+  min-width: 44px;
+  background: var(--scrollbar-thumb);
   border-radius: 99px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
-*:hover::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
   border: 2px solid transparent;
   background-clip: content-box;
 }
+::-webkit-scrollbar-thumb:active {
+  background: var(--scrollbar-thumb-active);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-corner { background: transparent; }
+
+#viewport::-webkit-scrollbar { width: 12px; height: 12px; }
 
 /* ==========================================================================
    APP SHELL
@@ -931,6 +949,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 .viewport {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   min-height: 0;
   position: relative;
 }
@@ -3118,4 +3137,55 @@ textarea,
   color: var(--text-secondary);
   user-select: text;
   -webkit-user-select: text;
+}
+
+/* ==========================================================================
+   LARGE-LIBRARY TRIAGE UX: LAST-OPENED HIGHLIGHT & ISSUE PERCENTAGE (v4.3.1)
+   ========================================================================== */
+.album-card.is-last-opened {
+  background: rgba(241, 90, 36, 0.07);
+  box-shadow: inset 0 0 0 1.5px var(--accent-border);
+}
+[data-theme="light"] .album-card.is-last-opened {
+  background: rgba(217, 74, 22, 0.06);
+}
+.album-card.is-last-opened .album-cover-wrap {
+  box-shadow: 0 0 0 1.5px var(--accent-border), var(--shadow-card);
+}
+.album-list-row.is-last-opened {
+  background: rgba(241, 90, 36, 0.07);
+}
+[data-theme="light"] .album-list-row.is-last-opened {
+  background: rgba(217, 74, 22, 0.06);
+}
+.album-list-row.is-last-opened td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.album-list-row.is-selected.is-last-opened {
+  background: var(--accent-bg);
+}
+
+.album-verdict-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 100%;
+}
+.album-issue-meta {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.th-sort-btn {
+  cursor: pointer;
+  transition: color 110ms;
+}
+.th-sort-btn:hover { color: var(--text-primary); }
+.th-sort-btn.sorted { color: var(--accent); }
+.th-sort-sep {
+  margin: 0 4px;
+  opacity: 0.45;
+  pointer-events: none;
 }

@@ -25,6 +25,7 @@ use flac_verifier_desktop::paths::{
     PORTABLE_FLAG_NAME,
 };
 use flac_verifier_desktop::scan_manager::ScanManager;
+use flac_verifier_desktop::settings::V3Settings;
 
 use common::{encode_flac_f64, gen_clean_stereo_program, FlacEncodeOptions, TempTestDir};
 
@@ -1603,4 +1604,246 @@ fn reconcile_missing_albums_offline_guard_upsert_restore_and_prune() {
     assert_eq!(db.get_sidebar_counts()["albums"], 3);
 
     scanner.shutdown();
+}
+
+#[test]
+fn album_issue_percentage_metrics_sorting_filters_and_settings_validation() {
+    let dir = TempTestDir::new("libdb_issue_pct_v431");
+    let db_path = dir.path().join("library.db");
+    let db = LibraryDb::open(Some(&db_path.to_string_lossy())).expect("open LibraryDb");
+
+    let mk_track = |folder: &std::path::Path, idx: usize, verdict: &str| {
+        let name = format!("{idx:03} - Track.flac");
+        let score = match verdict {
+            "PROBABLE UPSCALE" => 0.08,
+            "SUSPICIOUS" => 0.52,
+            "INDETERMINATE" => 0.0,
+            _ => 0.96,
+        };
+        let mut obj = json!({
+            "archivo": name,
+            "ruta": folder.join(&name).to_string_lossy(),
+            "veredicto": verdict,
+            "score": score,
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+            "md5": {"estado": "match"},
+            "esp": {"techo_hz": 22050.0},
+            "problemas": [],
+            "notes": [],
+        });
+        if verdict == "INDETERMINATE" {
+            obj["error"] = json!("Digital silence: no analyzable audio");
+        }
+        obj
+    };
+
+    let seed_album = |artist: &str, title: &str, verdicts: &[&str]| -> i64 {
+        let folder = dir.path().join(format!("{artist} - {title}"));
+        fs::create_dir_all(&folder).unwrap();
+        let results: Vec<serde_json::Value> = verdicts
+            .iter()
+            .enumerate()
+            .map(|(i, v)| mk_track(&folder, i + 1, v))
+            .collect();
+        let row = db
+            .upsert_album_results(&folder.to_string_lossy(), &results, "18.0", None, None, true, false)
+            .expect("upsert album");
+        let aid = row["id"].as_i64().unwrap();
+        // Set explicit artist/title directly for deterministic tie-breaker testing
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE albums SET artist = ?1, title = ?2 WHERE id = ?3",
+            rusqlite::params![artist, title, aid],
+        )
+        .unwrap();
+        aid
+    };
+
+    // 1. 100% issues (4/4 flagged)
+    let id_all_bad = seed_album(
+        "Artist Full",
+        "All Bad",
+        &["PROBABLE UPSCALE", "PROBABLE UPSCALE", "PROBABLE UPSCALE", "PROBABLE UPSCALE"],
+    );
+
+    // 2. 50% tie-breakers:
+    //    - 2/4 all bad (issue_count=2, flagged=2)
+    //    - 2/4 mixed (issue_count=2, flagged=1, suspicious=1)
+    //    - 1/2 bad Artist A vs Artist B (issue_count=1, flagged=1)
+    let id_tie_2_allbad = seed_album(
+        "Artist Z",
+        "Tie 2of4 Bad",
+        &["PROBABLE UPSCALE", "PROBABLE UPSCALE", "GENUINE LOSSLESS", "GENUINE LOSSLESS"],
+    );
+    let id_tie_2_mixed = seed_album(
+        "Artist A",
+        "Tie 2of4 Mixed",
+        &["PROBABLE UPSCALE", "SUSPICIOUS", "GENUINE LOSSLESS", "GENUINE LOSSLESS"],
+    );
+    let id_tie_1_b = seed_album(
+        "Artist B",
+        "Tie 1of2 B",
+        &["PROBABLE UPSCALE", "GENUINE LOSSLESS"],
+    );
+    let id_tie_1_a = seed_album(
+        "Artist A",
+        "Tie 1of2 A",
+        &["PROBABLE UPSCALE", "GENUINE LOSSLESS"],
+    );
+
+    // 3. Mixed bad + warn + reviewed + ok + indeterminate (5 tracks)
+    //    Start with 2 bad, 1 warn, 1 ok, 1 indeterminate -> mark 1 bad reviewed -> 2/5 = 40%
+    let id_mixed_rev = seed_album(
+        "Artist Mix",
+        "Mixed With Reviewed",
+        &["PROBABLE UPSCALE", "PROBABLE UPSCALE", "SUSPICIOUS", "GENUINE LOSSLESS", "INDETERMINATE"],
+    );
+    let mixed_tracks = db.query_tracks(&TrackQuery {
+        album_id: Some(id_mixed_rev),
+        ..Default::default()
+    });
+    let first_bad_id = mixed_tracks
+        .iter()
+        .find(|tr| tr["verdict_class"] == "bad")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    db.set_track_reviewed(first_bad_id, true, "Accepted master")
+        .expect("mark reviewed");
+
+    // 4. <1% boxset (1 suspicious out of 250 tracks = 0.4%)
+    let mut boxset_verdicts = vec!["GENUINE LOSSLESS"; 250];
+    boxset_verdicts[0] = "SUSPICIOUS";
+    let id_sub_one = seed_album("Artist Box", "Giant Boxset", &boxset_verdicts);
+
+    // 5. Clean album (0/3 = 0%)
+    let id_clean = seed_album(
+        "Artist Clean",
+        "Pure Lossless",
+        &["GENUINE LOSSLESS", "GENUINE LOSSLESS", "GENUINE LOSSLESS"],
+    );
+
+    // 6. Zero-track album row (edge case: zero division by zero)
+    let id_zero_tracks: i64 = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let zero_dir = dir.path().join("Zero Tracks");
+        let zero_str = zero_dir.to_string_lossy().into_owned();
+        let zkey = path_key(&zero_str);
+        conn.execute(
+            "INSERT INTO albums(
+                root_id, folder_path, folder_key, album_key, title, artist, year,
+                track_count, flagged_count, suspicious_count, reviewed_count,
+                engine_version, updated_at
+             ) VALUES(
+                NULL, ?1, ?2, ?2, 'Empty Shell', 'Artist Zero', '2026',
+                0, 0, 0, 0, '18.0', '2026-12-21T00:00:00Z'
+             )",
+            rusqlite::params![zero_str, zkey],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+
+    // Verify exact issue_count & issue_pct via get_album
+    let alb_full = db.get_album(id_all_bad).unwrap();
+    assert_eq!(alb_full["issue_count"], 4);
+    assert!((alb_full["issue_pct"].as_f64().unwrap() - 100.0).abs() < 1e-9);
+
+    let alb_mixed = db.get_album(id_mixed_rev).unwrap();
+    assert_eq!(alb_mixed["track_count"], 5);
+    assert_eq!(alb_mixed["flagged_count"], 1);
+    assert_eq!(alb_mixed["suspicious_count"], 1);
+    assert_eq!(alb_mixed["reviewed_count"], 1);
+    assert_eq!(alb_mixed["indeterminate_count"], 1);
+    assert_eq!(alb_mixed["issue_count"], 2);
+    assert!((alb_mixed["issue_pct"].as_f64().unwrap() - 40.0).abs() < 1e-9);
+
+    let alb_sub_one = db.get_album(id_sub_one).unwrap();
+    assert_eq!(alb_sub_one["issue_count"], 1);
+    assert!((alb_sub_one["issue_pct"].as_f64().unwrap() - 0.4).abs() < 1e-9);
+
+    let alb_zero = db.get_album(id_zero_tracks).unwrap();
+    assert_eq!(alb_zero["track_count"], 0);
+    assert_eq!(alb_zero["issue_count"], 0);
+    assert_eq!(alb_zero["issue_pct"].as_f64().unwrap(), 0.0);
+
+    // Verify DESC ordering with exact deterministic tie-breakers
+    let desc_rows = db.query_albums(None, "all", "", "issue_pct", true);
+    let desc_ids: Vec<i64> = desc_rows.iter().map(|a| a["id"].as_i64().unwrap()).collect();
+    assert_eq!(
+        desc_ids,
+        vec![
+            id_all_bad,      // 100% (4/4)
+            id_tie_2_allbad, // 50% (2/4, issue=2, flagged=2)
+            id_tie_2_mixed,  // 50% (2/4, issue=2, flagged=1)
+            id_tie_1_a,      // 50% (1/2, issue=1, flagged=1, Artist A)
+            id_tie_1_b,      // 50% (1/2, issue=1, flagged=1, Artist B)
+            id_mixed_rev,    // 40% (2/5)
+            id_sub_one,      // 0.4% (1/250)
+            id_clean,        // 0% (Artist Clean)
+            id_zero_tracks,  // 0% (Artist Zero)
+        ],
+        "issue_pct DESC must apply exact ratio, issue_count, flagged_count, artist, title, id tie-breakers"
+    );
+
+    // Verify ASC ordering (lowest % first, with tie-breakers respecting ASC direction on counts and ASC artist/title)
+    let asc_rows = db.query_albums(None, "all", "", "issue_pct", false);
+    let asc_ids: Vec<i64> = asc_rows.iter().map(|a| a["id"].as_i64().unwrap()).collect();
+    assert_eq!(
+        asc_ids,
+        vec![
+            id_clean,        // 0% (Artist Clean)
+            id_zero_tracks,  // 0% (Artist Zero)
+            id_sub_one,      // 0.4% (1/250)
+            id_mixed_rev,    // 40% (2/5)
+            id_tie_1_a,      // 50% (issue=1, flagged=1, Artist A)
+            id_tie_1_b,      // 50% (issue=1, flagged=1, Artist B)
+            id_tie_2_mixed,  // 50% (issue=2, flagged=1)
+            id_tie_2_allbad, // 50% (issue=2, flagged=2)
+            id_all_bad,      // 100% (4/4)
+        ],
+        "issue_pct ASC must order lowest issue percentage first deterministically"
+    );
+
+    // Verify query_albums exposes matching issue_count and issue_pct fields
+    let q_mixed = desc_rows
+        .iter()
+        .find(|a| a["id"].as_i64() == Some(id_mixed_rev))
+        .unwrap();
+    assert_eq!(q_mixed["issue_count"], 2);
+    assert!((q_mixed["issue_pct"].as_f64().unwrap() - 40.0).abs() < 1e-9);
+
+    // Combine sort_by = "issue_pct" with verdict_pill & search
+    let bad_tie_desc: Vec<i64> = db
+        .query_albums(None, "bad", "Tie", "issue_pct", true)
+        .iter()
+        .map(|a| a["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        bad_tie_desc,
+        vec![id_tie_2_allbad, id_tie_2_mixed, id_tie_1_a, id_tie_1_b]
+    );
+
+    let warn_only: Vec<i64> = db
+        .query_albums(None, "warn", "", "issue_pct", true)
+        .iter()
+        .map(|a| a["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(warn_only, vec![id_sub_one]);
+
+    let ok_only: Vec<i64> = db
+        .query_albums(None, "ok", "", "issue_pct", false)
+        .iter()
+        .map(|a| a["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ok_only, vec![id_clean, id_zero_tracks]);
+
+    // Verify V3Settings::merge_json accepts "issue_pct" and rejects invalid sort keys
+    let mut settings = V3Settings::default();
+    settings.merge_json(json!({ "albums_sort": "issue_pct", "albums_sort_desc": true }).as_object().unwrap());
+    assert_eq!(settings.albums_sort, "issue_pct");
+    assert!(settings.albums_sort_desc);
+
+    settings.merge_json(json!({ "albums_sort": "not_a_real_sort" }).as_object().unwrap());
+    assert_eq!(settings.albums_sort, "issue_pct", "unknown albums_sort values must be ignored");
 }

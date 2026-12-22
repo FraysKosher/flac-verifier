@@ -1936,6 +1936,14 @@ impl LibraryDb {
                 "a.flagged_count {dir}, a.suspicious_count {dir}, \
                  a.artist COLLATE NOCASE ASC, a.title COLLATE NOCASE ASC"
             ),
+            "issue_pct" => format!(
+                "CASE WHEN a.track_count > 0 \
+                      THEN (CAST(a.flagged_count + a.suspicious_count AS REAL) / CAST(a.track_count AS REAL)) \
+                      ELSE 0.0 END {dir}, \
+                 (a.flagged_count + a.suspicious_count) {dir}, \
+                 a.flagged_count {dir}, \
+                 a.artist COLLATE NOCASE ASC, a.title COLLATE NOCASE ASC, a.id ASC"
+            ),
             "year" => format!(
                 "CASE WHEN TRIM(a.year) = '' THEN 1 ELSE 0 END ASC, \
                  a.year {dir}, a.artist COLLATE NOCASE ASC, a.title COLLATE NOCASE ASC"
@@ -2698,7 +2706,27 @@ fn row_to_root_basic(r: &Row<'_>) -> Result<Value, rusqlite::Error> {
     }))
 }
 
+#[inline]
+fn compute_album_issue_metrics(
+    track_count: i64,
+    flagged_count: i64,
+    suspicious_count: i64,
+) -> (i64, f64) {
+    let issue_count = flagged_count.saturating_add(suspicious_count).max(0);
+    let issue_pct = if track_count > 0 {
+        (100.0 * issue_count as f64) / (track_count as f64)
+    } else {
+        0.0
+    };
+    (issue_count, issue_pct)
+}
+
 fn row_to_album_json(r: &Row<'_>) -> Result<Value, rusqlite::Error> {
+    let track_count = r.get::<_, i64>(8)?;
+    let flagged_count = r.get::<_, i64>(9)?;
+    let suspicious_count = r.get::<_, i64>(10)?;
+    let (issue_count, issue_pct) =
+        compute_album_issue_metrics(track_count, flagged_count, suspicious_count);
     Ok(json!({
         "id": r.get::<_, i64>(0)?,
         "root_id": r.get::<_, Option<i64>>(1)?,
@@ -2708,9 +2736,11 @@ fn row_to_album_json(r: &Row<'_>) -> Result<Value, rusqlite::Error> {
         "artist": r.get::<_, String>(5)?,
         "year": r.get::<_, String>(6)?,
         "cover_hash": r.get::<_, Option<String>>(7)?,
-        "track_count": r.get::<_, i64>(8)?,
-        "flagged_count": r.get::<_, i64>(9)?,
-        "suspicious_count": r.get::<_, i64>(10)?,
+        "track_count": track_count,
+        "flagged_count": flagged_count,
+        "suspicious_count": suspicious_count,
+        "issue_count": issue_count,
+        "issue_pct": issue_pct,
         "reviewed_count": r.get::<_, i64>(11)?,
         "sample_rate": r.get::<_, Option<i64>>(12)?,
         "bit_depth": r.get::<_, Option<i64>>(13)?,

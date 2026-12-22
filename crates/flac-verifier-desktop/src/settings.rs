@@ -16,7 +16,14 @@ use crate::paths::settings_file_path;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const VALID_ALBUM_SORTS: &[&str] = &[
-    "artist", "title", "flagged", "year", "format", "tracks", "recent",
+    "artist",
+    "title",
+    "flagged",
+    "issue_pct",
+    "year",
+    "format",
+    "tracks",
+    "recent",
 ];
 const VALID_STARTUP_VIEWS: &[&str] = &["auto", "drop", "albums"];
 

@@ -1279,3 +1279,290 @@ test('Desktop v4.3.0 UX: missing albums badge, up_to_date reconciliation, prune_
     globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
   }
 });
+
+test('Desktop v4.3.1 UX: scrollbar ergonomics CSS, album issue percentage formatting/sort, scroll preservation & last-opened highlight', async () => {
+  // 1) CSS scrollbar visibility & ergonomics contract
+  const css = readUiText('styles.css');
+  for (const token of ['--scrollbar-track', '--scrollbar-thumb', '--scrollbar-thumb-hover', '--scrollbar-thumb-active']) {
+    const matches = css.match(new RegExp(`${token}\\s*:`, 'g')) || [];
+    assert.ok(matches.length >= 2, `Expected ${token} in both dark and light themes`);
+  }
+  assert.match(css, /::-webkit-scrollbar\s*\{[^}]*width:\s*11px/);
+  assert.match(css, /#viewport::-webkit-scrollbar\s*\{[^}]*width:\s*12px/);
+  assert.match(css, /::-webkit-scrollbar-thumb\s*\{[^}]*min-height:\s*44px/);
+  assert.match(css, /::-webkit-scrollbar-thumb\s*\{[^}]*min-width:\s*44px/);
+  assert.equal(/scrollbar-width\s*:\s*thin/i.test(css), false, 'Must not set scrollbar-width: thin');
+  assert.match(css, /\.viewport\s*\{[^}]*overflow-x:\s*hidden/);
+  assert.match(css, /\.album-card\.is-last-opened\b/);
+  assert.match(css, /\.album-list-row\.is-last-opened\b/);
+
+  // 2) EN/ES i18n keys for v4.3.1
+  assert.equal(t('en', 'subbar.sortIssuePct'), 'Issue %');
+  assert.equal(t('es', 'subbar.sortIssuePct'), '% de problemas');
+  assert.equal(t('en', 'albums.colIssuePct'), 'Issue %');
+  assert.equal(t('es', 'albums.colIssuePct'), '% Problemas');
+  assert.equal(
+    t('en', 'albums.issueSummaryTitle', { issues: 5, tracks: 12, pct: '42%' }),
+    '5 of 12 tracks with issues (42%)',
+  );
+  assert.equal(
+    t('es', 'albums.issueSummaryTitle', { issues: 5, tracks: 12, pct: '42%' }),
+    '5 de 12 pistas con problemas (42%)',
+  );
+
+  // 3) DOM harness verification of formatting, sorting, scroll preservation & last-opened highlight
+  const html = readUiText('index.html');
+  const { document, selection, winListeners } = createDesktopDom(html);
+  const storage = createMemoryStorage();
+
+  const sortCalls = [];
+  const savedPrefs = [];
+  let albumDetailMissing = false;
+
+  const albumsFixture = [
+    { id: 1, title: 'Clean Album', artist: 'Artist One', bit_depth: 16, sample_rate: 44100, year: '2020', track_count: 10, flagged_count: 0, suspicious_count: 0, issue_count: 0, issue_pct: 0.0, indeterminate_count: 0, reviewed_count: 0 },
+    { id: 2, title: 'Flagged Album', artist: 'Artist Two', bit_depth: 24, sample_rate: 96000, year: '2021', track_count: 12, flagged_count: 3, suspicious_count: 2, issue_count: 5, issue_pct: 41.6667, indeterminate_count: 0, reviewed_count: 0 },
+    { id: 3, title: 'Giant Boxset', artist: 'Artist Three', bit_depth: 16, sample_rate: 44100, year: '2022', track_count: 250, flagged_count: 0, suspicious_count: 1, issue_count: 1, issue_pct: 0.4, indeterminate_count: 0, reviewed_count: 0 },
+  ];
+
+  const prevGlobals = {
+    document: globalThis.document,
+    window: globalThis.window,
+    localStorage: globalThis.localStorage,
+    location: globalThis.location,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+  };
+
+  const mockWindow = {
+    location: { search: '' },
+    devicePixelRatio: 1,
+    getSelection: () => selection,
+    addEventListener(type, fn, capture) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      fn._capture = Boolean(capture);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = winListeners.get(type);
+      if (arr) winListeners.set(type, arr.filter((f) => f !== fn));
+    },
+    pywebview: {
+      api: {
+        async bootstrap() {
+          return {
+            ok: true, app_version: '4.3.1', engine_version: '18.0', portable: false, cpu_count: 8, theme: 'dark',
+            settings: { theme: 'dark', language: 'en', startup_view: 'albums', workers: 0, pdf_dest_mode: 'album', custom_pdf_dir: '', quick_drop_pdf: false, offline_mode: false, albums_view: 'grid', albums_sort: 'artist', albums_sort_desc: false, library_pdf: false, library_no_cache: false, report_include_drive_path: false, report_include_folder_names: true },
+            counts: { albums: 3, missing_albums: 0, tracks: 272, genuine: 266, suspicious: 3, flagged: 3, needs_review: 6, reviewed: 0, corrupt_md5: 0, lossy: 3, hires_upscaled: 0, fake_24bit: 0, ai_neural: 0 },
+            roots: [{ id: 7, label: 'NAS', path: 'Z:\\Music', online: true, album_count: 3 }],
+            outdated: { total_outdated: 0, flagged_outdated: 0, versions: [] },
+            library_status: { state: 'idle', paused: false, queued_albums: 0, total_albums: 0, done_albums: 0, tracks_done: 0, tracks_total: 0, progress_pct: 0, current_album: '', current_album_path: '', current_track_file: '', current_track_index: 0, current_track_total: 0, active_workers: 0, up_next: [] },
+            recent_quick_drops: [],
+            update_info: null,
+          };
+        },
+        async save_preferences(p) {
+          savedPrefs.push(p);
+          return { ok: true };
+        },
+        async get_albums(rootId, pill, search, sortBy, sortDesc) {
+          sortCalls.push({ rootId, pill, search, sortBy, sortDesc });
+          return {
+            ok: true,
+            albums: albumsFixture.slice(),
+            pill_counts: { all: 3, ok: 1, warn: 1, bad: 1 },
+          };
+        },
+        async get_album_detail(albumId) {
+          if (albumDetailMissing) return { ok: false, error: 'not found' };
+          const album = albumsFixture.find((a) => a.id === Number(albumId));
+          return {
+            ok: Boolean(album),
+            album,
+            tracks: [],
+            pill_counts: { all: 0, ok: 0, warn: 0, bad: 0 },
+          };
+        },
+        async get_tracks() {
+          return { ok: true, tracks: [], pill_counts: { all: 0, ok: 0, warn: 0, bad: 0 } };
+        },
+        async check_updates() { return { ok: true, available: false }; },
+        async prefetch_spectrogram() {},
+      },
+    },
+  };
+
+  globalThis.document = document;
+  globalThis.window = mockWindow;
+  globalThis.localStorage = storage;
+  globalThis.location = mockWindow.location;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = setTimeout(cb, 0);
+    id.unref?.();
+    return id;
+  };
+
+  try {
+    const appUrl = new URL('../../crates/flac-verifier-desktop/ui_v3/app.js', import.meta.url);
+    const app = await import(`${appUrl.href}?t=${Date.now()}_v431ux`);
+    await new Promise((r) => setTimeout(r, 35));
+
+    const {
+      state,
+      formatAlbumIssuePct,
+      renderAlbumsGrid,
+      renderAlbumsList,
+      openAlbumById,
+      navGoBack,
+      setAlbumsSort,
+      navigateView,
+      enterAlbumSelectMode,
+      refreshCurrentView,
+    } = app;
+
+    // 3a) Percentage formatting helper edge cases
+    assert.equal(formatAlbumIssuePct(0, 12), '');
+    assert.equal(formatAlbumIssuePct(0, 0), '');
+    assert.equal(formatAlbumIssuePct(1, 250, 0.4), '<1%');
+    assert.equal(formatAlbumIssuePct(1, 250), '<1%');
+    assert.equal(formatAlbumIssuePct(1, 200), '1%');
+    assert.equal(formatAlbumIssuePct(5, 12, 41.6667), '42%');
+    assert.equal(formatAlbumIssuePct(2, 12), '17%');
+    assert.equal(formatAlbumIssuePct(12, 12, 100), '100%');
+
+    // 3b) #sel-albums-sort includes issue_pct and defaults to descending
+    const sortSel = document.getElementById('sel-albums-sort');
+    assert.ok(sortSel.options.some((o) => o.value === 'issue_pct'), '#sel-albums-sort must include issue_pct');
+    await setAlbumsSort('issue_pct');
+    assert.equal(state.albumsSort, 'issue_pct');
+    assert.equal(state.albumsSortDesc, true);
+    assert.equal(sortSel.value, 'issue_pct');
+    assert.deepEqual(savedPrefs[savedPrefs.length - 1], { albums_sort: 'issue_pct', albums_sort_desc: true });
+
+    // Flipping direction via setAlbumsSort('issue_pct') switches to ascending
+    await setAlbumsSort('issue_pct');
+    assert.equal(state.albumsSortDesc, false);
+
+    // 3c) Grid & List badges show percentage when issue_count > 0, and stay clean when 0
+    state.albums = albumsFixture.slice();
+    renderAlbumsGrid();
+    const cleanBadge = document.querySelector('.album-card[data-open-album="1"] .album-badge');
+    assert.equal(cleanBadge.textContent, 'Genuine');
+    const flaggedBadge = document.querySelector('.album-card[data-open-album="2"] .album-badge');
+    assert.equal(flaggedBadge.textContent, '3 Flagged · 42%');
+    assert.equal(flaggedBadge.getAttribute('title'), '5 of 12 tracks with issues (42%)');
+    const subOneBadge = document.querySelector('.album-card[data-open-album="3"] .album-badge');
+    assert.equal(subOneBadge.textContent, '1 Check · <1%');
+    assert.equal(subOneBadge.getAttribute('title'), '1 of 250 tracks with issues (<1%)');
+
+    renderAlbumsList();
+    const listCleanRow = document.querySelector('tr.album-list-row[data-open-album="1"]');
+    assert.equal(listCleanRow.querySelector('.album-issue-meta'), null);
+    const listFlaggedRow = document.querySelector('tr.album-list-row[data-open-album="2"]');
+    assert.equal(listFlaggedRow.querySelector('.album-issue-meta')?.textContent, '42% (5/12)');
+    const listSubOneRow = document.querySelector('tr.album-list-row[data-open-album="3"]');
+    assert.equal(listSubOneRow.querySelector('.album-issue-meta')?.textContent, '<1% (1/250)');
+    assert.ok(document.querySelector('.albums-list-table thead [data-album-sort="issue_pct"]'));
+
+    // 3d) Scroll preservation & .is-last-opened on Grid -> album_detail -> #btn-back
+    const vp = document.getElementById('viewport');
+    vp.scrollHeight = 3200;
+    vp.clientHeight = 700;
+    state.view = 'albums';
+    state.albumsView = 'grid';
+    state.rootFilter = 7;
+    state.pill = 'bad';
+    state.search = 'flagged';
+    document.getElementById('search-input').value = 'flagged';
+    await refreshCurrentView();
+    vp.scrollTop = 1240;
+
+    await openAlbumById(2);
+    assert.equal(state.view, 'album_detail');
+    assert.equal(state.lastOpenedAlbumId, 2);
+    assert.equal(state.albumsReturnState.scrollTop, 1240);
+    assert.equal(state.albumsReturnState.pill, 'bad');
+    assert.equal(state.albumsReturnState.rootFilter, 7);
+    assert.equal(state.albumsReturnState.search, 'flagged');
+
+    document.getElementById('btn-back').onclick();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(state.view, 'albums');
+    assert.equal(state.pill, 'bad', 'Returning from album_detail must preserve pill filter');
+    assert.equal(state.rootFilter, 7, 'Returning from album_detail must preserve rootFilter');
+    assert.equal(state.search, 'flagged', 'Returning from album_detail must preserve search');
+    assert.equal(vp.scrollTop, 1240, 'Returning to Albums Grid must restore exact scrollTop');
+    const lastCard = document.querySelector('.album-card[data-open-album="2"]');
+    assert.equal(lastCard.classList.contains('is-last-opened'), true);
+    assert.equal(lastCard.classList.contains('is-selected'), false);
+
+    // 3e) List view scroll preservation (must NOT overwrite scrollTop to 0) + .is-last-opened
+    state.albumsView = 'list';
+    renderAlbumsList();
+    vp.scrollTop = 980;
+    await openAlbumById(3);
+    assert.equal(state.view, 'album_detail');
+    await navGoBack();
+    assert.equal(state.view, 'albums');
+    assert.equal(vp.scrollTop, 980, 'Returning to Albums List must restore scrollTop without zeroing');
+    const lastRow = document.querySelector('tr.album-list-row[data-open-album="3"]');
+    assert.equal(lastRow.classList.contains('is-last-opened'), true);
+
+    // 3e-bis) Grid/List layout-change fallback invokes scrollIntoView({ block: 'center', behavior: 'instant' })
+    let scrollIntoViewArgs = null;
+    const origQuerySelector = vp.querySelector.bind(vp);
+    vp.querySelector = (sel) => {
+      const el = origQuerySelector(sel);
+      if (el && sel === '[data-open-album="2"]') {
+        el.scrollIntoView = (opts) => { scrollIntoViewArgs = opts; };
+      }
+      return el;
+    };
+    state.albumsView = 'grid';
+    renderAlbumsGrid({ restoreScrollTop: 1500, restoreAlbumId: 2, restoreAlbumsView: 'list' });
+    vp.querySelector = origQuerySelector;
+    assert.deepEqual(
+      scrollIntoViewArgs,
+      { block: 'center', behavior: 'instant' },
+      'Mode-switch return must fall back to scrollIntoView({ block: "center", behavior: "instant" })',
+    );
+
+    // 3f) Deleted album fallback clamps scrollTop safely without jumping to 0
+    vp.scrollHeight = 1400;
+    vp.clientHeight = 700;
+    vp.scrollTop = 650;
+    await openAlbumById(2);
+    vp.scrollHeight = 1100; // maxScroll is now 400 (< 650)
+    albumDetailMissing = true;
+    await refreshCurrentView();
+    assert.equal(state.view, 'albums');
+    assert.equal(vp.scrollTop, 400, 'Clamped scrollTop must equal maxScroll when layout shrinks');
+    assert.equal(state.lastOpenedAlbumId, null, 'Deleted album must not stay highlighted');
+    albumDetailMissing = false;
+
+    // 3g) Changing sort / pill / sidebar resets scrollTop to 0 and clears last-opened on sidebar/multi-select
+    vp.scrollHeight = 2500;
+    vp.clientHeight = 700;
+    state.lastOpenedAlbumId = 2;
+    renderAlbumsGrid();
+    vp.scrollTop = 800;
+    await setAlbumsSort('artist');
+    assert.equal(vp.scrollTop, 0, 'Changing sort must reset scrollTop to 0');
+
+    vp.scrollTop = 600;
+    enterAlbumSelectMode(1);
+    assert.equal(state.lastOpenedAlbumId, null, 'Multi-selecting albums must clear last-opened highlight');
+
+    state.lastOpenedAlbumId = 2;
+    vp.scrollTop = 500;
+    await navigateView('tracks');
+    assert.equal(state.lastOpenedAlbumId, null, 'Changing sidebar section must clear last-opened highlight');
+    assert.equal(vp.scrollTop, 0, 'Changing sidebar section must reset scrollTop to 0');
+  } finally {
+    await new Promise((r) => setTimeout(r, 120));
+    globalThis.document = prevGlobals.document;
+    globalThis.window = prevGlobals.window;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.location = prevGlobals.location;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+  }
+});

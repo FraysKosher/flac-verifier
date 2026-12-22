@@ -93,6 +93,7 @@ const EN = {
   "subbar.sortArtist": "Artist (A-Z)",
   "subbar.sortTitleOpt": "Album title",
   "subbar.sortFlagged": "Flagged first",
+  "subbar.sortIssuePct": "Issue %",
   "subbar.sortYear": "Year",
   "subbar.sortFormat": "Format",
   "subbar.sortRecent": "Recently scanned",
@@ -158,6 +159,8 @@ const EN = {
   "albums.colYear": "Year",
   "albums.colTracks": "Tracks",
   "albums.colVerdict": "Verdict",
+  "albums.colIssuePct": "Issue %",
+  "albums.issueSummaryTitle": "{issues} of {tracks} tracks with issues ({pct})",
 
   "albumDetail.openPdf": "Open PDF",
   "albumDetail.openPdfTitle": "Open existing PDF report",
@@ -621,6 +624,7 @@ const ES = {
   "subbar.sortArtist": "Artista (A-Z)",
   "subbar.sortTitleOpt": "Título del álbum",
   "subbar.sortFlagged": "Marcados primero",
+  "subbar.sortIssuePct": "% de problemas",
   "subbar.sortYear": "Año",
   "subbar.sortFormat": "Formato",
   "subbar.sortRecent": "Recientes",
@@ -686,6 +690,8 @@ const ES = {
   "albums.colYear": "Año",
   "albums.colTracks": "Pistas",
   "albums.colVerdict": "Veredicto",
+  "albums.colIssuePct": "% Problemas",
+  "albums.issueSummaryTitle": "{issues} de {tracks} pistas con problemas ({pct})",
 
   "albumDetail.openPdf": "Abrir PDF",
   "albumDetail.openPdfTitle": "Abrir informe PDF existente",

@@ -901,3 +901,14 @@ test('Web UX v4.3.0: truncated FLAC translation/note, PROBABLY LOSSLESS Pass hin
     globalThis.location = prevGlobals.location;
   }
 });
+
+test('Desktop ui_v3 v4.3.1 i18n keys exist in EN and ES with full parity', async () => {
+  const desktopI18n = await import('../../crates/flac-verifier-desktop/ui_v3/i18n.js');
+  const enKeys = Object.keys(desktopI18n.DICTIONARIES.en).sort();
+  const esKeys = Object.keys(desktopI18n.DICTIONARIES.es).sort();
+  assert.deepEqual(esKeys, enKeys);
+  for (const key of ['subbar.sortIssuePct', 'albums.colIssuePct', 'albums.issueSummaryTitle']) {
+    assert.ok(desktopI18n.DICTIONARIES.en[key], `Missing EN key: ${key}`);
+    assert.ok(desktopI18n.DICTIONARIES.es[key], `Missing ES key: ${key}`);
+  }
+});

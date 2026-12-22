@@ -107,9 +107,11 @@ const state = {
   // Navigation & filter state
   view: "albums",       // albums | album_detail | tracks | needs_review | drop
   albumsView: "grid",   // grid | list
-  albumsSort: "artist", // artist | title | flagged | year | format | tracks | recent
+  albumsSort: "artist", // artist | title | flagged | issue_pct | year | format | tracks | recent
   albumsSortDesc: false,
   albumId: null,
+  lastOpenedAlbumId: null,
+  albumsReturnState: null,
   smartFilter: null,    // lossy | hires_upscaled | fake_24bit | ai_neural | corrupt_md5 | reviewed
   rootFilter: null,     // root_id
   pill: "all",          // all | ok | warn | bad
@@ -457,10 +459,12 @@ function renderSidebarChrome() {
         state.view = "albums";
         state.smartFilter = null;
         state.albumId = null;
+        state.lastOpenedAlbumId = null;
+        state.albumsReturnState = null;
         state.rootFilter = state.rootFilter === rid ? null : rid;
         state.pill = "all";
         updatePillUI();
-        refreshCurrentView();
+        refreshCurrentView({ resetScroll: true });
       };
     });
     rootsEl.querySelectorAll("[data-remove-root]").forEach((btn) => {
@@ -561,10 +565,30 @@ async function pruneMissingAlbums() {
       state.selectedAlbumIds.delete(id);
       state.albumPdfPaths.delete(id);
     }
+    if (state.lastOpenedAlbumId != null && removedSet.has(Number(state.lastOpenedAlbumId))) {
+      state.lastOpenedAlbumId = null;
+    }
+    let refreshOpts = state.view === "albums" ? { preserveScroll: true } : {};
     if (state.view === "album_detail" && removedSet.has(Number(state.albumId))) {
+      const ret = state.albumsReturnState;
       state.view = "albums";
       state.albumId = null;
       state.activeAlbum = null;
+      if (ret) {
+        state.rootFilter = ret.rootFilter ?? null;
+        state.pill = ret.pill || "all";
+        state.search = ret.search ?? "";
+        const searchEl = $("#search-input");
+        if (searchEl) searchEl.value = state.search;
+        updatePillUI();
+        refreshOpts = {
+          restoreScrollTop: ret.scrollTop,
+          restoreAlbumId: null,
+          restoreAlbumsView: ret.albumsView,
+        };
+      } else {
+        refreshOpts = { resetScroll: true };
+      }
     }
     if (state.selectedTrack && removedSet.has(Number(state.selectedTrack.album_id))) {
       closeInspector();
@@ -573,7 +597,7 @@ async function pruneMissingAlbums() {
       exitAlbumSelectMode(true);
     }
     renderSidebarChrome();
-    await refreshCurrentView();
+    await refreshCurrentView(refreshOpts);
     if (removedCount > 0) {
       showToast(t(state.lang, removedCount === 1 ? "toast.prunedMissingOne" : "toast.prunedMissingMany", { n: removedCount }));
     } else {
@@ -750,7 +774,7 @@ function updateAlbumsViewToggleUI() {
     sortWrap.hidden = !isAlbums;
     const sel = $("#sel-albums-sort");
     if (sel) {
-      sel.value = ["artist", "title", "flagged", "year", "format", "recent"].includes(state.albumsSort)
+      sel.value = ["artist", "title", "flagged", "issue_pct", "year", "format", "recent"].includes(state.albumsSort)
         ? state.albumsSort
         : "artist";
     }
@@ -768,6 +792,7 @@ const DEFAULT_ALBUM_SORT_DESC = {
   artist: false,
   title: false,
   flagged: true,
+  issue_pct: true,
   year: true,
   format: true,
   tracks: true,
@@ -796,7 +821,7 @@ function setAlbumsSort(sortKey, descOverride = null) {
       albums_sort_desc: state.albumsSortDesc,
     });
   }
-  refreshCurrentView();
+  return refreshCurrentView({ resetScroll: true });
 }
 
 function buildWorkerOptionsHTML(selectedVal) {
@@ -825,6 +850,11 @@ async function refreshOverview() {
   }
 }
 
+function captureViewportScrollTop() {
+  const vp = $("#viewport");
+  return vp ? Math.max(0, Number(vp.scrollTop || 0)) : 0;
+}
+
 function navSnapshotKey(snap) {
   return `${snap.view}|${snap.albumId ?? ""}|${snap.smartFilter ?? ""}|${snap.rootFilter ?? ""}`;
 }
@@ -837,11 +867,22 @@ function recordCurrentNavSnapshot() {
     smartFilter: state.smartFilter,
     rootFilter: state.rootFilter,
     pill: state.pill,
+    search: state.search,
+    albumsSort: state.albumsSort,
+    albumsSortDesc: state.albumsSortDesc,
+    albumsView: state.albumsView,
+    scrollTop: captureViewportScrollTop(),
+    lastOpenedAlbumId: state.lastOpenedAlbumId,
   };
   const key = navSnapshotKey(snap);
   const current = state.navHistory[state.navIndex];
   if (current && navSnapshotKey(current) === key) {
     current.pill = snap.pill;
+    current.search = snap.search;
+    current.albumsSort = snap.albumsSort;
+    current.albumsSortDesc = snap.albumsSortDesc;
+    current.albumsView = snap.albumsView;
+    current.lastOpenedAlbumId = snap.lastOpenedAlbumId;
     return;
   }
   state.navHistory = state.navHistory.slice(0, state.navIndex + 1);
@@ -852,8 +893,59 @@ function recordCurrentNavSnapshot() {
   state.navIndex = state.navHistory.length - 1;
 }
 
+function captureAlbumsReturnState(albumId) {
+  const targetId = Number(albumId);
+  const scrollTop = captureViewportScrollTop();
+  state.lastOpenedAlbumId = targetId;
+  if (state.view === "albums") {
+    const ret = {
+      scrollTop,
+      albumId: targetId,
+      rootFilter: state.rootFilter,
+      pill: state.pill,
+      search: state.search,
+      albumsSort: state.albumsSort,
+      albumsSortDesc: state.albumsSortDesc,
+      albumsView: state.albumsView,
+    };
+    state.albumsReturnState = ret;
+    const current = state.navHistory[state.navIndex];
+    if (current && current.view === "albums") {
+      current.scrollTop = scrollTop;
+      current.rootFilter = state.rootFilter;
+      current.pill = state.pill;
+      current.search = state.search;
+      current.albumsSort = state.albumsSort;
+      current.albumsSortDesc = state.albumsSortDesc;
+      current.albumsView = state.albumsView;
+      current.lastOpenedAlbumId = targetId;
+    } else if (state.navHistory.length === 0) {
+      state.navHistory.push({
+        view: "albums",
+        albumId: null,
+        smartFilter: null,
+        rootFilter: state.rootFilter,
+        pill: state.pill,
+        search: state.search,
+        albumsSort: state.albumsSort,
+        albumsSortDesc: state.albumsSortDesc,
+        albumsView: state.albumsView,
+        scrollTop,
+        lastOpenedAlbumId: targetId,
+      });
+      state.navIndex = 0;
+    }
+  } else {
+    state.albumsReturnState = null;
+    const current = state.navHistory[state.navIndex];
+    if (current) {
+      current.scrollTop = scrollTop;
+    }
+  }
+}
+
 function restoreNavSnapshot(snap) {
-  if (!snap) return;
+  if (!snap) return Promise.resolve();
   state.navRestoring = true;
   clearTrackSelection({ repaint: false });
   state.view = snap.view;
@@ -861,9 +953,28 @@ function restoreNavSnapshot(snap) {
   state.smartFilter = snap.smartFilter ?? null;
   state.rootFilter = snap.rootFilter ?? null;
   state.pill = snap.pill || "all";
-  if (state.view !== "albums") exitAlbumSelectMode(true);
+  let opts = {};
+  if (state.view === "albums") {
+    if (typeof snap.search === "string") {
+      state.search = snap.search;
+      const searchEl = $("#search-input");
+      if (searchEl) searchEl.value = state.search;
+    }
+    if (snap.albumsSort) state.albumsSort = snap.albumsSort;
+    if (typeof snap.albumsSortDesc === "boolean") state.albumsSortDesc = snap.albumsSortDesc;
+    opts = {
+      restoreScrollTop: snap.scrollTop ?? 0,
+      restoreAlbumId: state.lastOpenedAlbumId ?? snap.lastOpenedAlbumId ?? null,
+      restoreAlbumsView: snap.albumsView || state.albumsView,
+    };
+  } else {
+    exitAlbumSelectMode(true);
+    if (snap.scrollTop != null) {
+      opts = { preserveScroll: true, scrollTop: snap.scrollTop };
+    }
+  }
   updatePillUI();
-  refreshCurrentView().finally(() => {
+  return refreshCurrentView(opts).finally(() => {
     state.navRestoring = false;
   });
 }
@@ -871,26 +982,49 @@ function restoreNavSnapshot(snap) {
 function navGoBack() {
   if ($("#spec-modal").classList.contains("open")) {
     closeSpectrogramLightbox();
-    return;
+    return Promise.resolve();
   }
   if (state.navIndex > 0) {
+    const cur = state.navHistory[state.navIndex];
+    if (cur) cur.scrollTop = captureViewportScrollTop();
     state.navIndex -= 1;
-    restoreNavSnapshot(state.navHistory[state.navIndex]);
-  } else if (state.view === "album_detail") {
+    return restoreNavSnapshot(state.navHistory[state.navIndex]);
+  }
+  if (state.view === "album_detail") {
     clearTrackSelection({ repaint: false });
+    const ret = state.albumsReturnState;
     state.view = "albums";
     state.albumId = null;
+    if (ret) {
+      state.rootFilter = ret.rootFilter ?? null;
+      state.pill = ret.pill || "all";
+      state.search = ret.search ?? "";
+      if (ret.albumsSort) state.albumsSort = ret.albumsSort;
+      if (typeof ret.albumsSortDesc === "boolean") state.albumsSortDesc = ret.albumsSortDesc;
+      const searchEl = $("#search-input");
+      if (searchEl) searchEl.value = state.search;
+      updatePillUI();
+      return refreshCurrentView({
+        restoreScrollTop: ret.scrollTop ?? 0,
+        restoreAlbumId: state.lastOpenedAlbumId ?? ret.albumId ?? null,
+        restoreAlbumsView: ret.albumsView || state.albumsView,
+      });
+    }
     state.pill = "all";
     updatePillUI();
-    refreshCurrentView();
+    return refreshCurrentView({ resetScroll: true });
   }
+  return Promise.resolve();
 }
 
 function navGoForward() {
   if (state.navIndex >= 0 && state.navIndex + 1 < state.navHistory.length) {
+    const cur = state.navHistory[state.navIndex];
+    if (cur) cur.scrollTop = captureViewportScrollTop();
     state.navIndex += 1;
-    restoreNavSnapshot(state.navHistory[state.navIndex]);
+    return restoreNavSnapshot(state.navHistory[state.navIndex]);
   }
+  return Promise.resolve();
 }
 
 function isEmptyWelcomeState() {
@@ -983,7 +1117,7 @@ async function refreshCurrentView(opts = {}) {
     state.pillCounts = res.pill_counts || { all: 0, ok: 0, warn: 0, bad: 0 };
     updateViewHeaderFromState();
     updatePillCountsUI();
-    renderAlbumsView();
+    renderAlbumsView(opts);
   } else if (state.view === "album_detail" && state.albumId != null) {
     const sortKey = state.userSortedAlbum ? state.sortKey : "num";
     const sortDesc = state.userSortedAlbum ? state.sortDesc : false;
@@ -992,9 +1126,27 @@ async function refreshCurrentView(opts = {}) {
     );
     if (!res.ok) {
       clearTrackSelection({ repaint: false });
+      const missingId = Number(state.albumId);
+      if (state.lastOpenedAlbumId != null && Number(state.lastOpenedAlbumId) === missingId) {
+        state.lastOpenedAlbumId = null;
+      }
+      const ret = state.albumsReturnState;
       state.view = "albums";
       state.albumId = null;
-      return refreshCurrentView();
+      if (ret) {
+        state.rootFilter = ret.rootFilter ?? null;
+        state.pill = ret.pill || "all";
+        state.search = ret.search ?? "";
+        const searchEl = $("#search-input");
+        if (searchEl) searchEl.value = state.search;
+        updatePillUI();
+        return refreshCurrentView({
+          restoreScrollTop: ret.scrollTop ?? 0,
+          restoreAlbumId: null,
+          restoreAlbumsView: ret.albumsView || state.albumsView,
+        });
+      }
+      return refreshCurrentView({ resetScroll: true });
     }
     state.activeAlbum = res.album;
     if (res.album && res.album.id != null) {
@@ -1067,6 +1219,39 @@ function renderWelcomeEmptyState() {
   $("#btn-welcome-drop").onclick = () => navigateView("drop");
 }
 
+function formatAlbumIssuePct(issueCount, trackCount, rawPct = null) {
+  const issues = Math.max(0, Number(issueCount || 0));
+  const tracks = Math.max(0, Number(trackCount || 0));
+  if (issues <= 0) return "";
+  let pct;
+  if (typeof rawPct === "number" && Number.isFinite(rawPct) && rawPct >= 0) {
+    pct = rawPct;
+  } else if (tracks > 0) {
+    pct = (100 * issues) / tracks;
+  } else {
+    pct = 0;
+  }
+  const rounded = Math.round(pct);
+  if (rounded === 0) return "<1%";
+  return `${Math.min(100, rounded)}%`;
+}
+
+function getAlbumIssueSummary(a) {
+  const tracks = Math.max(0, Number(a?.track_count || 0));
+  const hasBackendCount = typeof a?.issue_count === "number" && Number.isFinite(a.issue_count);
+  const issues = hasBackendCount
+    ? Math.max(0, Math.round(a.issue_count))
+    : Math.max(0, Number(a?.flagged_count || 0) + Number(a?.suspicious_count || 0));
+  const rawPct = typeof a?.issue_pct === "number" && Number.isFinite(a.issue_pct)
+    ? a.issue_pct
+    : (tracks > 0 ? (100 * issues) / tracks : 0);
+  const pctLabel = formatAlbumIssuePct(issues, tracks, rawPct);
+  const title = issues > 0
+    ? t(state.lang, "albums.issueSummaryTitle", { issues, tracks, pct: pctLabel })
+    : "";
+  return { issueCount: issues, trackCount: tracks, issuePct: rawPct, pctLabel, title };
+}
+
 function albumHealthBadge(a) {
   const bad = Number(a.flagged_count || 0);
   const warn = Number(a.suspicious_count || 0);
@@ -1080,20 +1265,47 @@ function albumHealthBadge(a) {
 }
 
 function openAlbumById(albumId) {
+  captureAlbumsReturnState(albumId);
   clearTrackSelection({ repaint: false });
   state.view = "album_detail";
   state.albumId = Number(albumId);
   state.userSortedAlbum = false;
   state.pill = "all";
   updatePillUI();
-  refreshCurrentView();
+  return refreshCurrentView();
 }
 
-function renderAlbumsView() {
+function applyAlbumsScrollPosition(vp, opts = {}) {
+  if (!vp) return;
+  const maxScroll = Math.max(0, Number(vp.scrollHeight || 0) - Number(vp.clientHeight || 0));
+  if (opts && opts.resetScroll) {
+    vp.scrollTop = 0;
+    return;
+  }
+  if (opts && opts.restoreScrollTop != null) {
+    const target = Math.max(0, Number(opts.restoreScrollTop || 0));
+    const clamped = Math.min(target, maxScroll);
+    vp.scrollTop = clamped;
+    const viewModeChanged = Boolean(opts.restoreAlbumsView && opts.restoreAlbumsView !== state.albumsView);
+    const layoutShrunk = target > maxScroll && maxScroll > 0;
+    if ((viewModeChanged || layoutShrunk) && opts.restoreAlbumId != null) {
+      const targetEl = vp.querySelector(`[data-open-album="${Number(opts.restoreAlbumId)}"]`);
+      if (targetEl && typeof targetEl.scrollIntoView === "function") {
+        targetEl.scrollIntoView({ block: "center", behavior: "instant" });
+      }
+    }
+    return;
+  }
+  if (opts && opts.preserveScroll && opts.prevScrollTop != null) {
+    vp.scrollTop = Math.min(Math.max(0, Number(opts.prevScrollTop || 0)), maxScroll);
+  }
+}
+
+function renderAlbumsView(opts = {}) {
   if (state.albumsView === "list") {
-    renderAlbumsList();
+    renderAlbumsList(opts);
   } else {
-    renderAlbumsGrid();
+    renderAlbumsGrid(opts);
   }
 }
 
@@ -1196,12 +1408,13 @@ function updateAlbumSelectBar() {
 
 function enterAlbumSelectMode(initialAlbumId = null) {
   state.albumSelectMode = true;
+  state.lastOpenedAlbumId = null;
   if (initialAlbumId != null) {
     state.selectedAlbumIds.add(Number(initialAlbumId));
     state.lastSelectedAlbumIdx = state.albums.findIndex((a) => Number(a.id) === Number(initialAlbumId));
   }
   updateAlbumSelectBar();
-  if (state.view === "albums") renderAlbumsView();
+  if (state.view === "albums") renderAlbumsView({ preserveScroll: true });
 }
 
 function exitAlbumSelectMode(silent = false) {
@@ -1209,10 +1422,11 @@ function exitAlbumSelectMode(silent = false) {
   state.selectedAlbumIds.clear();
   state.lastSelectedAlbumIdx = -1;
   updateAlbumSelectBar();
-  if (!silent && state.view === "albums") renderAlbumsView();
+  if (!silent && state.view === "albums") renderAlbumsView({ preserveScroll: true });
 }
 
 function toggleAlbumSelection(albumId, shiftKey = false) {
+  state.lastOpenedAlbumId = null;
   const id = Number(albumId);
   const idx = state.albums.findIndex((a) => Number(a.id) === id);
   if (shiftKey && state.lastSelectedAlbumIdx >= 0 && idx >= 0) {
@@ -1230,7 +1444,7 @@ function toggleAlbumSelection(albumId, shiftKey = false) {
   }
   state.lastSelectedAlbumIdx = idx;
   updateAlbumSelectBar();
-  if (state.view === "albums") renderAlbumsView();
+  if (state.view === "albums") renderAlbumsView({ preserveScroll: true });
 }
 
 async function reverifySelectedAlbums() {
@@ -1596,12 +1810,32 @@ async function confirmRemoveAlbum() {
       if (state.selectedTrack && removedSet.has(Number(state.selectedTrack.album_id))) {
         closeInspector();
       }
+      if (state.lastOpenedAlbumId != null && removedSet.has(Number(state.lastOpenedAlbumId))) {
+        state.lastOpenedAlbumId = null;
+      }
+      let refreshOpts = state.view === "albums" ? { preserveScroll: true } : {};
       if (state.view === "album_detail" && removedSet.has(Number(state.albumId))) {
+        const ret = state.albumsReturnState;
         state.view = "albums";
         state.albumId = null;
         state.activeAlbum = null;
+        if (ret) {
+          state.rootFilter = ret.rootFilter ?? null;
+          state.pill = ret.pill || "all";
+          state.search = ret.search ?? "";
+          const searchEl = $("#search-input");
+          if (searchEl) searchEl.value = state.search;
+          updatePillUI();
+          refreshOpts = {
+            restoreScrollTop: ret.scrollTop ?? 0,
+            restoreAlbumId: null,
+            restoreAlbumsView: ret.albumsView || state.albumsView,
+          };
+        } else {
+          refreshOpts = { resetScroll: true };
+        }
       }
-      await refreshCurrentView();
+      await refreshCurrentView(refreshOpts);
       if (deletedPdfs > 0) {
         showToast(t(state.lang, "toast.removedAlbumAndPdfs", {
           label: removedLabel,
@@ -1666,11 +1900,14 @@ async function runTrackExport(fmt) {
   }
 }
 
-function renderAlbumsGrid() {
+function renderAlbumsGrid(opts = {}) {
   closeAlbumContextMenu();
   detachVirtualScroll();
+  const vp = $("#viewport");
+  const prevScrollTop = vp ? Number(vp.scrollTop || 0) : 0;
   if (!state.albums.length) {
-    $("#viewport").innerHTML = `<div style="padding:56px 24px;text-align:center;color:var(--text-tertiary)">${esc(t(state.lang, "albums.empty"))}</div>`;
+    vp.innerHTML = `<div style="padding:56px 24px;text-align:center;color:var(--text-tertiary)">${esc(t(state.lang, "albums.empty"))}</div>`;
+    applyAlbumsScrollPosition(vp, { ...opts, prevScrollTop });
     return;
   }
   const actionsTitle = t(state.lang, "albums.actionsTitle");
@@ -1678,8 +1915,14 @@ function renderAlbumsGrid() {
   const missingTitle = t(state.lang, "albums.badgeMissingTitle");
   const cards = state.albums.map((a) => {
     const health = albumHealthBadge(a);
+    const issue = getAlbumIssueSummary(a);
+    const badgeLabel = issue.issueCount > 0 && issue.pctLabel
+      ? `${health.label} · ${issue.pctLabel}`
+      : health.label;
+    const badgeTitleAttr = issue.title ? ` title="${esc(issue.title)}"` : "";
     const seed = `${a.artist || ""}-${a.title || ""}`;
     const isSel = state.albumSelectMode && state.selectedAlbumIds.has(Number(a.id));
+    const isLastOpened = state.lastOpenedAlbumId != null && Number(a.id) === Number(state.lastOpenedAlbumId);
     const isMissing = Boolean(a.is_missing);
     const checkHTML = state.albumSelectMode
       ? `<span class="album-select-check" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M20 6 9 17l-5-5"/></svg></span>`
@@ -1688,7 +1931,7 @@ function renderAlbumsGrid() {
       ? `<span class="album-missing-badge" title="${esc(missingTitle)}">${esc(missingLabel)}</span>`
       : "";
     return `
-      <div class="album-card${isSel ? " is-selected" : ""}${isMissing ? " album-missing" : ""}" role="button" tabindex="0" data-open-album="${a.id}"${isMissing ? ` title="${esc(missingTitle)}"` : ""}>
+      <div class="album-card${isSel ? " is-selected" : ""}${isLastOpened ? " is-last-opened" : ""}${isMissing ? " album-missing" : ""}" role="button" tabindex="0" data-open-album="${a.id}"${isMissing ? ` title="${esc(missingTitle)}"` : ""}>
         <div class="album-cover-wrap">
           ${renderCoverHTML(a.cover_hash, seed)}
           ${checkHTML}
@@ -1696,7 +1939,7 @@ function renderAlbumsGrid() {
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
           </button>
           ${missingHTML}
-          <span class="album-badge"><i class="chip-dot" style="background:${health.dot}"></i>${esc(health.label)}</span>
+          <span class="album-badge"${badgeTitleAttr}><i class="chip-dot" style="background:${health.dot}"></i>${esc(badgeLabel)}</span>
         </div>
         <div class="album-title" title="${esc(a.title)}">${esc(a.title)}</div>
         <div class="album-artist" title="${esc(a.artist)}">${esc(a.artist)}</div>
@@ -1707,7 +1950,6 @@ function renderAlbumsGrid() {
       </div>`;
   }).join("");
 
-  const vp = $("#viewport");
   vp.innerHTML = `<div class="albums-wrap"><div class="albums-grid">${cards}</div></div>`;
   attachCoverFallbacks(vp);
   const grid = vp.querySelector(".albums-grid");
@@ -1760,15 +2002,17 @@ function renderAlbumsGrid() {
       openAlbumContextMenu(findAlbumById(card.dataset.openAlbum), { x: e.clientX, y: e.clientY });
     };
   }
+  applyAlbumsScrollPosition(vp, { ...opts, prevScrollTop });
 }
 
-function renderAlbumsList() {
+function renderAlbumsList(opts = {}) {
   closeAlbumContextMenu();
   detachVirtualScroll();
   const vp = $("#viewport");
-  vp.scrollTop = 0;
+  const prevScrollTop = vp ? Number(vp.scrollTop || 0) : 0;
   if (!state.albums.length) {
     vp.innerHTML = `<div style="padding:56px 24px;text-align:center;color:var(--text-tertiary)">${esc(t(state.lang, "albums.empty"))}</div>`;
+    applyAlbumsScrollPosition(vp, { ...opts, prevScrollTop });
     return;
   }
   const actionsTitle = t(state.lang, "albums.actionsTitle");
@@ -1776,9 +2020,11 @@ function renderAlbumsList() {
   const missingTitle = t(state.lang, "albums.badgeMissingTitle");
   const rowsHTML = state.albums.map((a) => {
     const health = albumHealthBadge(a);
+    const issue = getAlbumIssueSummary(a);
     const seed = `${a.artist || ""}-${a.title || ""}`;
     const trkCount = Number(a.track_count || 0);
     const isSel = state.albumSelectMode && state.selectedAlbumIds.has(Number(a.id));
+    const isLastOpened = state.lastOpenedAlbumId != null && Number(a.id) === Number(state.lastOpenedAlbumId);
     const isMissing = Boolean(a.is_missing);
     const checkHTML = state.albumSelectMode
       ? `<span class="album-row-check" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M20 6 9 17l-5-5"/></svg></span>`
@@ -1786,8 +2032,12 @@ function renderAlbumsList() {
     const missingChipHTML = isMissing
       ? `<span class="chip missing-chip" title="${esc(missingTitle)}">${esc(missingLabel)}</span>`
       : "";
+    const issueMetaHTML = issue.issueCount > 0 && issue.pctLabel
+      ? `<span class="album-issue-meta mono">${esc(issue.pctLabel)} (${issue.issueCount}/${trkCount})</span>`
+      : "";
+    const verdictTitleAttr = issue.title ? ` title="${esc(issue.title)}"` : "";
     return `
-      <tr class="album-list-row${isSel ? " is-selected" : ""}${isMissing ? " album-missing" : ""}" data-open-album="${a.id}">
+      <tr class="album-list-row${isSel ? " is-selected" : ""}${isLastOpened ? " is-last-opened" : ""}${isMissing ? " album-missing" : ""}" data-open-album="${a.id}">
         <td>
           <div class="cell-track">
             ${checkHTML}
@@ -1801,7 +2051,7 @@ function renderAlbumsList() {
         <td class="mono" style="color:var(--text-secondary)">${esc(formatAlbumFormat(a.bit_depth, a.sample_rate))}</td>
         <td class="mono" style="color:var(--text-tertiary)">${esc(a.year || "—")}</td>
         <td class="right mono" style="color:var(--text-secondary)">${trkCount}</td>
-        <td class="right"><span class="chip ${health.cls}"><i class="chip-dot"></i>${esc(health.label)}</span></td>
+        <td class="right"${verdictTitleAttr}><div class="album-verdict-cell"><span class="chip ${health.cls}"><i class="chip-dot"></i>${esc(health.label)}</span>${issueMetaHTML}</div></td>
         <td class="right">
           <button type="button" class="album-row-more-btn" data-album-menu="${a.id}" title="${esc(actionsTitle)}" aria-label="${esc(actionsTitle)}">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
@@ -1817,10 +2067,12 @@ function renderAlbumsList() {
       <thead>
         <tr>
           <th class="${sortedCls("artist")}" data-album-sort="artist">${esc(t(state.lang, "albums.colAlbumArtist"))}${sortMark("artist")}</th>
-          <th class="${sortedCls("format")}" style="width:116px" data-album-sort="format">${esc(t(state.lang, "albums.colFormat"))}${sortMark("format")}</th>
-          <th class="${sortedCls("year")}" style="width:78px" data-album-sort="year">${esc(t(state.lang, "albums.colYear"))}${sortMark("year")}</th>
-          <th class="right ${sortedCls("tracks")}" style="width:82px" data-album-sort="tracks">${esc(t(state.lang, "albums.colTracks"))}${sortMark("tracks")}</th>
-          <th class="right ${sortedCls("flagged")}" style="width:148px" data-album-sort="flagged">${esc(t(state.lang, "albums.colVerdict"))}${sortMark("flagged")}</th>
+          <th class="${sortedCls("format")}" style="width:112px" data-album-sort="format">${esc(t(state.lang, "albums.colFormat"))}${sortMark("format")}</th>
+          <th class="${sortedCls("year")}" style="width:74px" data-album-sort="year">${esc(t(state.lang, "albums.colYear"))}${sortMark("year")}</th>
+          <th class="right ${sortedCls("tracks")}" style="width:78px" data-album-sort="tracks">${esc(t(state.lang, "albums.colTracks"))}${sortMark("tracks")}</th>
+          <th class="right ${sortedCls("flagged") || sortedCls("issue_pct")}" style="width:228px">
+            <span class="th-sort-btn ${sortedCls("flagged")}" data-album-sort="flagged" title="${esc(t(state.lang, "subbar.sortFlagged"))}">${esc(t(state.lang, "albums.colVerdict"))}${sortMark("flagged")}</span><span class="th-sort-sep">·</span><span class="th-sort-btn ${sortedCls("issue_pct")}" data-album-sort="issue_pct" title="${esc(t(state.lang, "subbar.sortIssuePct"))}">${esc(t(state.lang, "albums.colIssuePct"))}${sortMark("issue_pct")}</span>
+          </th>
           <th style="width:44px"></th>
         </tr>
       </thead>
@@ -1830,8 +2082,8 @@ function renderAlbumsList() {
   const thead = vp.querySelector(".albums-list-table thead");
   if (thead) {
     thead.onclick = (e) => {
-      const th = e.target.closest("th[data-album-sort]");
-      if (th) setAlbumsSort(th.dataset.albumSort);
+      const target = e.target.closest("[data-album-sort]");
+      if (target) setAlbumsSort(target.dataset.albumSort);
     };
   }
   const tbody = vp.querySelector(".albums-list-table tbody");
@@ -1874,6 +2126,7 @@ function renderAlbumsList() {
       openAlbumContextMenu(findAlbumById(row.dataset.openAlbum), { x: e.clientX, y: e.clientY });
     };
   }
+  applyAlbumsScrollPosition(vp, { ...opts, prevScrollTop });
 }
 
 function getKnownAlbumPdfPath(albumId, fallbackPath = null) {
@@ -3906,9 +4159,11 @@ function navigateView(viewName) {
   state.smartFilter = null;
   state.rootFilter = null;
   state.albumId = null;
+  state.lastOpenedAlbumId = null;
+  state.albumsReturnState = null;
   state.pill = "all";
   updatePillUI();
-  refreshCurrentView();
+  return refreshCurrentView({ resetScroll: true });
 }
 
 async function triggerAddLibraryFolder() {
@@ -4264,9 +4519,11 @@ function bindStaticEvents() {
       state.smartFilter = btn.dataset.smart;
       state.rootFilter = null;
       state.albumId = null;
+      state.lastOpenedAlbumId = null;
+      state.albumsReturnState = null;
       state.pill = "all";
       updatePillUI();
-      refreshCurrentView();
+      refreshCurrentView({ resetScroll: true });
     };
   });
 
@@ -4274,12 +4531,7 @@ function bindStaticEvents() {
   $("#btn-add-folder").onclick = triggerAddLibraryFolder;
 
   $("#btn-back").onclick = () => {
-    clearTrackSelection({ repaint: false });
-    state.view = "albums";
-    state.albumId = null;
-    state.pill = "all";
-    updatePillUI();
-    refreshCurrentView();
+    navGoBack();
   };
 
   $$("#filter-pills .seg-btn").forEach((b) => {
@@ -4287,7 +4539,7 @@ function bindStaticEvents() {
       clearTrackSelection({ repaint: false });
       state.pill = b.dataset.pill;
       updatePillUI();
-      refreshCurrentView();
+      refreshCurrentView({ resetScroll: true });
     };
   });
 
@@ -4299,7 +4551,7 @@ function bindStaticEvents() {
       state.settings.albums_view = next;
       updateAlbumsViewToggleUI();
       if (api()) api().save_preferences({ albums_view: next });
-      if (state.view === "albums") renderAlbumsView();
+      if (state.view === "albums") renderAlbumsView({ preserveScroll: true });
     };
   });
 
@@ -4335,14 +4587,15 @@ function bindStaticEvents() {
 
   // Multi-select albums action bar bindings
   $("#btn-sel-albums-all").onclick = () => {
+    state.lastOpenedAlbumId = null;
     state.albums.forEach((a) => state.selectedAlbumIds.add(Number(a.id)));
     updateAlbumSelectBar();
-    renderAlbumsView();
+    renderAlbumsView({ preserveScroll: true });
   };
   $("#btn-sel-albums-none").onclick = () => {
     state.selectedAlbumIds.clear();
     updateAlbumSelectBar();
-    renderAlbumsView();
+    renderAlbumsView({ preserveScroll: true });
   };
   $("#btn-sel-albums-reverify").onclick = () => reverifySelectedAlbums();
   $("#btn-sel-albums-remove").onclick = () => {
@@ -4501,7 +4754,7 @@ function bindStaticEvents() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       clearTrackSelection({ repaint: false });
-      refreshCurrentView();
+      refreshCurrentView({ resetScroll: true });
     }, 110);
   });
 
@@ -4922,7 +5175,7 @@ function applyLanguage(lang, { persist = true, render = true } = {}) {
   } else if (isEmptyWelcomeState()) {
     renderWelcomeEmptyState();
   } else if (state.view === "albums") {
-    renderAlbumsView();
+    renderAlbumsView({ preserveScroll: true });
   } else if (state.view === "album_detail" && state.activeAlbum) {
     renderAlbumDetail({ preserveScroll: true });
   } else if (isTrackTableView()) {
@@ -5086,4 +5339,10 @@ export {
   refreshCurrentView,
   onBackendEvent,
   pruneMissingAlbums,
+  formatAlbumIssuePct,
+  getAlbumIssueSummary,
+  openAlbumById,
+  navGoBack,
+  setAlbumsSort,
+  navigateView,
 };
