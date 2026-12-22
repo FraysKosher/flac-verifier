@@ -1301,6 +1301,16 @@ function applyAlbumsScrollPosition(vp, opts = {}) {
   }
 }
 
+function clearLastOpenedAlbumHighlight() {
+  if (state.lastOpenedAlbumId == null) return;
+  state.lastOpenedAlbumId = null;
+  const vp = $("#viewport");
+  if (!vp) return;
+  vp.querySelectorAll(".is-last-opened").forEach((el) => {
+    el.classList.remove("is-last-opened");
+  });
+}
+
 function renderAlbumsView(opts = {}) {
   if (state.albumsView === "list") {
     renderAlbumsList(opts);
@@ -4907,6 +4917,19 @@ function bindStaticEvents() {
       closeTrackContextMenu();
     }
     if (
+      state.view === "albums" &&
+      state.lastOpenedAlbumId != null &&
+      !e.target.closest("[data-open-album]") &&
+      !e.target.closest("#btn-back") &&
+      !e.target.closest("#albums-view-toggle") &&
+      !e.target.closest("#album-ctx-menu") &&
+      !e.target.closest("[data-album-menu]") &&
+      !e.target.closest(".modal-backdrop.open") &&
+      !e.target.closest(".popover-menu:not([hidden])")
+    ) {
+      clearLastOpenedAlbumHighlight();
+    }
+    if (
       !state.trackSelectMode &&
       isTrackTableView() &&
       state.selectedTrackIds.size > 1 &&
@@ -5026,6 +5049,8 @@ function bindStaticEvents() {
       else if (state.selectedTrack) {
         closeInspector();
         if (isTrackTableView() && state.selectedTrackIds.size > 0) clearTrackSelection();
+      } else if (state.view === "albums" && state.lastOpenedAlbumId != null) {
+        clearLastOpenedAlbumHighlight();
       }
       return;
     }
@@ -5343,6 +5368,7 @@ export {
   getAlbumIssueSummary,
   openAlbumById,
   navGoBack,
+  clearLastOpenedAlbumHighlight,
   setAlbumsSort,
   navigateView,
 };

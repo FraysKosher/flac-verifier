@@ -1312,7 +1312,7 @@ test('Desktop v4.3.1 UX: scrollbar ergonomics CSS, album issue percentage format
 
   // 3) DOM harness verification of formatting, sorting, scroll preservation & last-opened highlight
   const html = readUiText('index.html');
-  const { document, selection, winListeners } = createDesktopDom(html);
+  const { document, selection, winListeners, dispatchMouseEvent } = createDesktopDom(html);
   const storage = createMemoryStorage();
 
   const sortCalls = [];
@@ -1484,7 +1484,7 @@ test('Desktop v4.3.1 UX: scrollbar ergonomics CSS, album issue percentage format
     assert.equal(state.albumsReturnState.rootFilter, 7);
     assert.equal(state.albumsReturnState.search, 'flagged');
 
-    document.getElementById('btn-back').onclick();
+    dispatchMouseEvent(document.getElementById('btn-back'), 'click');
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(state.view, 'albums');
     assert.equal(state.pill, 'bad', 'Returning from album_detail must preserve pill filter');
@@ -1494,6 +1494,12 @@ test('Desktop v4.3.1 UX: scrollbar ergonomics CSS, album issue percentage format
     const lastCard = document.querySelector('.album-card[data-open-album="2"]');
     assert.equal(lastCard.classList.contains('is-last-opened'), true);
     assert.equal(lastCard.classList.contains('is-selected'), false);
+
+    // Clicking empty space between album cards clears .is-last-opened immediately without losing scrollTop
+    dispatchMouseEvent(vp.querySelector('.albums-grid'), 'click');
+    assert.equal(state.lastOpenedAlbumId, null, 'Clicking empty gap between cards must clear lastOpenedAlbumId');
+    assert.equal(lastCard.classList.contains('is-last-opened'), false, 'Clicking empty gap must remove .is-last-opened immediately');
+    assert.equal(vp.scrollTop, 1240, 'Clearing last-opened highlight on empty click must preserve scrollTop');
 
     // 3e) List view scroll preservation (must NOT overwrite scrollTop to 0) + .is-last-opened
     state.albumsView = 'list';
@@ -1506,6 +1512,12 @@ test('Desktop v4.3.1 UX: scrollbar ergonomics CSS, album issue percentage format
     assert.equal(vp.scrollTop, 980, 'Returning to Albums List must restore scrollTop without zeroing');
     const lastRow = document.querySelector('tr.album-list-row[data-open-album="3"]');
     assert.equal(lastRow.classList.contains('is-last-opened'), true);
+
+    // Clicking empty viewport space in List view also clears .is-last-opened immediately
+    dispatchMouseEvent(vp, 'click');
+    assert.equal(state.lastOpenedAlbumId, null, 'Clicking empty space in List view must clear lastOpenedAlbumId');
+    assert.equal(lastRow.classList.contains('is-last-opened'), false, 'Clicking empty space in List view must remove .is-last-opened');
+    assert.equal(vp.scrollTop, 980, 'Clearing highlight in List view must preserve scrollTop');
 
     // 3e-bis) Grid/List layout-change fallback invokes scrollIntoView({ block: 'center', behavior: 'instant' })
     let scrollIntoViewArgs = null;
