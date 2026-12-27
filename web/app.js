@@ -8,8 +8,8 @@ import {
 } from './flac_verifier_wasm.js';
 import {
   FILTERS, getFilters, isSilenceError, verdictDisplay, rowTone,
-  scoreText, issueCountText, matchesFilter, fmtDepth, fmtRate,
-  channelsText, ceilingText, cutoffText, lsbText, clippingText,
+  scoreText, issueCountText, matchesFilter, fmtDepth, fmtDepthMeta, fmtRate,
+  containerLabel, channelsText, ceilingText, cutoffText, lsbText, clippingText,
   coherenceText, inspectorEmptyState,
   integrityAxisLabel, originAxisLabel, integrityOriginCaveat,
 } from './display.js';
@@ -742,10 +742,14 @@ export function renderInspector() {
     cell.append(k, v);
     specsStrip.append(cell);
   };
-  addSpec(t(lang, 'inspector.depth'), typeof meta.bits_per_sample === 'number' && meta.bits_per_sample ? fmtDepth(meta.bits_per_sample, lang) : '-');
+  addSpec(t(lang, 'inspector.depth'), typeof meta.bits_per_sample === 'number' && meta.bits_per_sample ? fmtDepthMeta(meta, lang) : '-');
   addSpec(t(lang, 'inspector.rate'), typeof meta.sample_rate === 'number' && meta.sample_rate > 0 ? fmtRate(meta.sample_rate, lang) : '-');
   addSpec(t(lang, 'inspector.channels'), typeof meta.canales === 'number' && meta.canales > 0 ? channelsText(meta, lang) : '-');
   addSpec(t(lang, 'inspector.dr'), typeof e.dr === 'number' ? String(e.dr) : '-');
+  const fmtBadge = containerLabel(e);
+  if (fmtBadge) {
+    addSpec(t(lang, 'inspector.container'), fmtBadge);
+  }
 
   const integrityRow = document.createElement('div');
   integrityRow.className = 'integrity-row';

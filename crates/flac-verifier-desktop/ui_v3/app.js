@@ -2667,6 +2667,28 @@ function detachVirtualScroll() {
   }
 }
 
+function getTrackContainerLabel(tr) {
+  const explicit = String(tr?.format || tr?.raw_result?.meta?.format || "").trim().toUpperCase();
+  if (explicit) return explicit;
+  const p = String(tr?.file_path || tr?.filename || "").toLowerCase();
+  if (p.endsWith(".wav")) return "WAV";
+  if (p.endsWith(".aiff") || p.endsWith(".aif")) return "AIFF";
+  if (p.endsWith(".flac")) return "FLAC";
+  return "";
+}
+
+function isTrackFloatPcm(tr) {
+  return Boolean(tr?.is_float_pcm || tr?.raw_result?.meta?.is_float_pcm);
+}
+
+function formatTrackRowSpec(tr) {
+  if (!tr.bit_depth || !tr.sample_rate) return "-";
+  const depth = isTrackFloatPcm(tr) ? `${tr.bit_depth}f` : `${tr.bit_depth}`;
+  const base = `${depth}/${formatRateCompact(tr.sample_rate)}`;
+  const container = getTrackContainerLabel(tr);
+  return container && container !== "FLAC" ? `${base} · ${container}` : base;
+}
+
 function renderTrackRowHTML(tr, showAlbum) {
   const sr = Number(tr.sample_rate || 44100);
   const nyq = sr / 2;
@@ -2683,9 +2705,7 @@ function renderTrackRowHTML(tr, showAlbum) {
   const ariaSel = isInspected || isMultiSel ? ' aria-selected="true"' : "";
   const rev = tr.reviewed ? "reviewed" : "";
   const seed = `${tr.album_artist || tr.artist || ""}-${tr.album_title || ""}`;
-  const fmtText = tr.bit_depth && tr.sample_rate
-    ? `${tr.bit_depth}/${formatRateCompact(tr.sample_rate)}`
-    : "—";
+  const fmtText = formatTrackRowSpec(tr);
   const scoreTxt = (cls === "neutral" || tr.score == null) ? "—" : Math.round(Number(tr.score));
   const md5 = String(tr.md5_status || "");
   const md5Glyph = md5 === "match" ? "✓" : (md5 === "mismatch" ? "✕" : "—");
@@ -3404,8 +3424,13 @@ function renderInspector(tr, opts = {}) {
   const verdictDisplay = translateVerdict(state.lang, verdictUpper, false);
   const isProbLossless = verdictUpper === "PROBABLY LOSSLESS";
   const probPassTip = isProbLossless ? t(state.lang, "verdictTip.PROBABLY LOSSLESS") : "";
-  const hasTruncatedError = evidence.some((e) => /truncated flac stream/i.test(String(e?.text || "")))
-    || /truncated flac stream/i.test(String(tr.raw_result?.error || ""));
+  const hasTruncatedError = evidence.some((e) => /truncated (?:flac|wav|aiff) stream/i.test(String(e?.text || "")))
+    || /truncated (?:flac|wav|aiff) stream/i.test(String(tr.raw_result?.error || ""));
+  const containerLabel = getTrackContainerLabel(tr) || "FLAC";
+  const floatPcm = isTrackFloatPcm(tr);
+  const depthText = tr.bit_depth
+    ? (floatPcm ? `${t(state.lang, "insp.bitUnit", { n: tr.bit_depth })} float` : t(state.lang, "insp.bitUnit", { n: tr.bit_depth }))
+    : "-";
   const findingTxt = tr.primary_finding ? translatePrimaryFinding(state.lang, tr.primary_finding) : "—";
   const cohRaw = (tr.album_coherence || "").split("·")[0].trim();
   const cohTxt = cohRaw ? translateCoherenceSummary(state.lang, cohRaw) : "—";
@@ -3428,9 +3453,9 @@ function renderInspector(tr, opts = {}) {
       <div class="verdict-axis-sub">${esc(originLabel)}</div>
       ${probPassTip ? `<div class="verdict-pass-hint">${esc(probPassTip)}</div>` : ""}
       <div class="specs-grid">
-        <div><span class="spec-k">${esc(t(state.lang, "insp.depth"))}</span><span class="spec-v">${tr.bit_depth ? esc(t(state.lang, "insp.bitUnit", { n: tr.bit_depth })) : "—"}</span></div>
+        <div><span class="spec-k">${esc(t(state.lang, "insp.depth"))}</span><span class="spec-v">${esc(depthText)}</span></div>
         <div><span class="spec-k">${esc(t(state.lang, "insp.rate"))}</span><span class="spec-v">${esc(formatRateFull(tr.sample_rate))}</span></div>
-        <div><span class="spec-k"><span class="tech-term" data-tip="${esc(drTip)}">${esc(t(state.lang, "insp.dr"))}</span></span><span class="spec-v">${tr.dr != null ? `DR ${Math.round(Number(tr.dr))}` : "—"}</span></div>
+        <div><span class="spec-k"><span class="tech-term" data-tip="${esc(drTip)}">${esc(t(state.lang, "insp.dr"))}</span></span><span class="spec-v">${tr.dr != null ? `DR ${Math.round(Number(tr.dr))}` : "-"}</span></div>
         <div class="spec-cell-integrity"><span class="spec-k">${esc(t(state.lang, "insp.streamIntegrity"))}</span><span class="spec-v" style="color:${md5Col}">${esc(integrityLabel)}</span></div>
       </div>
       <div class="axis-note${caveatHighlight ? " highlight" : ""}">${esc(caveatText)}</div>
@@ -3474,7 +3499,8 @@ function renderInspector(tr, opts = {}) {
 
     <div class="section-head"><span class="section-title">${esc(t(state.lang, "insp.telemetry"))}</span></div>
     <div class="kv-table">
-      <div class="kv-row"><span>${esc(t(state.lang, "insp.spectralCeiling"))}</span><span>${tr.ceiling_hz ? (Number(tr.ceiling_hz) / 1000).toFixed(2) + " kHz" : "—"}</span></div>
+      <div class="kv-row"><span>${esc(t(state.lang, "insp.container"))}</span><span>${esc(containerLabel)}</span></div>
+      <div class="kv-row"><span>${esc(t(state.lang, "insp.spectralCeiling"))}</span><span>${tr.ceiling_hz ? (Number(tr.ceiling_hz) / 1000).toFixed(2) + " kHz" : "-"}</span></div>
       <div class="kv-row"><span>${esc(t(state.lang, "insp.primaryFinding"))}</span><span>${esc(findingTxt)}</span></div>
       <div class="kv-row"><span><span class="tech-term" data-tip="${esc(arTip)}">${esc(t(state.lang, "insp.accurateRip"))}</span></span><span>${esc(arLabel)}</span></div>
       <div class="kv-row"><span>${esc(t(state.lang, "insp.albumCoherence"))}</span><span>${esc(cohTxt)}</span></div>
@@ -3598,9 +3624,14 @@ function updateLightboxNavUI(track) {
 function updateLightboxHeaderMeta(tr) {
   $("#lb-spec-title").textContent = formatInspectorTitle(tr);
   $("#lb-spec-sub").textContent = formatInspectorSubtitle(tr);
-  const fmtBits = tr.bit_depth ? t(state.lang, "insp.bitUnit", { n: tr.bit_depth }) : "";
+  const fmtBits = tr.bit_depth
+    ? (isTrackFloatPcm(tr)
+      ? `${t(state.lang, "insp.bitUnit", { n: tr.bit_depth })} float`
+      : t(state.lang, "insp.bitUnit", { n: tr.bit_depth }))
+    : "";
   const fmtSr = tr.sample_rate ? formatRateFull(tr.sample_rate) : "";
-  $("#lb-spec-format").textContent = [fmtBits, fmtSr].filter(Boolean).join(" · ");
+  const fmtContainer = getTrackContainerLabel(tr);
+  $("#lb-spec-format").textContent = [fmtBits, fmtSr, fmtContainer].filter(Boolean).join(" · ");
   updateLightboxNavUI(tr);
 }
 
@@ -3828,7 +3859,7 @@ function parseQuickDropTrackNum(filename) {
 }
 
 function cleanQuickDropTrackTitle(filename) {
-  const stem = String(filename || "").replace(/^.*[\\/]/, "").replace(/\.flac$/i, "");
+  const stem = String(filename || "").replace(/^.*[\\/]/, "").replace(/\.(flac|wav|aiff?)$/i, "");
   // 1. Disc-track prefix: "01-01 Song", "1-02 - Song", "02.07. Song".
   const dt = stem.match(/^\s*\d{1,2}\s*[-.]\s*\d{1,3}[\s._)\-–—]+(.+)$/);
   if (dt && dt[1].trim() && !/^\d+$/.test(dt[1].trim())) return dt[1].trim();
@@ -3942,6 +3973,8 @@ function normalizeQuickDropResult(ev, albumFolder, albumIndex = 0) {
     score: (verdictClass !== "neutral" && typeof ev.score === "number") ? Math.round(ev.score * 1000) / 10 : null,
     bit_depth: meta.bits_per_sample || null,
     sample_rate: meta.sample_rate || null,
+    format: meta.format || "",
+    is_float_pcm: Boolean(meta.is_float_pcm),
     dr: ev.dr ?? null,
     ceiling_hz: esp.techo_hz ?? null,
     md5_status: md5.estado || "",

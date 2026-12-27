@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flac_verifier_core::audio_io::{is_supported_audio_filename, is_supported_audio_path};
 use flac_verifier_core::batch::{is_appledouble_stub, natural_sort_key};
 
 pub const APP_DATA_FOLDER: &str = "FLAC Verifier";
@@ -339,7 +340,8 @@ pub fn parent_dir_of(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Recursively discovers album folders containing `.flac` files matching `library_db.py::discover_albums`.
+/// Recursively discovers album folders containing supported lossless audio files
+/// (`.flac`, `.wav`, `.aif`, `.aiff`) matching `library_db.py::discover_albums`.
 pub fn discover_albums(root_path: &str) -> Vec<DiscoveredAlbum> {
     let norm_root = normalize_path(root_path);
     if norm_root.is_empty() {
@@ -350,7 +352,7 @@ pub fn discover_albums(root_path: &str) -> Vec<DiscoveredAlbum> {
         return Vec::new();
     };
     if meta.is_file() {
-        if !norm_root.to_ascii_lowercase().ends_with(".flac") || is_appledouble_stub(root) {
+        if !is_supported_audio_path(root) || is_appledouble_stub(root) {
             return Vec::new();
         }
         let parent = parent_dir_of(&norm_root);
@@ -395,7 +397,7 @@ fn walk_dir_albums(dir: &Path, out: &mut Vec<DiscoveredAlbum>) {
                 continue;
             }
             subdirs.push((name, entry.path()));
-        } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".flac") {
+        } else if ft.is_file() && is_supported_audio_filename(&name) {
             flac_names.push(name);
         }
     }

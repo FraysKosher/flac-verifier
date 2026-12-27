@@ -449,6 +449,8 @@ const EN = {
   "axis.md5Mismatch": "Corrupt (MD5 mismatch)",
   "axis.md5Absent": "Not embedded (no MD5)",
   "axis.md5Unverifiable": "Not verifiable at bit depth",
+  "axis.md5NotSupported": "Not supported by container",
+  "insp.container": "Container",
   "axis.baseCaveat": "A valid MD5 proves stream integrity rather than lossless provenance; no detected artifacts does not constitute absolute proof against every transparent lossy master.",
   "axis.contrastCaveat": "Stream integrity is intact (MD5 verified), meaning the FLAC container is uncorrupted, while origin analysis detected lossy or upscaled evidence inside.",
 
@@ -980,6 +982,8 @@ const ES = {
   "axis.md5Mismatch": "Corrupto (MD5 no coincide)",
   "axis.md5Absent": "No incrustado (sin MD5)",
   "axis.md5Unverifiable": "No verificable en esta profundidad",
+  "axis.md5NotSupported": "No soportado por el contenedor",
+  "insp.container": "Contenedor",
   "axis.baseCaveat": "Un MD5 válido demuestra integridad del flujo, nunca procedencia lossless; no detectar artefactos no constituye prueba absoluta frente a todo máster lossy transparente.",
   "axis.contrastCaveat": "La integridad del flujo está intacta (MD5 verificado), es decir, el contenedor FLAC no está corrupto, pero el análisis de origen detectó evidencia lossy o de reescalado en su interior.",
 
@@ -1149,6 +1153,7 @@ const MD5_KEYS = {
   mismatch: "axis.md5Mismatch",
   absent: "axis.md5Absent",
   unverifiable: "axis.md5Unverifiable",
+  not_supported: "axis.md5NotSupported",
 };
 
 export function translateMd5Status(lang, md5Status) {
@@ -1368,6 +1373,8 @@ const EXACT_CORE_ES = {
     "Análisis cancelado",
   "STREAMINFO MD5 verified (match)":
     "STREAMINFO MD5 verificado (coincide)",
+  "32-bit float PCM container: integer bit-depth padding check skipped":
+    "Contenedor PCM flotante de 32 bits: comprobación de relleno entero omitida",
   "Analogue high-res roll-off with a continuous ultrasonic floor":
     "Caída Hi-Res analógica con piso ultrasónico continuo",
   "Genuine analogue/archival high-frequency roll-off":
@@ -1740,6 +1747,14 @@ const CORE_REGEX_ES = [
   [
     /^Multi-family corroboration \((\d+) families: (.+)\)$/,
     (_, n, list) => `Corroboración multifamilia (${n} familias: ${list})`,
+  ],
+  [
+    /^Not supported by container \(([^)]+)\)$/,
+    (_, fmt) => `No soportado por el contenedor (${fmt})`,
+  ],
+  [
+    /^Could not decode the audio: truncated (WAV|AIFF) stream: (.+); file ended before completing declared audio frames$/,
+    (_, fmt, detail) => `No se pudo decodificar el audio: flujo ${fmt} truncado (${detail}); el archivo terminó antes de completar las tramas de audio declaradas`,
   ],
 ];
 

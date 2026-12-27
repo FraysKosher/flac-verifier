@@ -14,14 +14,16 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use flac_verifier_core::audio_io::{
+    detect_format_reader, is_supported_audio_path, read_audio_header_bundle_reader,
+};
 use flac_verifier_core::batch::{
     collect_flac_files, run_batch_two_phase_with_options, BatchOptions, MAX_WORKERS,
 };
 use flac_verifier_core::bits::round_half_even;
 use flac_verifier_core::cache::{cache_path, read_cache, write_cache};
 use flac_verifier_core::flac_io::{
-    hex_lower, normalize_path_fs, read_flac_header_bundle_reader, retry_io, verify_signature_reader,
-    FlacHeaderMetadataBundle,
+    hex_lower, normalize_path_fs, retry_io, FlacHeaderMetadataBundle,
 };
 use flac_verifier_core::report_pdf::{
     generate_pdf_report_cancellable_with_options, PathPrivacyOptions, PdfReportOutcome,
@@ -34,7 +36,7 @@ use flac_verifier_core::verdict::apply_album_coherence;
 use flac_verifier_core::{analyze_file_full_with_options, FileAnalysisOptions};
 use serde_json::{json, Value};
 use std::fs::{self, File};
-use std::io::{BufReader, Seek, SeekFrom};
+use std::io::BufReader;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 
@@ -903,15 +905,21 @@ impl ScanManager {
             return Err("Selected path does not exist".to_string());
         }
         let album_targets: Vec<String> = if Path::new(&norm_target).is_file() {
-            if !norm_target.to_ascii_lowercase().ends_with(".flac") {
-                return Err("Selected file is not a .flac audio file".to_string());
+            if !is_supported_audio_path(Path::new(&norm_target)) {
+                return Err(
+                    "Selected file is not a supported lossless audio file (.flac, .wav, .aif, .aiff)"
+                        .to_string(),
+                );
             }
             vec![norm_target.clone()]
         } else {
             let discovered = discover_albums(&norm_target);
             let dirs: Vec<String> = discovered.into_iter().map(|d| d.folder_path).collect();
             if dirs.is_empty() {
-                return Err("No .flac files found in selected folder".to_string());
+                return Err(
+                    "No supported audio files found in selected folder (.flac, .wav, .aif, .aiff)"
+                        .to_string(),
+                );
             }
             dirs
         };
@@ -1677,9 +1685,10 @@ fn process_library_track_job(
             let norm = normalize_path_fs(&job.path);
             if let Ok(file) = retry_io(|| File::open(&norm)) {
                 let mut reader = BufReader::with_capacity(64 * 1024, file);
-                if verify_signature_reader(&mut reader) && reader.seek(SeekFrom::Start(0)).is_ok() {
-                    if let Ok(bundle) = read_flac_header_bundle_reader(&mut reader, true) {
-                        let has_md5 = bundle.header.md5_bytes.iter().any(|&b| b != 0);
+                if matches!(detect_format_reader(&mut reader), Ok(Some(_))) {
+                    if let Ok(bundle) = read_audio_header_bundle_reader(&mut reader, true) {
+                        let has_md5 = bundle.header.md5_supported
+                            && bundle.header.md5_bytes.iter().any(|&b| b != 0);
                         let md5_hex = has_md5.then(|| hex_lower(&bundle.header.md5_bytes));
                         if let Some(mut val) = read_cache(
                             &job.path,

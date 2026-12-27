@@ -452,7 +452,18 @@ test('web/display.js returns English on 1-arg calls and natural Spanish forensic
   assert.equal(integrityAxisLabel(genuine, 'es'), 'Verificado (MD5 coincide)');
   assert.equal(integrityAxisLabel({ md5: { estado: 'mismatch' } }, 'es'), 'Corrupto (MD5 no coincide)');
   assert.equal(integrityAxisLabel({ md5: { estado: 'absent' } }, 'es'), 'No incrustado (sin MD5)');
+  assert.equal(integrityAxisLabel({ md5: { estado: 'not_supported' } }, 'es'), 'No soportado por el contenedor');
   assert.equal(integrityAxisLabel({ md5: { estado: 'unverifiable' } }, 'es'), 'No verificable en esta profundidad');
+  assert.equal(md5Detail({ md5: { estado: 'not_supported' } }, 'en'), 'not supported');
+  assert.equal(md5Detail({ md5: { estado: 'not_supported' } }, 'es'), 'no soportado');
+  assert.equal(
+    translateCoreMessage('es', '32-bit float PCM container: integer bit-depth padding check skipped'),
+    'Contenedor PCM flotante de 32 bits: comprobación de relleno entero omitida',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'Not supported by container (WAV)'),
+    'No soportado por el contenedor (WAV)',
+  );
 
   assert.equal(originAxisLabel(genuine, 'es'), 'Sin evidencia lossy detectada');
   assert.equal(originAxisLabel(upscale, 'es'), 'Evidencia lossy o de reescalado detectada');

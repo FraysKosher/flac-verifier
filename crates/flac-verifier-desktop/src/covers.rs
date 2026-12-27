@@ -18,9 +18,10 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use flac_verifier_core::audio_io::{is_supported_audio_filename, read_audio_pictures};
 use flac_verifier_core::batch::natural_sort_key;
 use flac_verifier_core::cache::sha256_bytes;
-use flac_verifier_core::flac_io::{hex_lower, read_flac_pictures, FlacPicture};
+use flac_verifier_core::flac_io::{hex_lower, FlacPicture};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ColorType, ImageReader, Rgb, RgbImage};
@@ -285,7 +286,7 @@ pub fn extract_album_cover_with_preloaded(
             .flatten()
             .filter_map(|e| {
                 let n = e.file_name().to_string_lossy().into_owned();
-                if n.to_ascii_lowercase().ends_with(".flac") {
+                if is_supported_audio_filename(&n) {
                     Some(n)
                 } else {
                     None
@@ -318,7 +319,7 @@ pub fn extract_album_cover_with_preloaded(
                 }
                 // Preloaded first picture failed to decode (corrupt image); fall back
                 // to full picture scan in case another picture block in this file is valid.
-                for fallback_pic in read_flac_pictures(flac_path, MAX_IMAGE_BYTES) {
+                for fallback_pic in read_audio_pictures(flac_path, MAX_IMAGE_BYTES) {
                     let d = cover_hash_for_bytes(&fallback_pic.data);
                     if !seen_digests.insert(d) {
                         continue;
@@ -332,7 +333,7 @@ pub fn extract_album_cover_with_preloaded(
                 // Header bundle already checked this file and found no valid embedded picture.
             }
             PreloadedCover::NotCaptured => {
-                for pic in read_flac_pictures(flac_path, MAX_IMAGE_BYTES) {
+                for pic in read_audio_pictures(flac_path, MAX_IMAGE_BYTES) {
                     let digest = cover_hash_for_bytes(&pic.data);
                     if !seen_digests.insert(digest) {
                         continue;

@@ -10,6 +10,12 @@ const IGNORED_SCAN_DIRS = new Set([
   "#recycle",
 ]);
 
+const SUPPORTED_AUDIO_RE = /\.(flac|wav|aiff?)$/i;
+
+export function isSupportedAudioName(name) {
+  return SUPPORTED_AUDIO_RE.test(String(name || ""));
+}
+
 export function isSkippedFolder(name) {
   const lower = name.toLowerCase();
   return lower.startsWith(".") || lower.startsWith("$") || IGNORED_SCAN_DIRS.has(lower);
@@ -22,7 +28,7 @@ export function buildAlbums(entries, dropName) {
   const albums = new Map();
   for (const { file, relPath } of entries) {
     const parts = relPath.split("/").filter(Boolean);
-    if (!parts.length || !parts[parts.length - 1].toLowerCase().endsWith(".flac")) {
+    if (!parts.length || !isSupportedAudioName(parts[parts.length - 1])) {
       continue;
     }
     const dirs = parts.slice(0, -1);
@@ -60,7 +66,7 @@ export async function entriesFromDrop(dataTransferItems) {
 async function walkEntry(node, parent, out) {
   const relPath = parent ? `${parent}/${node.name}` : node.name;
   if (node.isFile) {
-    if (!node.name.toLowerCase().endsWith(".flac")) return;
+    if (!isSupportedAudioName(node.name)) return;
     const file = await new Promise((resolve, reject) => node.file(resolve, reject));
     out.push({ file, relPath });
     return;

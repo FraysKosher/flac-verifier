@@ -101,6 +101,7 @@ const EN = {
   'axis.md5Mismatch': 'Corrupt (MD5 mismatch)',
   'axis.md5Absent': 'Not embedded (no MD5)',
   'axis.md5Unverifiable': 'Not verifiable at bit depth',
+  'axis.md5NotSupported': 'Not supported by container',
   'axis.baseCaveat': 'A valid MD5 proves stream integrity rather than lossless provenance; no detected artifacts does not constitute absolute proof against every transparent lossy master.',
   'axis.contrastCaveat': 'Stream integrity is intact (MD5 verified), meaning the FLAC container is uncorrupted, while origin analysis detected lossy or upscaled evidence inside.',
 
@@ -110,6 +111,7 @@ const EN = {
   'inspector.rate': 'Rate',
   'inspector.channels': 'Channels',
   'inspector.dr': 'DR',
+  'inspector.container': 'Container',
   'inspector.spectrogramAria': 'Spectrogram',
   'inspector.dbTo': 'to',
   'inspector.noSpectrogram': 'No spectrogram',
@@ -153,6 +155,7 @@ const EN = {
   'telemetry.md5Mismatch': 'mismatch',
   'telemetry.md5Absent': 'absent',
   'telemetry.md5Unverifiable': 'unverifiable',
+  'telemetry.md5NotSupported': 'not supported',
   'telemetry.coherenceRescued': 'Verified by album coherence',
   'telemetry.coherenceHires': 'Flagged by Hi-Res album quorum',
   'telemetry.coherenceLossy': 'Flagged by lossy album quorum',
@@ -194,7 +197,7 @@ const EN = {
   'toast.copiedAndOpenedGithub': 'Diagnostic JSON copied and GitHub Issue Form opened',
   'toast.diagExportFailed': 'Diagnostic export failed: {msg}',
 
-  'error.noFlacFiles': 'No FLAC files found. Choose a folder or .flac files.',
+  'error.noFlacFiles': 'No supported audio files found. Choose a folder or .flac, .wav, .aif, or .aiff files.',
   'error.demoLoadFailed': 'Could not load the demo tracks ({msg}). If you are offline, choose your own local FLAC files.',
   'error.dropReadFailed': 'Could not read the dropped items: {msg}. Try Choose folder.',
   'error.simdUnsupported': 'Your browser does not support WebAssembly SIMD128, which is required by FLAC Verifier Web (v4.3.0 · Engine 18.0). Update to a modern Chrome, Edge, Firefox, or Safari release, or download the native Desktop app from GitHub Releases.',
@@ -294,6 +297,7 @@ const ES = {
   'axis.md5Mismatch': 'Corrupto (MD5 no coincide)',
   'axis.md5Absent': 'No incrustado (sin MD5)',
   'axis.md5Unverifiable': 'No verificable en esta profundidad',
+  'axis.md5NotSupported': 'No soportado por el contenedor',
   'axis.baseCaveat': 'Un MD5 válido demuestra integridad del flujo, nunca procedencia lossless; no detectar artefactos no constituye prueba absoluta frente a todo máster lossy transparente.',
   'axis.contrastCaveat': 'La integridad del flujo está intacta (MD5 verificado), es decir, el contenedor FLAC no está corrupto, pero el análisis de origen detectó evidencia lossy o de reescalado en su interior.',
 
@@ -303,6 +307,7 @@ const ES = {
   'inspector.rate': 'Muestreo',
   'inspector.channels': 'Canales',
   'inspector.dr': 'DR',
+  'inspector.container': 'Contenedor',
   'inspector.spectrogramAria': 'Espectrograma',
   'inspector.dbTo': 'a',
   'inspector.noSpectrogram': 'Sin espectrograma',
@@ -346,6 +351,7 @@ const ES = {
   'telemetry.md5Mismatch': 'no coincide',
   'telemetry.md5Absent': 'ausente',
   'telemetry.md5Unverifiable': 'no verificable',
+  'telemetry.md5NotSupported': 'no soportado',
   'telemetry.coherenceRescued': 'Verificado por coherencia de álbum',
   'telemetry.coherenceHires': 'Marcado por quórum Hi-Res de álbum',
   'telemetry.coherenceLossy': 'Marcado por quórum lossy de álbum',
@@ -387,7 +393,7 @@ const ES = {
   'toast.copiedAndOpenedGithub': 'JSON diagnóstico copiado y formulario de GitHub abierto',
   'toast.diagExportFailed': 'Error al exportar el diagnóstico: {msg}',
 
-  'error.noFlacFiles': 'No se encontraron archivos FLAC. Elige una carpeta o archivos .flac.',
+  'error.noFlacFiles': 'No se encontraron archivos de audio compatibles. Elige una carpeta o archivos .flac, .wav, .aif o .aiff.',
   'error.demoLoadFailed': 'No se pudieron cargar las pistas de demostración ({msg}). Si estás sin conexión, elige tus propios archivos FLAC locales.',
   'error.dropReadFailed': 'No se pudieron leer los elementos soltados: {msg}. Prueba con Elegir carpeta.',
   'error.simdUnsupported': 'Tu navegador no admite WebAssembly SIMD128, necesario para FLAC Verifier Web (v4.3.0 · Engine 18.0). Actualiza a una versión moderna de Chrome, Edge, Firefox o Safari, o descarga la app Desktop nativa desde GitHub Releases.',
@@ -525,6 +531,7 @@ const MD5_SHORT_KEYS = {
   mismatch: 'telemetry.md5Mismatch',
   absent: 'telemetry.md5Absent',
   unverifiable: 'telemetry.md5Unverifiable',
+  not_supported: 'telemetry.md5NotSupported',
 };
 
 export function translateMd5Short(lang, estado) {
@@ -537,6 +544,7 @@ const INTEGRITY_AXIS_KEYS = {
   mismatch: 'axis.md5Mismatch',
   absent: 'axis.md5Absent',
   unverifiable: 'axis.md5Unverifiable',
+  not_supported: 'axis.md5NotSupported',
 };
 
 export function translateIntegrityAxis(lang, estado) {
@@ -618,6 +626,8 @@ const EXACT_CORE_ES = {
     'Análisis cancelado',
   'STREAMINFO MD5 verified (match)':
     'STREAMINFO MD5 verificado (coincide)',
+  '32-bit float PCM container: integer bit-depth padding check skipped':
+    'Contenedor PCM flotante de 32 bits: comprobación de relleno entero omitida',
   'Analogue high-res roll-off with a continuous ultrasonic floor':
     'Caída Hi-Res analógica con piso ultrasónico continuo',
   'Genuine analogue/archival high-frequency roll-off':
@@ -990,6 +1000,14 @@ const CORE_REGEX_ES = [
   [
     /^Multi-family corroboration \((\d+) families: (.+)\)$/,
     (_, n, list) => `Corroboración multifamilia (${n} familias: ${list})`,
+  ],
+  [
+    /^Not supported by container \(([^)]+)\)$/,
+    (_, fmt) => `No soportado por el contenedor (${fmt})`,
+  ],
+  [
+    /^Could not decode the audio: truncated (WAV|AIFF) stream: (.+); file ended before completing declared audio frames$/,
+    (_, fmt, detail) => `No se pudo decodificar el audio: flujo ${fmt} truncado (${detail}); el archivo terminó antes de completar las tramas de audio declaradas`,
   ],
 ];
 

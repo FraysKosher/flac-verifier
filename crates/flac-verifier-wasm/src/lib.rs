@@ -8,7 +8,7 @@
 //! - `fv_alloc` / `fv_dealloc`
 //! - `fv_ensure_input_buf` / `fv_input_buf_release` / `fv_input_buf_cap`
 //! - `fv_result_ptr` / `fv_result_len` / `fv_result_clear`
-//! - `fv_analyze_flac`           -> full Engine 17.6 forensic JSON (16/24/32-bit RFC 9639)
+//! - `fv_analyze_flac`           -> full Engine 18.0 forensic JSON (FLAC 8/16/24/32-bit, WAV/RF64, AIFF/AIFC)
 //! - `fv_analyze_and_spectrogram`-> single-pass forensic JSON + `[height, width]` u8 dBFS grid
 //! - `fv_apply_album_coherence`  -> album-level coherence over a JSON array of tracks
 //! - `fv_spectrogram_grid`       -> compact binary header (32 B) + `[height, width]` u8 dBFS grid

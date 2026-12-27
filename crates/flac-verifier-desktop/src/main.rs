@@ -613,7 +613,10 @@ async fn fv_pick_folder(app: AppHandle, directory: Option<String>) -> Value {
 async fn fv_pick_flac_file(app: AppHandle, directory: Option<String>) -> Value {
     let dir_s = directory.unwrap_or_default();
     let picked = tauri::async_runtime::spawn_blocking(move || {
-        let mut builder = app.dialog().file().add_filter("FLAC audio", &["flac"]);
+        let mut builder = app
+            .dialog()
+            .file()
+            .add_filter("Lossless audio (FLAC, WAV, AIFF)", &["flac", "wav", "aif", "aiff"]);
         if !dir_s.trim().is_empty() && Path::new(&dir_s).is_dir() {
             builder = builder.set_directory(&dir_s);
         }

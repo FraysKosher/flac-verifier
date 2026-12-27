@@ -682,6 +682,16 @@ test('R3 i18n dictionary parity, zero U+2014 in new UI/test files, Settings sele
   assert.equal(translateVerdict('es', 'PROBABLE UPSCALE'), 'PROBABLE REESCALADO');
   assert.equal(translateVerdict('es', 'GENUINE LOSSLESS', true, true), 'Revisado');
   assert.equal(translateMd5Status('es', 'match'), 'Verificado (MD5 coincide)');
+  assert.equal(translateMd5Status('en', 'not_supported'), 'Not supported by container');
+  assert.equal(translateMd5Status('es', 'not_supported'), 'No soportado por el contenedor');
+  assert.equal(
+    translateCoreEvidence('es', '32-bit float PCM container: integer bit-depth padding check skipped'),
+    'Contenedor PCM flotante de 32 bits: comprobación de relleno entero omitida',
+  );
+  assert.equal(
+    translateCoreEvidence('es', 'Not supported by container (AIFF)'),
+    'No soportado por el contenedor (AIFF)',
+  );
   assert.equal(translateAxis('es', 'origin', 'PROBABLE UPSCALE'), 'Evidencia lossy o de reescalado detectada');
   assert.equal(translatePrimaryFinding('es', '20 kHz shelf'), 'Escalón en 20 kHz');
   assert.equal(

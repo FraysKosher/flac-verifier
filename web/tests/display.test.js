@@ -18,6 +18,8 @@ import {
   integrityAxisLabel,
   originAxisLabel,
   integrityOriginCaveat,
+  fmtDepthMeta,
+  containerLabel,
 } from '../display.js';
 
 test('PROBABLY LOSSLESS renders with ok tone and is not confused with warnings', () => {
@@ -94,8 +96,14 @@ test('two-axis Stream Integrity (MD5) and Origin Analysis helpers preserve label
   assert.equal(integrityAxisLabel({ md5: { estado: 'match' } }), 'Verified (MD5 match)');
   assert.equal(integrityAxisLabel({ md5: { estado: 'mismatch' } }), 'Corrupt (MD5 mismatch)');
   assert.equal(integrityAxisLabel({ md5: { estado: 'absent' } }), 'Not embedded (no MD5)');
+  assert.equal(integrityAxisLabel({ md5: { estado: 'not_supported' } }), 'Not supported by container');
   assert.equal(integrityAxisLabel({ md5: { estado: 'unverifiable' } }), 'Not verifiable at bit depth');
   assert.equal(integrityAxisLabel({}), '-');
+  assert.equal(containerLabel({ meta: { format: 'WAV' } }), 'WAV');
+  assert.equal(containerLabel({ meta: { format: 'AIFF' } }), 'AIFF');
+  assert.equal(containerLabel({ meta: {} }), 'FLAC');
+  assert.equal(fmtDepthMeta({ bits_per_sample: 32, is_float_pcm: true }), '32 bit float');
+  assert.equal(fmtDepthMeta({ bits_per_sample: 32, is_float_pcm: true }, 'es'), '32 bits float');
 
   assert.equal(originAxisLabel({ veredicto: 'GENUINE LOSSLESS' }), 'No lossy evidence detected');
   assert.equal(originAxisLabel({ veredicto: 'PROBABLY LOSSLESS' }), 'No lossy evidence detected');

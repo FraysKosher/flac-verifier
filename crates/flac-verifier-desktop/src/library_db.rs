@@ -16,7 +16,7 @@ use std::time::UNIX_EPOCH;
 
 use flac_verifier_core::bits::round_half_even;
 use flac_verifier_core::flac_io::{
-    normalize_album_tag, read_flac_vorbis_tags, FlacHeaderMetadataBundle, FlacVorbisTags,
+    normalize_album_tag, FlacHeaderMetadataBundle, FlacVorbisTags,
 };
 use flac_verifier_core::report_pdf::{format_export_path, PathPrivacyOptions};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, Row};
@@ -3092,7 +3092,7 @@ pub fn read_flac_tags(file_path: &str) -> TrackDisplayTags {
     let folder_norm = parent_dir_of(file_path);
     let info = fallback_tags_from_path(file_path, &folder_norm);
     let fname = basename_of(file_path);
-    let Some(tags) = read_flac_vorbis_tags(Path::new(file_path)) else {
+    let Some(tags) = flac_verifier_core::audio_io::read_audio_tags(Path::new(file_path)) else {
         return info;
     };
     apply_vorbis_tags(info, &tags, &fname)
@@ -4016,6 +4016,7 @@ mod tests {
                 vendor: None,
                 album_tag: Some("Single Open Suite".into()),
                 audio_data_offset: 42,
+                ..Default::default()
             },
             tags: vorbis,
             first_picture: None,

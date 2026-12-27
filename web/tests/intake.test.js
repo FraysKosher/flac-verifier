@@ -66,3 +66,27 @@ test("loose files form one album named after the drop", () => {
   assert.equal(albums[0].label, "Dropped files");
   assert.equal(albums[0].tracks[0].vpath, "/albums/Dropped files/1.flac");
 });
+
+test("accepts .flac, .wav, .aif, and .aiff case-insensitively while skipping non-audio files", () => {
+  const albums = buildAlbums(
+    [
+      entry("Artist/Mixed/01.flac"),
+      entry("Artist/Mixed/02.WAV"),
+      entry("Artist/Mixed/03.aif"),
+      entry("Artist/Mixed/04.AIFF"),
+      entry("Artist/Mixed/cover.png"),
+      entry("Artist/Mixed/notes.mp3"),
+    ],
+    "Dropped files",
+  );
+  assert.equal(albums.length, 1);
+  assert.deepEqual(
+    albums[0].tracks.map((t) => t.relPath),
+    [
+      "Artist/Mixed/01.flac",
+      "Artist/Mixed/02.WAV",
+      "Artist/Mixed/03.aif",
+      "Artist/Mixed/04.AIFF",
+    ],
+  );
+});

@@ -220,6 +220,125 @@ test('WASM analyzes 16-bit, 24-bit/96kHz, and 32-bit RFC 9639 FLACs plus coheren
   assert.equal(bad.spec, null);
 });
 
+function makeSyntheticWav16FromFlacSeed({ sampleRate = 44100, channels = 2, numFrames = 44100 } = {}) {
+  const amp = 12000;
+  let seed = 0x12345678;
+  const nextSample = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const u = (seed / 0x100000000) * 2 - 1;
+    return Math.trunc(u * amp);
+  };
+  const blockSize = 1024;
+  const chArrays = Array.from({ length: channels }, () => new Int16Array(numFrames));
+  for (let off = 0; off < numFrames; off += blockSize) {
+    const n = Math.min(blockSize, numFrames - off);
+    for (let c = 0; c < channels; c++) {
+      for (let i = 0; i < n; i++) {
+        chArrays[c][off + i] = nextSample();
+      }
+    }
+  }
+  const dataBytes = numFrames * channels * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * channels * 2, 28);
+  buf.writeUInt16LE(channels * 2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataBytes, 40);
+  let p = 44;
+  for (let i = 0; i < numFrames; i++) {
+    for (let c = 0; c < channels; c++) {
+      buf.writeInt16LE(chArrays[c][i], p);
+      p += 2;
+    }
+  }
+  return new Uint8Array(buf);
+}
+
+function makeSyntheticAiff16FromFlacSeed({ sampleRate = 44100, channels = 2, numFrames = 44100 } = {}) {
+  const amp = 12000;
+  let seed = 0x12345678;
+  const nextSample = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const u = (seed / 0x100000000) * 2 - 1;
+    return Math.trunc(u * amp);
+  };
+  const blockSize = 1024;
+  const chArrays = Array.from({ length: channels }, () => new Int16Array(numFrames));
+  for (let off = 0; off < numFrames; off += blockSize) {
+    const n = Math.min(blockSize, numFrames - off);
+    for (let c = 0; c < channels; c++) {
+      for (let i = 0; i < n; i++) {
+        chArrays[c][off + i] = nextSample();
+      }
+    }
+  }
+  const pcmBytes = numFrames * channels * 2;
+  const ssndSize = 8 + pcmBytes;
+  const formSize = 4 + (8 + 18) + (8 + ssndSize);
+  const buf = Buffer.alloc(8 + formSize);
+  buf.write('FORM', 0, 'ascii');
+  buf.writeUInt32BE(formSize, 4);
+  buf.write('AIFF', 8, 'ascii');
+  buf.write('COMM', 12, 'ascii');
+  buf.writeUInt32BE(18, 16);
+  buf.writeUInt16BE(channels, 20);
+  buf.writeUInt32BE(numFrames, 22);
+  buf.writeUInt16BE(16, 26);
+  // 44100 Hz as IEEE 754 80-bit extended: 40 0E AC 44 00 00 00 00 00 00
+  const srExt = Buffer.from([0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0]);
+  srExt.copy(buf, 28);
+  buf.write('SSND', 38, 'ascii');
+  buf.writeUInt32BE(ssndSize, 42);
+  buf.writeUInt32BE(0, 46);
+  buf.writeUInt32BE(0, 50);
+  let p = 54;
+  for (let i = 0; i < numFrames; i++) {
+    for (let c = 0; c < channels; c++) {
+      buf.writeInt16BE(chArrays[c][i], p);
+      p += 2;
+    }
+  }
+  return new Uint8Array(buf);
+}
+
+test('WASM analyzes WAV and AIFF with bit-exact FLAC parity and md5.estado = not_supported', async () => {
+  const engine = await loadFlacVerifierWasm(fs.readFileSync(wasmPath));
+  const flacBytes = makeSyntheticFlac({ sampleRate: 44100, bitsPerSample: 16, channels: 2, numFrames: 44100 });
+  const wavBytes = makeSyntheticWav16FromFlacSeed({ sampleRate: 44100, channels: 2, numFrames: 44100 });
+  const aiffBytes = makeSyntheticAiff16FromFlacSeed({ sampleRate: 44100, channels: 2, numFrames: 44100 });
+
+  const flacOut = engine.analyzeFlacAndSpectrogram(flacBytes, 'ref.flac', { mode: 'full', width: 128, height: 64 });
+  const wavOut = engine.analyzeFlacAndSpectrogram(wavBytes, 'ref.wav', { mode: 'full', width: 128, height: 64 });
+  const aiffOut = engine.analyzeFlacAndSpectrogram(aiffBytes, 'ref.aiff', { mode: 'full', width: 128, height: 64 });
+
+  for (const [label, out, expectedFmt] of [['WAV', wavOut, 'WAV'], ['AIFF', aiffOut, 'AIFF']]) {
+    assert.equal(out.result.error, undefined, `${label} must decode without error`);
+    assert.equal(out.result.meta.format, expectedFmt);
+    assert.equal(out.result.md5.estado, 'not_supported');
+    assert.equal(out.result.veredicto, flacOut.result.veredicto);
+    assert.equal(out.result.score, flacOut.result.score);
+    assert.deepEqual(out.result.esp.finding_codes, flacOut.result.esp.finding_codes);
+    assert.deepEqual(out.result.dr, flacOut.result.dr);
+    assert.deepEqual(out.result.bdi, flacOut.result.bdi);
+    assert.ok(out.spec !== null);
+    let maxPixelDiff = 0;
+    for (let i = 0; i < flacOut.spec.gridBytes.length; i++) {
+      const d = Math.abs(out.spec.gridBytes[i] - flacOut.spec.gridBytes[i]);
+      if (d > maxPixelDiff) maxPixelDiff = d;
+    }
+    assert.equal(maxPixelDiff, 0, `${label} spectrogram must match FLAC bit-for-bit`);
+  }
+});
+
 test('WASM evaluates CC0 demo comparison samples cleanly (GENUINE LOSSLESS vs PROBABLE UPSCALE)', async () => {
   const engine = await loadFlacVerifierWasm(fs.readFileSync(wasmPath));
   const samplesDir = path.join(here, '..', 'samples');

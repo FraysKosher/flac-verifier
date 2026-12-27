@@ -48,6 +48,7 @@ export const MD5_LABELS = {
   mismatch: 'mismatch',
   absent: 'absent',
   unverifiable: 'unverifiable',
+  not_supported: 'not supported',
 };
 
 export const INTEGRITY_AXIS_LABELS = {
@@ -55,6 +56,7 @@ export const INTEGRITY_AXIS_LABELS = {
   mismatch: 'Corrupt (MD5 mismatch)',
   absent: 'Not embedded (no MD5)',
   unverifiable: 'Not verifiable at bit depth',
+  not_supported: 'Not supported by container',
 };
 
 export const LSBS = ['active', 'partial', 'empty', 'indeterminate'];
@@ -120,6 +122,19 @@ export function matchesFilter(e, mode) {
 export const fmtDepth = (b, lang = 'en') => (
   typeof b === 'number' && b ? `${b} ${t(lang, 'telemetry.bitUnit')}` : DASH
 );
+export const fmtDepthMeta = (meta, lang = 'en') => {
+  if (!meta || typeof meta.bits_per_sample !== 'number' || !meta.bits_per_sample) return DASH;
+  const base = fmtDepth(meta.bits_per_sample, lang);
+  return meta.is_float_pcm ? `${base} float` : base;
+};
+export const containerLabel = (e) => {
+  const explicit = String(e?.meta?.format || '').trim().toUpperCase();
+  if (explicit) return explicit;
+  const name = String(e?.archivo || e?.ruta || '').toLowerCase();
+  if (name.endsWith('.wav')) return 'WAV';
+  if (name.endsWith('.aiff') || name.endsWith('.aif')) return 'AIFF';
+  return 'FLAC';
+};
 export const fmtRate = (r, _lang = 'en') => (typeof r !== 'number' || r <= 0 ? DASH
   : r % 1000 === 0 ? `${r / 1000} kHz` : `${(r / 1000).toFixed(1)} kHz`);
 

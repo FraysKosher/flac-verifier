@@ -774,10 +774,10 @@ fn run_cli(args: &[String]) -> ExitCode {
             "flac-verifier-rs ({RUST_PORT_PHASE})\n\
              Usage:\n  \
                flac-verifier-rs --path <file_or_dir> [--mode full|center|seconds] [--seconds N] [--workers N] [--no-cache] [--png] [--pdf] [--include-drive-path] [--hide-folder-names] [--output-dir <dir>]\n  \
-               flac-verifier-rs --analyze [--mode full|center|seconds] [--seconds N] [--workers N] <path1.flac> ...\n  \
-               flac-verifier-rs --batch [--mode full|center|seconds] [--seconds N] [--workers N] <path1.flac> ...\n  \
-               flac-verifier-rs --phase1 <path1.flac> ...\n  \
-               flac-verifier-rs --phase3a [--mode full|center|seconds] [--seconds N] <path1.flac> ...\n  \
+               flac-verifier-rs --analyze [--mode full|center|seconds] [--seconds N] [--workers N] <path1.flac|.wav|.aiff> ...\n  \
+               flac-verifier-rs --batch [--mode full|center|seconds] [--seconds N] [--workers N] <path1.flac|.wav|.aiff> ...\n  \
+               flac-verifier-rs --phase1 <path1.flac|.wav|.aiff> ...\n  \
+               flac-verifier-rs --phase3a [--mode full|center|seconds] [--seconds N] <path1.flac|.wav|.aiff> ...\n  \
                flac-verifier-rs --phase2-score < tracks.ndjson\n  \
                flac-verifier-rs --phase2-coherence < batch.json\n  \
                flac-verifier-rs --version"
