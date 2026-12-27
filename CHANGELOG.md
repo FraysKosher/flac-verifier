@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.3.2] - 2026-12-27
+
+### Fixed
+
+- **Linux WebKitGTK 2.42+ Black-Window Rendering on Startup (`crates/flac-verifier-desktop/src/main.rs`, `src/lib.rs`, thanks to `u/PvXig`):**
+  - Defaulted `WEBKIT_DISABLE_DMABUF_RENDERER=1` at the very start of `main()` on Linux (before GTK/WebKitGTK initializes or any threads are spawned) to prevent blank/black windows on affected Linux GPU drivers and compositors (reported on Debian 13).
+  - Preserved any explicit non-empty user override (`WEBKIT_DISABLE_DMABUF_RENDERER=0`, `1`, or custom values), logged the startup decision when debug logging is enabled, updated the stale doc-comment (`Engine 17.6` -> `Engine 18.0`), and added cross-platform unit test coverage (`linux_webkit_dmabuf_default_respects_user_overrides`).
+- **Verification & Engine Freeze (`ENGINE_VERSION = "18.0"`, `SCHEMA_VERSION = 3` unchanged):**
+  - Zero-byte diff across `crates/flac-verifier-core/`, `crates/flac-verifier-cli/`, `crates/flac-verifier-wasm/`, and `web/flac_verifier_wasm.wasm`.
+  - Expanded test coverage to **239 native Rust tests** on Windows (`238` on Unix) and **56 passing Web Node/WASM tests** (`50` core/WASM/scheduler/UI/i18n + `6` bilingual SEO/guide checks, plus `1` optional skipped corpus parity test).
+
 ## [4.3.1] - 2026-12-21
 
 ### Added
