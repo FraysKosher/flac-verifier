@@ -1875,7 +1875,7 @@ pub fn deserves_album_coherence(result: &Map<String, Value>) -> bool {
         return false;
     }
     let md5_state = get_obj(result, "md5").and_then(|m| get_str(m, "estado"));
-    if !matches!(md5_state, Some("match" | "absent")) {
+    if !matches!(md5_state, Some("match" | "absent" | "not_supported")) {
         return false;
     }
     if get_bool(spectrum, "corte_artificial")
@@ -2158,7 +2158,7 @@ fn is_clean_album_support_track(
         return false;
     }
     let md5_state = get_obj(result, "md5").and_then(|m| get_str(m, "estado"));
-    if !matches!(md5_state, Some("match" | "absent")) {
+    if !matches!(md5_state, Some("match" | "absent" | "not_supported")) {
         return false;
     }
     let empty = Map::new();
@@ -2385,7 +2385,7 @@ fn evaluate_album_quorum(valid_tracks: &[(usize, &Map<String, Value>)]) -> Quoru
             let md5_state = get_obj(r, "md5").and_then(|m| get_str(m, "estado"));
             get_str(r, "veredicto") == Some("GENUINE LOSSLESS")
                 || get_f64_or(r, "score", 0.0) >= 0.75
-                || (md5_state == Some("absent")
+                || (matches!(md5_state, Some("absent" | "not_supported"))
                     && get_f64_or(r, "score", 0.0) >= 0.70
                     && get_f64_or(esp, "techo_rel_nyquist", 0.0) >= 0.90
                     && is_str_list_empty(esp, "familias_evidencia_lossy"))
@@ -3194,8 +3194,15 @@ pub fn forensic_evidence(result: &Map<String, Value>) -> Vec<String> {
             fams.join(", ")
         ));
     }
-    if get_obj(result, "md5").and_then(|m| get_str(m, "estado")) == Some("match") {
-        evidence.push("STREAMINFO MD5 verified (match)".to_string());
+    match get_obj(result, "md5").and_then(|m| get_str(m, "estado")) {
+        Some("match") => evidence.push("STREAMINFO MD5 verified (match)".to_string()),
+        Some("not_supported") => {
+            let fmt = get_obj(result, "meta")
+                .and_then(|m| get_str(m, "format"))
+                .unwrap_or("PCM");
+            evidence.push(format!("Not supported by container ({fmt})"));
+        }
+        _ => {}
     }
     if get_bool(result, "coherencia_album") {
         let note = get_str(result, "album_coherence_note")

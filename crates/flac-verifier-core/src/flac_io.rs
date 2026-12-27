@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+use crate::audio_io::{AudioFormat, PcmStreamLayout};
 use crate::bits::{round_half_even, FRAMES_BY_BLOCK};
 use crate::model::FlacMetadata;
 
@@ -417,7 +418,7 @@ pub fn verify_signature(path: &Path) -> bool {
     .unwrap_or(false)
 }
 
-/// Parsed raw STREAMINFO and optional Vorbis vendor tag.
+/// Parsed raw STREAMINFO (or equivalent WAV/AIFF container header) and optional vendor tag.
 #[derive(Debug, Clone)]
 pub struct ParsedFlacHeader {
     pub sample_rate: u32,
@@ -427,8 +428,38 @@ pub struct ParsedFlacHeader {
     pub md5_bytes: [u8; 16],
     pub vendor: Option<String>,
     pub album_tag: Option<String>,
-    /// Byte offset in the stream where the first audio frame begins.
+    /// Byte offset in the stream where the first audio frame or PCM payload begins.
     pub audio_data_offset: u64,
+    /// Detected lossless audio container format (`Flac` by default).
+    pub format: AudioFormat,
+    /// `true` when the container stores IEEE floating-point PCM (e.g. 32-bit float WAV/AIFC).
+    pub is_float_pcm: bool,
+    /// `true` when the container supports an embedded PCM MD5 checksum (`true` for FLAC).
+    pub md5_supported: bool,
+    /// Byte length of the raw PCM payload chunk (used by WAV/AIFF streaming).
+    pub audio_data_bytes: u64,
+    /// Container-specific PCM sample layout (used by WAV/AIFF streaming).
+    pub pcm_layout: PcmStreamLayout,
+}
+
+impl Default for ParsedFlacHeader {
+    fn default() -> Self {
+        Self {
+            sample_rate: 0,
+            channels: 0,
+            bits_per_sample: 0,
+            total_samples: 0,
+            md5_bytes: [0u8; 16],
+            vendor: None,
+            album_tag: None,
+            audio_data_offset: 0,
+            format: AudioFormat::Flac,
+            is_float_pcm: false,
+            md5_supported: true,
+            audio_data_bytes: 0,
+            pcm_layout: PcmStreamLayout::Flac,
+        }
+    }
 }
 
 /// Normalizes a Vorbis `ALBUM` tag into a stable case-folded key for grouping.
@@ -450,7 +481,7 @@ impl ParsedFlacHeader {
         } else {
             0.0
         };
-        let has_md5 = self.md5_bytes.iter().any(|&b| b != 0);
+        let has_md5 = self.md5_supported && self.md5_bytes.iter().any(|&b| b != 0);
         FlacMetadata {
             valid: true,
             sample_rate: Some(self.sample_rate),
@@ -465,6 +496,12 @@ impl ParsedFlacHeader {
             },
             vendor: self.vendor.clone(),
             album_tag: self.album_tag.clone(),
+            format: if self.format == AudioFormat::Flac {
+                None
+            } else {
+                Some(self.format.as_str().to_string())
+            },
+            is_float_pcm: self.is_float_pcm.then_some(true),
             error: None,
         }
     }
@@ -620,6 +657,7 @@ pub fn parse_flac_header_reader<R: Read>(reader: &mut R) -> Result<ParsedFlacHea
         vendor,
         album_tag,
         audio_data_offset: bytes_read,
+        ..Default::default()
     })
 }
 
@@ -882,6 +920,7 @@ pub fn read_flac_header_bundle_reader<R: Read + Seek>(
             vendor,
             album_tag,
             audio_data_offset: bytes_read,
+            ..Default::default()
         },
         tags,
         first_picture: front_pic.or(fallback_pic),
@@ -2741,6 +2780,7 @@ mod tests {
             vendor: None,
             album_tag: None,
             audio_data_offset: 42,
+            ..Default::default()
         };
         let cancel = AtomicBool::new(true);
         let err = stream_flac_blocks_reader_cancellable(

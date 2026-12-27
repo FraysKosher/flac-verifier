@@ -32,6 +32,13 @@ pub struct FlacMetadata {
     /// cross-contaminating flat folders containing tracks from multiple albums.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub album_tag: Option<String>,
+    /// Container format label emitted for non-FLAC lossless containers (`"WAV"`, `"AIFF"`).
+    /// Omitted for FLAC to preserve exact Engine 18.0 JSON snapshot parity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Emitted as `Some(true)` only when the container carries IEEE floating-point PCM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_float_pcm: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -48,6 +55,8 @@ impl FlacMetadata {
             md5_hex: None,
             vendor: None,
             album_tag: None,
+            format: None,
+            is_float_pcm: None,
             error,
         }
     }
@@ -61,6 +70,8 @@ pub enum Md5Status {
     Mismatch,
     Absent,
     Unverifiable,
+    #[serde(rename = "not_supported")]
+    NotSupported,
 }
 
 #[derive(Debug, Clone, Serialize)]

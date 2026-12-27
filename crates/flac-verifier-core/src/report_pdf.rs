@@ -26,6 +26,9 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use serde_json::Value;
 
+use crate::audio_io::{
+    is_supported_audio_filename, is_supported_audio_path, strip_supported_audio_extension,
+};
 use crate::flac_io::normalize_path_fs;
 use crate::report_png::{render_spectrogram_rgb, RenderedSpectrogram};
 use crate::spectrogram::{
@@ -219,7 +222,7 @@ pub fn format_pdf_target_labels(
     privacy: PathPrivacyOptions,
 ) -> (String, String) {
     let raw = analyzed_path.to_string_lossy();
-    let is_single_file = raw.to_ascii_lowercase().ends_with(".flac");
+    let is_single_file = is_supported_audio_filename(&raw);
     let segs = non_prefix_segments(&raw);
     let basename = segs
         .last()
@@ -336,12 +339,7 @@ pub fn report_path(analyzed_path: &Path, output_dir: Option<&Path>) -> PathBuf {
             .map(|c| c.join(analyzed_path))
             .unwrap_or_else(|_| analyzed_path.to_path_buf())
     };
-    let raw_name = if abs.is_dir()
-        || !abs
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(".flac")
-    {
+    let raw_name = if abs.is_dir() || !is_supported_audio_path(&abs) {
         abs.file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "album".to_string())
@@ -1778,14 +1776,12 @@ fn build_cover_page(
     page
 }
 
-/// Strip `.flac` extension and common leading disc/track numbering prefixes
+/// Strip supported audio extensions (`.flac`, `.wav`, `.aif`, `.aiff`) and
+/// common leading disc/track numbering prefixes
 /// (`01-01 `, `1-02 - `, `01. `, `01 - `, `01_`, zero-padded `01 `) for clean
 /// display titles while preserving numeric song titles (`1989`, `7 Rings`, `24K Magic`, `2-Step`).
 fn clean_track_display_title(filename: &str) -> &str {
-    let stem = filename
-        .strip_suffix(".flac")
-        .or_else(|| filename.strip_suffix(".FLAC"))
-        .unwrap_or(filename);
+    let stem = strip_supported_audio_extension(filename);
     let trimmed = stem.trim_start();
     let d1_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
 
@@ -1919,9 +1915,23 @@ fn build_track_pages(
             Some(n) if n > 2 => "Multi-channel",
             _ => "PCM",
         };
-        format!("{} {ch_lbl}  ·  FLAC", fmt_track_format_compact(Some(m)))
+        let container = m
+            .get("format")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("FLAC");
+        let float_suffix = if m.get("is_float_pcm").and_then(|v| v.as_bool()).unwrap_or(false) {
+            " float"
+        } else {
+            ""
+        };
+        format!(
+            "{}{} {ch_lbl}  ·  {container}",
+            fmt_track_format_compact(Some(m)),
+            float_suffix
+        )
     } else {
-        "FLAC Audio Stream".to_string()
+        "Audio Stream".to_string()
     };
     let sub_disp = truncate_to_width(&track_sub, Font::Regular, 8.2, CONTENT_W - 135.0);
     page.text(MARGIN_L, y, Font::Regular, 8.2, INK_MUTED_2, &sub_disp);
@@ -2025,13 +2035,21 @@ fn build_track_pages(
     pairs.push(("SIZE", size_str));
 
     let md5_str = match md5_state {
-        Some("match") => "Verified (MD5 match)",
-        Some("mismatch") => "Corrupt (MD5 mismatch)",
-        Some("absent") => "Not embedded (no MD5)",
-        Some("unverifiable") => "Not verifiable at bit depth",
-        _ => "-",
+        Some("match") => "Verified (MD5 match)".to_string(),
+        Some("mismatch") => "Corrupt (MD5 mismatch)".to_string(),
+        Some("absent") => "Not embedded (no MD5)".to_string(),
+        Some("unverifiable") => "Not verifiable at bit depth".to_string(),
+        Some("not_supported") => {
+            let fmt = meta
+                .and_then(|m| m.get("format"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("PCM");
+            format!("Not supported by container ({fmt})")
+        }
+        _ => "-".to_string(),
     };
-    pairs.push(("STREAM INTEGRITY (MD5)", md5_str.to_string()));
+    pairs.push(("STREAM INTEGRITY (MD5)", md5_str));
 
     let verdict_raw = res.get("veredicto").and_then(|v| v.as_str()).unwrap_or("");
     let origin_evidence_str = if has_error_message(res) {
@@ -2084,6 +2102,12 @@ fn build_track_pages(
                 .unwrap_or_else(|| "?".into());
             format!("{lsbs} · {eff}/{tot} effective bits")
         }
+    } else if meta
+        .and_then(|m| m.get("is_float_pcm"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        "not applicable (32-bit float PCM)".to_string()
     } else {
         "not applicable (<= 16 bits)".to_string()
     };

@@ -7,6 +7,8 @@
 //! decoding, scoring, album coherence, and spectrogram grid generation also
 //! compile cleanly to `wasm32-unknown-unknown` over in-memory byte slices.
 
+pub mod aiff_io;
+pub mod audio_io;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod batch;
 pub mod bits;
@@ -26,30 +28,34 @@ pub mod report_png;
 pub mod spectral;
 pub mod spectrogram;
 pub mod verdict;
+pub mod wav_io;
 
 use std::io::{Cursor, Read, Seek};
 #[cfg(not(target_arch = "wasm32"))]
-use std::io::{BufReader, SeekFrom};
+use std::io::BufReader;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{json, Value};
 
+use crate::audio_io::{
+    classify_audio_io_error, detect_format_reader, parse_audio_header_reader,
+    stream_audio_planar_cancellable, AudioFormat, FLOAT_PCM_BDI_SKIPPED_NOTE,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::audio_io::read_audio_header_bundle_reader;
 use crate::bits::{
     classify_from_clip_stats, peak_abs_planar, silence_floor, AccurateRipAccumulator,
     ClippingAccumulator, DrAccumulator, ForensicBitsAccumulator, Md5Accumulator,
     StreamingBitDepthAccumulator, FRAMES_BY_BLOCK,
 };
-use crate::flac_io::{
-    classify_flac_io_error, detect_flac_wrapper_for_header, parse_flac_header_reader,
-    stream_flac_planar_cancellable, verify_signature_reader, FlacIoError, ParsedFlacHeader,
-};
+use crate::flac_io::{detect_flac_wrapper_for_header, FlacIoError, ParsedFlacHeader};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::flac_io::{read_flac_header_bundle_reader, FlacHeaderMetadataBundle};
+use crate::flac_io::FlacHeaderMetadataBundle;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::{BitDepthReport, Phase1TrackResult};
-use crate::model::{ForensicBitsReport, Md5Status};
+use crate::model::{ForensicBitsReport, Md5Report, Md5Status};
 use crate::spectral::{SpectralAccumulator, SpectralMode};
 use crate::verdict::finalize_track_verdict;
 
@@ -161,7 +167,8 @@ fn flush_planar_block_to_spectral(
     }
 }
 
-/// Runs the complete Phase 1 single-pass streaming analysis on one FLAC file.
+/// Runs the complete Phase 1 single-pass streaming analysis on one supported audio file
+/// (FLAC, WAV/RF64, or AIFF/AIFC).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
     let norm = flac_io::normalize_path_fs(path);
@@ -170,28 +177,32 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
         Err(_) => {
             return make_error(
                 path,
-                "file is not a valid FLAC (missing fLaC signature)",
+                "file is not a valid FLAC, WAV, or AIFF audio file (unrecognized signature)",
                 None,
             );
         }
     };
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    if !verify_signature_reader(&mut reader) {
-        return make_error(
-            path,
-            "file is not a valid FLAC (missing fLaC signature)",
-            None,
-        );
-    }
-    if reader.seek(SeekFrom::Start(0)).is_err() {
-        return make_error(path, "invalid FLAC metadata: seek failed", None);
-    }
+    let detected = match detect_format_reader(&mut reader) {
+        Ok(Some(fmt)) => fmt,
+        _ => {
+            return make_error(
+                path,
+                "file is not a valid FLAC, WAV, or AIFF audio file (unrecognized signature)",
+                None,
+            );
+        }
+    };
 
-    let header = match parse_flac_header_reader(&mut reader) {
+    let header = match parse_audio_header_reader(&mut reader) {
         Ok(h) => h,
         Err(msg) => {
             let meta = model::FlacMetadata::invalid(Some(msg.clone()));
-            return make_error(path, format!("invalid FLAC metadata: {msg}"), Some(meta));
+            return make_error(
+                path,
+                format!("invalid {} metadata: {msg}", detected.as_str()),
+                Some(meta),
+            );
         }
     };
     let meta = header.to_metadata();
@@ -201,12 +212,16 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
     let channels = header.channels as usize;
     let scale = 1.0 / ((1u64 << bits.saturating_sub(1)) as f64);
 
-    let mut md5_acc = Md5Accumulator::new(bits, header.md5_bytes);
+    let mut md5_acc = if header.md5_supported {
+        Some(Md5Accumulator::new(bits, header.md5_bytes))
+    } else {
+        None
+    };
     let mut ar_acc = AccurateRipAccumulator::new(bits, sr, header.channels);
     let mut clip_acc = ClippingAccumulator::new(channels, bits);
     let mut dr_acc = DrAccumulator::new(sr, channels, bits);
     let mut bdi_acc = StreamingBitDepthAccumulator::new(bits, header.total_samples);
-    let mut forensic_acc = if bits == 24 || bits == 32 {
+    let mut forensic_acc = if (bits == 24 || bits == 32) && !header.is_float_pcm {
         Some(ForensicBitsAccumulator::new(bits, sr, channels))
     } else {
         None
@@ -214,7 +229,7 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
 
     let mut peak_abs_int: u32 = 0;
 
-    let stream_res = stream_flac_planar_cancellable(
+    let stream_res = stream_audio_planar_cancellable(
         reader,
         &header,
         None,
@@ -227,11 +242,13 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
                 peak_abs_int = block_max_abs;
             }
 
-            md5_acc.update_planar(ch_slices, n_frames);
+            if let Some(ref mut m_acc) = md5_acc {
+                m_acc.update_planar(ch_slices, n_frames);
+            }
             ar_acc.update_planar(ch_slices, n_frames);
             clip_acc.update_planar(ch_slices, n_frames, block_max_abs as i64);
             dr_acc.update_planar(ch_slices, n_frames);
-            if bits > 16 {
+            if bits > 16 && !header.is_float_pcm {
                 update_bdi_planar_chunked(&mut bdi_acc, ch_slices, n_frames, offset);
             }
             if let Some(ref mut f_acc) = forensic_acc {
@@ -241,11 +258,22 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
     );
 
     if let Err(err) = stream_res {
-        return make_error(path, classify_flac_io_error(&err), Some(meta));
+        return make_error(path, classify_audio_io_error(&err, header.format), Some(meta));
     }
 
     let peak = (peak_abs_int as f64) * scale;
-    let md5 = md5_acc.finalize();
+    let md5 = match md5_acc {
+        Some(acc) => acc.finalize(),
+        None => Md5Report {
+            status: Md5Status::NotSupported,
+            calculated: None,
+            stored: None,
+            detail: Some(format!(
+                "Not supported by container ({})",
+                header.format.as_str()
+            )),
+        },
+    };
     let (clip, clip_stats) = clip_acc.finalize();
     let dr = dr_acc.finalize();
 
@@ -290,14 +318,18 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
     }
 
     let accuraterip = ar_acc.finalize();
-    let forensic = if let Some(ref mut f_acc) = forensic_acc {
-        Some(f_acc.finalize())
-    } else if bits > 16 {
-        Some(ForensicBitsReport::not_applicable())
+    let bdi = if header.is_float_pcm {
+        BitDepthReport::not_applicable()
     } else {
-        None
+        let forensic = if let Some(ref mut f_acc) = forensic_acc {
+            Some(f_acc.finalize())
+        } else if bits > 16 {
+            Some(ForensicBitsReport::not_applicable())
+        } else {
+            None
+        };
+        bdi_acc.finalize(forensic)
     };
-    let bdi = bdi_acc.finalize(forensic);
 
     Phase1TrackResult {
         filename,
@@ -330,47 +362,55 @@ fn analyze_stream_metrics<R: Read + Seek>(
     lab_telemetry: bool,
 ) -> (Value, Option<spectrogram::SpectrogramGrid>) {
     let meta = header.to_metadata();
-    let wrapper_note = match detect_flac_wrapper_for_header(&mut reader, header) {
-        Ok(w) => w.wrapper_note(),
-        Err(e) => {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    let wrapper_note = if header.format == AudioFormat::Flac {
+        match detect_flac_wrapper_for_header(&mut reader, header) {
+            Ok(w) => w.wrapper_note(),
+            Err(e) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return (
+                        json!({
+                            "archivo": filename,
+                            "ruta": path_str,
+                            "meta": meta,
+                            "cancelled": true,
+                            "error": "Analysis cancelled",
+                        }),
+                        None,
+                    );
+                }
+                let io_err = FlacIoError::Io(e);
                 return (
                     json!({
                         "archivo": filename,
                         "ruta": path_str,
                         "meta": meta,
-                        "cancelled": true,
-                        "error": "Analysis cancelled",
+                        "error": format!(
+                            "Could not decode the audio: {}",
+                            classify_audio_io_error(&io_err, header.format)
+                        ),
                     }),
                     None,
                 );
             }
-            let io_err = FlacIoError::Io(e);
-            return (
-                json!({
-                    "archivo": filename,
-                    "ruta": path_str,
-                    "meta": meta,
-                    "error": format!(
-                        "Could not decode the audio: {}",
-                        classify_flac_io_error(&io_err)
-                    ),
-                }),
-                None,
-            );
         }
+    } else {
+        None
     };
     let bits = header.bits_per_sample;
     let sr = header.sample_rate;
     let channels = header.channels as usize;
     let scale = 1.0 / ((1u64 << bits.saturating_sub(1)) as f64);
 
-    let mut md5_acc = Md5Accumulator::new(bits, header.md5_bytes);
+    let mut md5_acc = if header.md5_supported {
+        Some(Md5Accumulator::new(bits, header.md5_bytes))
+    } else {
+        None
+    };
     let mut ar_acc = AccurateRipAccumulator::new(bits, sr, header.channels);
     let mut clip_acc = ClippingAccumulator::new(channels, bits);
     let mut dr_acc = DrAccumulator::new(sr, channels, bits);
     let mut bdi_acc = StreamingBitDepthAccumulator::new(bits, header.total_samples);
-    let mut forensic_acc = if bits == 24 || bits == 32 {
+    let mut forensic_acc = if (bits == 24 || bits == 32) && !header.is_float_pcm {
         Some(ForensicBitsAccumulator::new(bits, sr, channels))
     } else {
         None
@@ -400,7 +440,7 @@ fn analyze_stream_metrics<R: Read + Seek>(
     let mut planar_offset: u64 = 0;
 
     let stream_res =
-        stream_flac_planar_cancellable(reader, header, cancel, |ch_slices, n_frames, offset| {
+        stream_audio_planar_cancellable(reader, header, cancel, |ch_slices, n_frames, offset| {
             if n_frames == 0 {
                 return;
             }
@@ -408,11 +448,13 @@ fn analyze_stream_metrics<R: Read + Seek>(
             if block_max_abs > peak_abs_int {
                 peak_abs_int = block_max_abs;
             }
-            md5_acc.update_planar(ch_slices, n_frames);
+            if let Some(ref mut m_acc) = md5_acc {
+                m_acc.update_planar(ch_slices, n_frames);
+            }
             ar_acc.update_planar(ch_slices, n_frames);
             clip_acc.update_planar(ch_slices, n_frames, block_max_abs as i64);
             dr_acc.update_planar(ch_slices, n_frames);
-            if bits > 16 {
+            if bits > 16 && !header.is_float_pcm {
                 update_bdi_planar_chunked(&mut bdi_acc, ch_slices, n_frames, offset);
             }
             if let Some(ref mut f_acc) = forensic_acc {
@@ -469,7 +511,10 @@ fn analyze_stream_metrics<R: Read + Seek>(
                 "archivo": filename,
                 "ruta": path_str,
                 "meta": meta,
-                "error": format!("Could not decode the audio: {}", classify_flac_io_error(&err)),
+                "error": format!(
+                    "Could not decode the audio: {}",
+                    classify_audio_io_error(&err, header.format)
+                ),
             }),
             None,
         );
@@ -488,7 +533,18 @@ fn analyze_stream_metrics<R: Read + Seek>(
     drop(planar_blk);
 
     let peak = (peak_abs_int as f64) * scale;
-    let md5 = md5_acc.finalize();
+    let md5 = match md5_acc {
+        Some(acc) => acc.finalize(),
+        None => Md5Report {
+            status: Md5Status::NotSupported,
+            calculated: None,
+            stored: None,
+            detail: Some(format!(
+                "Not supported by container ({})",
+                header.format.as_str()
+            )),
+        },
+    };
     if peak < silence_floor(bits) {
         return (
             json!({
@@ -518,14 +574,18 @@ fn analyze_stream_metrics<R: Read + Seek>(
         let (clip, clip_stats) = clip_acc.finalize();
         let dr = dr_acc.finalize();
         let accuraterip = ar_acc.finalize();
-        let forensic = if let Some(ref mut f_acc) = forensic_acc {
-            Some(f_acc.finalize())
-        } else if bits > 16 {
-            Some(ForensicBitsReport::not_applicable())
+        let bdi = if header.is_float_pcm {
+            model::BitDepthReport::not_applicable()
         } else {
-            None
+            let forensic = if let Some(ref mut f_acc) = forensic_acc {
+                Some(f_acc.finalize())
+            } else if bits > 16 {
+                Some(ForensicBitsReport::not_applicable())
+            } else {
+                None
+            };
+            bdi_acc.finalize(forensic)
         };
-        let bdi = bdi_acc.finalize(forensic);
         let grid = grid_acc.map(|g| g.finalize());
         (clip, clip_stats, dr, accuraterip, bdi, grid)
     };
@@ -592,9 +652,16 @@ fn analyze_stream_metrics<R: Read + Seek>(
         "bdi": bdi,
         "esp": esp,
     });
+    let mut initial_notes: Vec<String> = Vec::new();
     if let Some(note) = wrapper_note {
+        initial_notes.push(note);
+    }
+    if header.is_float_pcm {
+        initial_notes.push(FLOAT_PCM_BDI_SKIPPED_NOTE.to_string());
+    }
+    if !initial_notes.is_empty() {
         if let Some(obj) = out.as_object_mut() {
-            obj.insert("notes".to_string(), json!([note]));
+            obj.insert("notes".to_string(), json!(initial_notes));
         }
     }
     (out, grid)
@@ -653,32 +720,28 @@ fn analyze_file_phase3a_impl(
             return json!({
                 "archivo": filename,
                 "ruta": path_str,
-                "error": "Not a valid FLAC signature",
+                "error": "Not a valid FLAC, WAV, or AIFF signature",
             });
         }
     };
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    if !verify_signature_reader(&mut reader) {
-        return json!({
-            "archivo": filename,
-            "ruta": path_str,
-            "error": "Not a valid FLAC signature",
-        });
-    }
-    if let Err(err) = reader.seek(SeekFrom::Start(0)) {
-        return json!({
-            "archivo": filename,
-            "ruta": path_str,
-            "error": format!("Could not read FLAC metadata: I/O error: {err}"),
-        });
-    }
-    let header = match parse_flac_header_reader(&mut reader) {
+    let detected = match detect_format_reader(&mut reader) {
+        Ok(Some(fmt)) => fmt,
+        _ => {
+            return json!({
+                "archivo": filename,
+                "ruta": path_str,
+                "error": "Not a valid FLAC, WAV, or AIFF signature",
+            });
+        }
+    };
+    let header = match parse_audio_header_reader(&mut reader) {
         Ok(h) => h,
         Err(msg) => {
             return json!({
                 "archivo": filename,
                 "ruta": path_str,
-                "error": format!("Could not read FLAC metadata: {msg}"),
+                "error": format!("Could not read {} metadata: {msg}", detected.as_str()),
             });
         }
     };
@@ -758,7 +821,7 @@ fn analyze_file_full_with_options_impl(
                 result: json!({
                     "archivo": filename,
                     "ruta": path_str,
-                    "error": "Not a valid FLAC signature",
+                    "error": "Not a valid FLAC, WAV, or AIFF signature",
                 }),
                 bundle: None,
                 spectrogram: None,
@@ -766,31 +829,23 @@ fn analyze_file_full_with_options_impl(
         }
     };
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    if !verify_signature_reader(&mut reader) {
-        return FileAnalysisOutput {
-            result: json!({
-                "archivo": filename,
-                "ruta": path_str,
-                "error": "Not a valid FLAC signature",
-            }),
-            bundle: None,
-            spectrogram: None,
-        };
-    }
-    if let Err(err) = reader.seek(SeekFrom::Start(0)) {
-        return FileAnalysisOutput {
-            result: json!({
-                "archivo": filename,
-                "ruta": path_str,
-                "error": format!("Could not read FLAC metadata: I/O error: {err}"),
-            }),
-            bundle: None,
-            spectrogram: None,
-        };
-    }
+    let detected = match detect_format_reader(&mut reader) {
+        Ok(Some(fmt)) => fmt,
+        _ => {
+            return FileAnalysisOutput {
+                result: json!({
+                    "archivo": filename,
+                    "ruta": path_str,
+                    "error": "Not a valid FLAC, WAV, or AIFF signature",
+                }),
+                bundle: None,
+                spectrogram: None,
+            };
+        }
+    };
 
     let (header, bundle) = if options.capture_header_bundle {
-        match read_flac_header_bundle_reader(&mut reader, options.capture_picture) {
+        match read_audio_header_bundle_reader(&mut reader, options.capture_picture) {
             Ok(b) => {
                 let h = b.header.clone();
                 (h, Some(b))
@@ -800,7 +855,7 @@ fn analyze_file_full_with_options_impl(
                     result: json!({
                         "archivo": filename,
                         "ruta": path_str,
-                        "error": format!("Could not read FLAC metadata: {msg}"),
+                        "error": format!("Could not read {} metadata: {msg}", detected.as_str()),
                     }),
                     bundle: None,
                     spectrogram: None,
@@ -808,14 +863,14 @@ fn analyze_file_full_with_options_impl(
             }
         }
     } else {
-        match parse_flac_header_reader(&mut reader) {
+        match parse_audio_header_reader(&mut reader) {
             Ok(h) => (h, None),
             Err(msg) => {
                 return FileAnalysisOutput {
                     result: json!({
                         "archivo": filename,
                         "ruta": path_str,
-                        "error": format!("Could not read FLAC metadata: {msg}"),
+                        "error": format!("Could not read {} metadata: {msg}", detected.as_str()),
                     }),
                     bundle: None,
                     spectrogram: None,
@@ -958,21 +1013,23 @@ fn analyze_flac_bytes_impl(
     lab_telemetry: bool,
 ) -> Value {
     let mut cursor = Cursor::new(bytes);
-    if !verify_signature_reader(&mut cursor) {
-        return json!({
-            "archivo": filename,
-            "ruta": filename,
-            "error": "Not a valid FLAC signature",
-        });
-    }
-    cursor.set_position(0);
-    let header = match parse_flac_header_reader(&mut cursor) {
+    let detected = match detect_format_reader(&mut cursor) {
+        Ok(Some(fmt)) => fmt,
+        _ => {
+            return json!({
+                "archivo": filename,
+                "ruta": filename,
+                "error": "Not a valid FLAC, WAV, or AIFF signature",
+            });
+        }
+    };
+    let header = match parse_audio_header_reader(&mut cursor) {
         Ok(h) => h,
         Err(msg) => {
             return json!({
                 "archivo": filename,
                 "ruta": filename,
-                "error": format!("Could not read FLAC metadata: {msg}"),
+                "error": format!("Could not read {} metadata: {msg}", detected.as_str()),
             });
         }
     };
@@ -1010,25 +1067,27 @@ pub fn analyze_flac_bytes_with_spectrogram(
     height: usize,
 ) -> (Value, Option<spectrogram::SpectrogramGrid>) {
     let mut cursor = Cursor::new(bytes);
-    if !verify_signature_reader(&mut cursor) {
-        return (
-            json!({
-                "archivo": filename,
-                "ruta": filename,
-                "error": "Not a valid FLAC signature",
-            }),
-            None,
-        );
-    }
-    cursor.set_position(0);
-    let header = match parse_flac_header_reader(&mut cursor) {
+    let detected = match detect_format_reader(&mut cursor) {
+        Ok(Some(fmt)) => fmt,
+        _ => {
+            return (
+                json!({
+                    "archivo": filename,
+                    "ruta": filename,
+                    "error": "Not a valid FLAC, WAV, or AIFF signature",
+                }),
+                None,
+            );
+        }
+    };
+    let header = match parse_audio_header_reader(&mut cursor) {
         Ok(h) => h,
         Err(msg) => {
             return (
                 json!({
                     "archivo": filename,
                     "ruta": filename,
-                    "error": format!("Could not read FLAC metadata: {msg}"),
+                    "error": format!("Could not read {} metadata: {msg}", detected.as_str()),
                 }),
                 None,
             );
@@ -1077,7 +1136,7 @@ pub fn analyze_flac_bytes_with_spectrogram(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::flac_io::stream_flac_blocks_reader_cancellable;
+    use crate::flac_io::{parse_flac_header_reader, stream_flac_blocks_reader_cancellable};
     use md5::{Digest, Md5};
     use std::f64::consts::PI;
 

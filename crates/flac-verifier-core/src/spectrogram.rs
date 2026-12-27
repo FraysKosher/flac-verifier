@@ -12,12 +12,12 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
+use crate::audio_io::{
+    classify_audio_io_error, detect_format_reader, parse_audio_header_reader,
+    stream_audio_planar_cancellable,
+};
 use crate::bits::{round_half_even, FRAMES_BY_BLOCK};
 use crate::fft::{cached_rfft_plan, Complex32, RealFftPlan, RealFftScratch};
-use crate::flac_io::{
-    classify_flac_io_error, parse_flac_header_reader, stream_flac_planar_cancellable,
-    verify_signature_reader,
-};
 use crate::spectral::periodic_hann_f32;
 
 pub const DEFAULT_GRID_WIDTH: usize = 720;
@@ -1422,7 +1422,7 @@ fn stream_planar_into_spectrogram_acc<R: std::io::Read + std::io::Seek>(
         }
     };
 
-    stream_flac_planar_cancellable(reader, header, cancel, |ch_slices, n_frames, _offset| {
+    stream_audio_planar_cancellable(reader, header, cancel, |ch_slices, n_frames, _offset| {
         if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
             return;
         }
@@ -1454,18 +1454,17 @@ fn stream_planar_into_spectrogram_acc<R: std::io::Read + std::io::Seek>(
     Ok(())
 }
 
-/// Computes a `[height, width]` uint8 dBFS spectrogram grid directly from FLAC bytes.
+/// Computes a `[height, width]` uint8 dBFS spectrogram grid directly from FLAC, WAV, or AIFF bytes.
 pub fn compute_spectrogram_grid_bytes(
     bytes: &[u8],
     width: usize,
     height: usize,
 ) -> Result<SpectrogramGrid, String> {
     let mut cursor = Cursor::new(bytes);
-    if !verify_signature_reader(&mut cursor) {
-        return Err("Not a valid FLAC signature".to_string());
+    if !matches!(detect_format_reader(&mut cursor), Ok(Some(_))) {
+        return Err("Not a valid FLAC, WAV, or AIFF signature".to_string());
     }
-    cursor.set_position(0);
-    let header = parse_flac_header_reader(&mut cursor)?;
+    let header = parse_audio_header_reader(&mut cursor)?;
     let mut acc = FullTrackSpectrogramAccumulator::new(
         header.sample_rate,
         header.channels as usize,
@@ -1475,7 +1474,7 @@ pub fn compute_spectrogram_grid_bytes(
         header.total_samples,
     );
     stream_planar_into_spectrogram_acc(Cursor::new(bytes), &header, None, &mut acc)
-        .map_err(|e| format!("Could not decode the audio: {}", classify_flac_io_error(&e)))?;
+        .map_err(|e| format!("Could not decode the audio: {}", classify_audio_io_error(&e, header.format)))?;
     Ok(acc.finalize())
 }
 
@@ -1506,7 +1505,7 @@ impl<R: std::io::Seek> std::io::Seek for CancelReader<'_, R> {
     }
 }
 
-/// Computes a `[height, width]` uint8 dBFS spectrogram grid from a FLAC file on disk
+/// Computes a `[height, width]` uint8 dBFS spectrogram grid from a FLAC, WAV, or AIFF file on disk
 /// in one bounded-memory streaming pass, supporting immediate cancellation.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn compute_spectrogram_grid_file(
@@ -1516,7 +1515,7 @@ pub fn compute_spectrogram_grid_file(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Option<SpectrogramGrid>, String> {
     use std::fs::File;
-    use std::io::{BufReader, Seek, SeekFrom};
+    use std::io::BufReader;
     use std::sync::atomic::Ordering;
 
     use crate::flac_io::{normalize_path_fs, retry_io};
@@ -1527,15 +1526,13 @@ pub fn compute_spectrogram_grid_file(
         }
     }
     let norm = normalize_path_fs(path);
-    let file = retry_io(|| File::open(&norm)).map_err(|_| "Not a valid FLAC signature".to_string())?;
+    let file = retry_io(|| File::open(&norm))
+        .map_err(|_| "Not a valid FLAC, WAV, or AIFF signature".to_string())?;
     let mut buffered = BufReader::with_capacity(256 * 1024, file);
-    if !verify_signature_reader(&mut buffered) {
-        return Err("Not a valid FLAC signature".to_string());
+    if !matches!(detect_format_reader(&mut buffered), Ok(Some(_))) {
+        return Err("Not a valid FLAC, WAV, or AIFF signature".to_string());
     }
-    buffered
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| format!("OSError: {e}"))?;
-    let header = parse_flac_header_reader(&mut buffered)?;
+    let header = parse_audio_header_reader(&mut buffered)?;
     let mut acc = FullTrackSpectrogramAccumulator::new(
         header.sample_rate,
         header.channels as usize,
@@ -1559,7 +1556,10 @@ pub fn compute_spectrogram_grid_file(
             if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 return Ok(None);
             }
-            Err(format!("Could not decode the audio: {}", classify_flac_io_error(&err)))
+            Err(format!(
+                "Could not decode the audio: {}",
+                classify_audio_io_error(&err, header.format)
+            ))
         }
     }
 }
