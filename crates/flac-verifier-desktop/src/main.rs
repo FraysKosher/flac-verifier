@@ -3,7 +3,7 @@
 //! FLAC VERIFIER v3 desktop shell built on Tauri v2 + native Edge WebView2.
 //!
 //! Presentation & orchestration shell only: all forensic audio decoding and
-//! scoring executes inside `flac-verifier-core` (Engine 17.6).
+//! scoring executes inside `flac-verifier-core` (Engine 18.0).
 
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
@@ -40,6 +40,24 @@ use crate::settings::{load_v3_settings, save_v3_settings, V3Settings};
 use crate::spectrogram_bridge::{get_interactive_spectrogram, pack_binary_response};
 
 pub const APP_VERSION: &str = updater::APP_VERSION;
+
+#[cfg(any(target_os = "linux", test))]
+use flac_verifier_desktop::{should_default_disable_dmabuf_renderer, WEBKIT_DISABLE_DMABUF_ENV};
+
+/// Applies the default Linux WebKitGTK 2.42+ DMA-BUF renderer workaround before
+/// GTK/WebKit initialization or spawning any threads, unless the user explicitly
+/// overrode `WEBKIT_DISABLE_DMABUF_RENDERER`.
+#[cfg(target_os = "linux")]
+fn apply_linux_webkit_env_defaults() -> bool {
+    if should_default_disable_dmabuf_renderer(
+        std::env::var_os(WEBKIT_DISABLE_DMABUF_ENV).as_deref(),
+    ) {
+        std::env::set_var(WEBKIT_DISABLE_DMABUF_ENV, "1");
+        true
+    } else {
+        false
+    }
+}
 
 struct AppState {
     db: Arc<LibraryDb>,
@@ -2082,6 +2100,9 @@ fn show_fatal_error(title: &str, message: &str) {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    let linux_dmabuf_default_applied = apply_linux_webkit_env_defaults();
+
     reset_startup_log();
     std::panic::set_hook(Box::new(|info| {
         let loc = info
@@ -2097,6 +2118,17 @@ fn main() {
         std::env::current_exe().ok(),
         std::env::current_dir().ok()
     ));
+    #[cfg(target_os = "linux")]
+    if linux_dmabuf_default_applied {
+        log_startup(&format!(
+            "step 1b: set {WEBKIT_DISABLE_DMABUF_ENV}=1 (default Linux WebKitGTK DMA-BUF workaround)"
+        ));
+    } else {
+        log_startup(&format!(
+            "step 1b: preserving user override {WEBKIT_DISABLE_DMABUF_ENV}={:?}",
+            std::env::var_os(WEBKIT_DISABLE_DMABUF_ENV)
+        ));
+    }
 
     let initial_path = std::env::args()
         .nth(1)
@@ -2562,5 +2594,17 @@ mod tests {
         let res_evil = open_verdict_issue_url_impl("https://evil.example/issues/new?x=1", true);
         assert_eq!(res_evil["ok"], false);
         assert!(res_evil.get("offline_mode").is_none());
+    }
+
+    #[test]
+    fn linux_webkit_dmabuf_default_respects_user_overrides() {
+        use std::ffi::OsStr;
+
+        assert_eq!(WEBKIT_DISABLE_DMABUF_ENV, "WEBKIT_DISABLE_DMABUF_RENDERER");
+        assert!(should_default_disable_dmabuf_renderer(None));
+        assert!(should_default_disable_dmabuf_renderer(Some(OsStr::new(""))));
+        assert!(!should_default_disable_dmabuf_renderer(Some(OsStr::new("0"))));
+        assert!(!should_default_disable_dmabuf_renderer(Some(OsStr::new("1"))));
+        assert!(!should_default_disable_dmabuf_renderer(Some(OsStr::new("custom"))));
     }
 }
