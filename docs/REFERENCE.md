@@ -37,7 +37,7 @@ The engine writes **one JSON line per event** to `stdout` and always ends with
 | `informe` | Only with `--pdf`, when the PDF was generated successfully | `ruta`, `paginas`, `total`, `desde_cache` |
 | `aviso` | Only with `--pdf`, if the PDF could not be generated | `mensaje` |
 | `fin` | Once, when finished | - |
-| `error` | Only if the path is not valid or there are no `.flac` files | `mensaje` |
+| `error` | Only if the path is not valid or there are no supported lossless audio files (`.flac`, `.wav`, `.aif`/`.aiff`, `.m4a`, `.wv`) | `mensaje` |
 
 No file can abort the batch: an unreadable file produces its own `resultado`
 with `error` and the process continues until it emits `fin`.
@@ -96,8 +96,10 @@ with `error` and the process continues until it emits `fin`.
 
 | Field | Meaning |
 |---|---|
-| `meta.md5` | Value of the STREAMINFO MD5 (128-bit integer), or `null` |
-| `md5.estado` | `match` · `mismatch` · `absent` · `unverifiable` |
+| `meta.format` | Container format label (`FLAC`, `WAV`, `AIFF`, `ALAC`, `WavPack`) |
+| `meta.is_float_pcm` | `true` for 32-bit IEEE float PCM containers (WAV/AIFC/WavPack); integer bit-depth padding check is skipped with `FLOAT_PCM_BDI_SKIPPED_NOTE` |
+| `meta.md5` | Value of the container MD5 (FLAC `STREAMINFO` or WavPack `0x26`, 128-bit integer), or `null` |
+| `md5.estado` | `match` · `mismatch` · `absent` · `unverifiable` · `not_supported` |
 | `md5.calculado` / `almacenado` | Hashes as 32-character hex strings |
 | `clip.runs_clip` | Runs of 3 or more consecutive samples at the ceiling (≥ 0.9999) |
 | `dr` | **Estimated** dynamic range in dB, or `null` if the file is shorter than 6 s |
@@ -172,11 +174,13 @@ completely:
 
 | `error` (prefix) | Cause |
 |---|---|
-| `Not a valid FLAC signature` | Does not start with `fLaC`, or is empty |
-| `Could not read FLAC metadata (…)` | STREAMINFO unreadable or corrupt |
+| `Not a valid FLAC signature` | Does not start with a recognized lossless container magic (`fLaC`, `RIFF`/`RF64`, `FORM`, `ftyp`, `wvpk`), or is empty |
+| `Lossy AAC inside .m4a container (not ALAC lossless)` | `.m4a` container carries lossy AAC (`mp4a`) rather than ALAC; skipped silently in Desktop library scans, surfaced explicitly in Quick Drop, CLI, and Web |
+| `WavPack hybrid lossy stream (missing .wvc correction file)` | Hybrid WavPack `.wv` without its companion `.wvc` correction file (or in-memory/Web upload); never reported as lossless |
+| `Could not read FLAC metadata (…)` | Container header/metadata unreadable or corrupt |
 | `Could not decode the audio (…)` | Truncated or corrupt (decoded samples checked against declared count) |
 | `digital silence: …` | Peak below 1 LSB: no signal to analyse |
-| `STREAMINFO MD5 does not match …` | Hard integrity failure |
+| `STREAMINFO MD5 does not match …` / `WavPack MD5 does not match …` | Hard integrity failure |
 
 ---
 
@@ -374,12 +378,12 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm \
   upgrade while preserving `%APPDATA%\FLAC Verifier\library.db`. Automatic
   updates use native Windows WinHTTP + strict GitHub Releases allowlist +
   constant-time SHA-256 verification against `latest.json`. macOS Universal
-  (`.dmg`) and Linux (`FLAC_Verifier_4.3.0-x86_64.AppImage`,
-  `FLAC_Verifier_4.3.0-x86_64-linux.deb`, plus Arch Linux AUR `yay -S flac-verifier-bin`)
+  (`.dmg`) and Linux (`FLAC_Verifier_4.4.0-x86_64.AppImage`,
+  `FLAC_Verifier_4.4.0-x86_64-linux.deb`, plus Arch Linux AUR `yay -S flac-verifier-bin`)
   desktop builds are CI-built, unsigned, and community-tested; Linux also ships
-  standalone `flac-verifier-cli-4.3.0-x86_64-unknown-linux-gnu.tar.gz` and fully
-  static `flac-verifier-cli-4.3.0-x86_64-unknown-linux-musl.tar.gz` /
-  `flac-verifier-cli-4.3.0-aarch64-unknown-linux-musl.tar.gz` CLI tarballs (for
+  standalone `flac-verifier-cli-4.4.0-x86_64-unknown-linux-gnu.tar.gz` and fully
+  static `flac-verifier-cli-4.4.0-x86_64-unknown-linux-musl.tar.gz` /
+  `flac-verifier-cli-4.4.0-aarch64-unknown-linux-musl.tar.gz` CLI tarballs (for
   Docker Debian/Alpine, NAS, and Raspberry Pi). Updates on macOS/Linux link to
   GitHub Releases (or update via an AUR helper such as `yay -Syu` on Arch Linux).
 

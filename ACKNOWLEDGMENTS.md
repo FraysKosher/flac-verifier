@@ -25,6 +25,7 @@ Every single name below directly shaped a cleaner, more accurate, or more usable
 | [`u/Thomas_the_chemist`](https://www.reddit.com/user/Thomas_the_chemist/) (Reddit) | Real-world `truncated FLAC stream` diagnostic comparison against tolerant players and Spek (following earlier `v4.0.2` crash traces) | Added contextual `EN` / `ES` early-EOF guidance and `flac -t` / foobar2000 verification tips in Desktop and Web Track Inspectors (`v4.3.0`) |
 | [`u/NicholasLabbri`](https://www.reddit.com/user/NicholasLabbri/) (Reddit) | Cross-tool comparison against cutoff-only web analyzers and multi-axis verdict clarity feedback | Added concise *Forensic Evidence* micro-help explaining multi-signal verification (MD5, bit-depth, spectral, and codec lattices) across Desktop and Web (`v4.3.0`) |
 | [`u/PvXig`](https://www.reddit.com/user/PvXig/) (Reddit) | Debian 13 blank/black window report on Linux WebKitGTK 2.42+ and exact `WEBKIT_DISABLE_DMABUF_RENDERER=1` workaround | Drove defaulting `WEBKIT_DISABLE_DMABUF_RENDERER=1` at Linux desktop startup while preserving explicit user overrides (`v4.3.2`) |
+| [`@rccarguy`](https://github.com/rccarguy) (GitHub) | Active library scan scroll-to-top jump report in Desktop Studio | Drove live-scan scroll preservation across Albums Grid/List, All Tracks, Needs Review, Album Detail, and Quick Drop during background indexing (`v4.4.0`) |
 
 ---
 

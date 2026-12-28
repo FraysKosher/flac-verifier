@@ -5,6 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.4.0] - 2026-12-27
+
+### Added
+
+- **Multi-Format Lossless Support on Frozen Engine `18.0` (`crates/flac-verifier-core`, zero C/DSP dependencies, single-pass bounded-memory streaming):**
+  - **Unified format abstraction (`audio_io.rs`):** introduced `AudioFormat` (`Flac`, `Wav`, `Aiff`, `Alac`, `WavPack`), `PcmStreamLayout`, magic-byte container sniffing, and unified planar streaming dispatch while keeping `spectral.rs`, `hires.rs`, `lattice.rs`, `pillars.rs`, `fft.rs`, and `bits.rs` 100% untouched (`0` bytes changed; `ENGINE_VERSION = "18.0"`, `SCHEMA_VERSION = 3` unchanged).
+  - **Pure-Rust WAV / RF64 (`wav_io.rs`) & AIFF / AIFC (`aiff_io.rs`):** added streaming planar decoders supporting 8/16/24/32-bit integer PCM, 32-bit IEEE float PCM (`is_float_pcm = true` with `FLOAT_PCM_BDI_SKIPPED_NOTE` so float containers never trigger false `fake_24bit` findings), `WAVE_FORMAT_EXTENSIBLE`, RF64 (`ds64`), AIFC (`NONE`, `sowt`, `fl32`), RIFF `LIST INFO` / ID3v2 tags, and bounded embedded cover art (`<= 25 MiB`).
+  - **Apple Lossless ALAC `.m4a` + explicit AAC-in-`.m4a` detection (`alac_io.rs`):** added a bounded pure-Rust ISO-BMFF atom walker (`depth <= 16`, `moov <= 64 MiB`, `ilst <= 32 MiB`, `covr <= 25 MiB`, `1 <= frame_length <= 65_536`) paired with `symphonia` (`default-features = false`, `alac` codec only, zero C dependencies) for 16/24/32-bit mono/stereo/multichannel planar streaming, `ilst` metadata tags, and `covr` artwork extraction. Fast header probing (`probe_m4a_codec_reader`, `is_lossless_m4a_path`) distinguishes genuine ALAC from lossy AAC (`mp4a`) inside `.m4a`: Desktop library scans silently skip AAC `.m4a` files (just like `.mp3`), while Quick Drop, CLI, and Web surface a clear bilingual `"Lossy AAC inside .m4a container (not ALAC lossless)"` notice with an exact `"M4A (AAC)"` container label.
+  - **Pure-Rust WavPack `.wv` / `.wvc` with native MD5 verification (`wavpack_io.rs`, 0 new crates):** added a 100% pure-Rust streaming v4/v5 WavPack decoder covering `fast`, `normal`, `high`, and `very high` lossless modes, mono/stereo/`JOINT_STEREO`/`FALSE_STEREO`/multichannel, 8/16/24/32-bit integer and 32-bit IEEE float PCM, APEv2 tags + `Cover Art (Front)` (`<= 25 MiB`) + ID3v1 fallback, single-pass native MD5 verification (`ID_MD5_CHECKSUM` `0x26`, `AudioFormat::WavPack.supports_md5() == true`), combined on-disk `.wv` + `.wvc` lossless decoding, and explicit rejection of standalone hybrid lossy `.wv` streams (`"WavPack hybrid lossy stream (missing .wvc correction file)"`).
+  - **Container-aware Stream Integrity (`Md5Status::NotSupported`):** added `not_supported` MD5 state (`Not supported by container (WAV/AIFF/ALAC)`) across core results, PDF reports, Desktop Studio, and Web UI (`EN` / `ES`) so containers without native checksums are distinguished honestly from FLAC/WavPack streams with absent or mismatched MD5 hashes.
+- **Full Desktop, CLI, PDF & Web WASM SIMD128 Integration (`crates/flac-verifier-cli`, `crates/flac-verifier-wasm`, `crates/flac-verifier-desktop`, `web/`):**
+  - Enabled `.wav`, `.aif`/`.aiff`, `.m4a` (ALAC), and `.wv` across CLI (`--path`, `--analyze`, `--batch`, `--pdf`, `--png`), Desktop file pickers, Quick Drop, `discover_albums`, cover extraction, SQLite caching, PDF reports, and Web drag-and-drop / `<input accept>` with bilingual `EN` / `ES` labels and `flac_verifier_wasm.wasm` SIMD128 (`1,413,101` B raw / `480,333` B gzip-9, `~469 KB`).
+
+### Fixed
+
+- **Live-Scan Scroll Preservation in Desktop Studio (`crates/flac-verifier-desktop/ui_v3/app.js`, thanks to `@rccarguy`):**
+  - Updated `flushLibraryViewRefresh()` to pass `{ preserveScroll: true }` to `refreshCurrentView()`, preserved and clamped `#viewport.scrollTop` right before DOM replacement (after async IPC queries resolve) across Albums Grid/List, Album Detail, All Tracks, and Needs Review, and extended live scroll preservation to Quick Drop `scheduleQuickDropRender()` and terminal/PDF refresh handlers so active background scans never snap the viewport back to the top.
+
+### Verification
+
+- **5-Format Bit-Exact Parity (`FLAC == WAV == AIFF == ALAC == WavPack`):** verified across 10 real tracks (16-bit/44.1 kHz, 24-bit/96 kHz, genuine lossless, and MP3 transcodes) via `ffmpeg` + `flac-verifier-rs --analyze --mode full --no-cache` with **`0` differences** in `veredicto`, `score`, `esp.finding_codes`, `dr`, and `bdi` effective resolution (`md5.estado = match` on FLAC and WavPack with `0x26`, `not_supported` on WAV/AIFF/ALAC, and explicit AAC-in-`.m4a` control detection).
+- **Engine Freeze & Test Suite (`ENGINE_VERSION = "18.0"`, `SCHEMA_VERSION = 3` unchanged):** verified `0` bytes changed in `spectral.rs`, `hires.rs`, `lattice.rs`, `pillars.rs`, `fft.rs`, and `bits.rs`, expanding automated coverage to **266 native Rust tests** on Windows (`265` on Unix; `215` core tests with `--features lab-telemetry`), strict zero-warning Clippy, `wasm32 +simd128` release build, and **61 passing Web Node/WASM tests** (`55` core/WASM/scheduler/UI/i18n + `6` bilingual SEO/guide checks, plus `1` optional skipped corpus parity test).
+
 ## [4.3.2] - 2026-12-27
 
 ### Fixed
