@@ -35,7 +35,7 @@ cargo test -p flac-verifier-core --features lab-telemetry --release # 215 core t
 cargo clippy --workspace --all-targets -- -D warnings     # strict zero-warning lint gate
 RUSTFLAGS="-C target-feature=+simd128" cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
 RUSTFLAGS="-C target-feature=+simd128" cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
-npm --prefix web test                                     # 61 Node & WASM integration tests (plus 1 optional corpus parity test)
+npm --prefix web test                                     # 62 Node & WASM integration tests (plus 1 optional corpus parity test)
 ```
 
 Native Rust tests need no external audio files or `ffmpeg`; synthetic FLAC fixtures are
@@ -97,5 +97,5 @@ and `macos-latest`, plus a dedicated `wasm32` SIMD128 job.
 - App version is **`4.4.0`**, `ENGINE_VERSION = "18.0"`, native Rust test suite is
   **266 tests** on Windows / **265 tests** on Unix (`cargo test --workspace --release`,
   plus **215 core tests** with `--features lab-telemetry`), and the Web test suite is
-  **61 passing Node/WASM tests** (`55` core/WASM/scheduler/UI/i18n + `6` guide/SEO, plus
+  **62 passing Node/WASM tests** (`56` core/WASM/scheduler/UI/i18n + `6` guide/SEO, plus
   `1` optional skipped corpus parity test via `npm --prefix web test`).

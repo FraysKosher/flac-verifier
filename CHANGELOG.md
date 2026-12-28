@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Verification
 
 - **5-Format Bit-Exact Parity (`FLAC == WAV == AIFF == ALAC == WavPack`):** verified across 10 real tracks (16-bit/44.1 kHz, 24-bit/96 kHz, genuine lossless, and MP3 transcodes) via `ffmpeg` + `flac-verifier-rs --analyze --mode full --no-cache` with **`0` differences** in `veredicto`, `score`, `esp.finding_codes`, `dr`, and `bdi` effective resolution (`md5.estado = match` on FLAC and WavPack with `0x26`, `not_supported` on WAV/AIFF/ALAC, and explicit AAC-in-`.m4a` control detection).
-- **Engine Freeze & Test Suite (`ENGINE_VERSION = "18.0"`, `SCHEMA_VERSION = 3` unchanged):** verified `0` bytes changed in `spectral.rs`, `hires.rs`, `lattice.rs`, `pillars.rs`, `fft.rs`, and `bits.rs`, expanding automated coverage to **266 native Rust tests** on Windows (`265` on Unix; `215` core tests with `--features lab-telemetry`), strict zero-warning Clippy, `wasm32 +simd128` release build, and **61 passing Web Node/WASM tests** (`55` core/WASM/scheduler/UI/i18n + `6` bilingual SEO/guide checks, plus `1` optional skipped corpus parity test).
+- **Engine Freeze & Test Suite (`ENGINE_VERSION = "18.0"`, `SCHEMA_VERSION = 3` unchanged):** verified `0` bytes changed in `spectral.rs`, `hires.rs`, `lattice.rs`, `pillars.rs`, `fft.rs`, and `bits.rs`, expanding automated coverage to **266 native Rust tests** on Windows (`265` on Unix; `215` core tests with `--features lab-telemetry`), strict zero-warning Clippy, `wasm32 +simd128` release build, and **62 passing Web Node/WASM tests** (`56` core/WASM/scheduler/UI/i18n + `6` bilingual SEO/guide checks, plus `1` optional skipped corpus parity test).
 
 ## [4.3.2] - 2026-12-27
 

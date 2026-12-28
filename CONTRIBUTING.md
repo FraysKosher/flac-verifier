@@ -62,7 +62,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 RUSTFLAGS="-C target-feature=+simd128 -D warnings" \
   cargo check -p flac-verifier-wasm --target wasm32-unknown-unknown --release
 
-# 4. Run Web Node & WASM integration tests (61 tests + 1 skipped optional corpus parity)
+# 4. Run Web Node & WASM integration tests (62 tests + 1 skipped optional corpus parity)
 npm --prefix web test
 ```
 
