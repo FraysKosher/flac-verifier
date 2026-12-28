@@ -1192,11 +1192,7 @@ const FALCON_MARK_SVG = (cls) => `
 
 function renderWelcomeEmptyState() {
   detachVirtualScroll();
-  const prevScrollTop = opts && opts.scrollTop != null
-    ? Number(opts.scrollTop)
-    : (preserveScroll && vp ? Number(vp.scrollTop || 0) : 0);
-
-  vp.innerHTML = `
+  $("#viewport").innerHTML = `
     <div class="welcome-wrap">
       <div class="welcome-card">
         <div class="welcome-mark-badge">

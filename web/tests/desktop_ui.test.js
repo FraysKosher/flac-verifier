@@ -1914,3 +1914,122 @@ test('Desktop v4.4.0 UX: active scan album_done/finished and Quick Drop live eve
     globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
   }
 });
+
+test('Desktop empty-library welcome state renders .welcome-card via refreshCurrentView without ReferenceError', async () => {
+  const html = readUiText('index.html');
+  const { document, selection, winListeners } = createDesktopDom(html);
+  const storage = createMemoryStorage();
+
+  const emptyCounts = {
+    albums: 0,
+    missing_albums: 0,
+    tracks: 0,
+    genuine: 0,
+    suspicious: 0,
+    flagged: 0,
+    needs_review: 0,
+    reviewed: 0,
+    corrupt_md5: 0,
+    lossy: 0,
+    hires_upscaled: 0,
+    fake_24bit: 0,
+    ai_neural: 0,
+  };
+
+  const prevGlobals = {
+    document: globalThis.document,
+    window: globalThis.window,
+    localStorage: globalThis.localStorage,
+    location: globalThis.location,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+  };
+
+  const mockWindow = {
+    location: { search: '' },
+    devicePixelRatio: 1,
+    getSelection: () => selection,
+    addEventListener(type, fn, capture) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      fn._capture = Boolean(capture);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = winListeners.get(type);
+      if (arr) winListeners.set(type, arr.filter((f) => f !== fn));
+    },
+    pywebview: {
+      api: {
+        async bootstrap() {
+          return {
+            ok: true,
+            app_version: '4.4.0',
+            engine_version: '18.0',
+            portable: false,
+            cpu_count: 8,
+            theme: 'dark',
+            settings: {
+              theme: 'dark', language: 'en', startup_view: 'albums', workers: 0,
+              pdf_dest_mode: 'album', custom_pdf_dir: '', quick_drop_pdf: false, offline_mode: false,
+              albums_view: 'grid', albums_sort: 'artist', albums_sort_desc: false,
+              library_pdf: false, library_no_cache: false,
+              report_include_drive_path: false, report_include_folder_names: true,
+            },
+            counts: emptyCounts,
+            roots: [],
+            outdated: { total_outdated: 0, flagged_outdated: 0, versions: [] },
+            library_status: { state: 'idle', paused: false, queued_albums: 0, total_albums: 0, done_albums: 0, tracks_done: 0, tracks_total: 0, progress_pct: 0, current_album: '', current_album_path: '', current_track_file: '', current_track_index: 0, current_track_total: 0, active_workers: 0, up_next: [] },
+            recent_quick_drops: [],
+            update_info: null,
+          };
+        },
+        async get_albums() {
+          return { ok: true, albums: [], pill_counts: { all: 0, ok: 0, warn: 0, bad: 0 } };
+        },
+        async save_preferences() { return { ok: true }; },
+        async check_updates() { return { ok: true, available: false }; },
+        async prefetch_spectrogram() {},
+      },
+    },
+  };
+
+  globalThis.document = document;
+  globalThis.window = mockWindow;
+  globalThis.localStorage = storage;
+  globalThis.location = mockWindow.location;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = setTimeout(cb, 0);
+    id.unref?.();
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+
+  try {
+    const appUrl = new URL('../../crates/flac-verifier-desktop/ui_v3/app.js', import.meta.url);
+    const app = await import(`${appUrl.href}?t=${Date.now()}_welcome`);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const { state, refreshCurrentView } = app;
+    state.counts = { ...emptyCounts };
+    state.roots = [];
+    state.view = 'albums';
+    state.libraryStatus = { ...state.libraryStatus, state: 'idle' };
+
+    await assert.doesNotReject(async () => {
+      await refreshCurrentView();
+    });
+
+    const welcomeCard = document.querySelector('#viewport .welcome-card');
+    assert.ok(welcomeCard, 'Expected renderWelcomeEmptyState() to render .welcome-card inside #viewport');
+    assert.ok(document.getElementById('btn-welcome-add'), 'Expected #btn-welcome-add inside welcome card');
+    assert.ok(document.getElementById('btn-welcome-drop'), 'Expected #btn-welcome-drop inside welcome card');
+  } finally {
+    await new Promise((r) => setTimeout(r, 80));
+    globalThis.document = prevGlobals.document;
+    globalThis.window = prevGlobals.window;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.location = prevGlobals.location;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
+  }
+});
