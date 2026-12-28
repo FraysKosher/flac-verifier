@@ -12,7 +12,7 @@
 [![Version: 4.4.0](https://img.shields.io/badge/version-4.4.0-blue)](CHANGELOG.md)
 [![Engine: 18.0 Rust](https://img.shields.io/badge/engine-18.0_pure_Rust-orange)](docs/REFERENCE.md)
 [![License: AGPL v3+](https://img.shields.io/badge/license-AGPL_v3%2B-blue)](LICENSE)
-[![Tests: 266 Rust + 62 Web](https://img.shields.io/badge/tests-266_Rust_%2B_62_Web-brightgreen)](#tests--building)
+[![Tests: 276 Rust + 63 Web](https://img.shields.io/badge/tests-276_Rust_%2B_63_Web-brightgreen)](#tests--building)
 
 **FLAC VERIFIER v4.4.0** is a free, open-source **fake FLAC detector** and multi-format lossless audio verifier written in pure Rust (**Engine 18.0**, zero external DSP/C dependencies, native streaming for **FLAC**, **WAV/RF64**, **AIFF/AIFC**, **Apple Lossless ALAC `.m4a`**, and **WavPack `.wv`/`.wvc`**, runtime AVX2 / ARM64 NEON / WebAssembly SIMD128). It detects lossy transcodes (MP3 128-320 kbps including `--lowpass -1` fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural bandwidth extensions, and inflated bit-depth/sample-rate containers (16-in-24/32 zero-padding, dither/gain-comb, 44.1/48 to 96/192 kHz upscales) while separating container MD5 integrity (`STREAMINFO MD5` / WavPack `0x26` MD5) from spectral origin analysis. Every analysis runs 100% locally in your browser, desktop library, or CLI with zero uploads.
 
@@ -42,9 +42,9 @@
 - **Desktop Live-Scan Scroll Preservation (thanks to `@rccarguy`):**
   - Preserves `#viewport.scrollTop` across Albums Grid/List, Album Detail, All Tracks, Needs Review, and Quick Drop whenever background scan or Quick Drop events refresh the active view.
 - **Expanded Verification Suite (`v4.4.0` / `Engine 18.0`):**
-  expanded to **266 native Rust tests** on Windows (`265` on Unix; `215` core tests with
+  expanded to **276 native Rust tests** on Windows (`275` on Unix; `224` core tests with
   `--features lab-telemetry`), strict zero-warning Clippy, `wasm32 +simd128` release build
-  (`~469 KB` gzip-9), and **62 passing Web Node/WASM tests** (`56` core/WASM/scheduler/UI/i18n
+  (`~469 KB` gzip-9), and **63 passing Web Node/WASM tests** (`57` core/WASM/scheduler/UI/i18n
   + `6` bilingual SEO/guide checks, plus `1` skipped optional corpus parity test).
 
 ---
@@ -391,16 +391,16 @@ FLAC VERIFIER/
 ## Tests & building
 
 ```bash
-# Run all 266 native Rust unit & integration tests (265 on Unix; zero external audio required)
+# Run all 276 native Rust unit & integration tests (275 on Unix; zero external audio required)
 cargo test --workspace --release
 
-# Run core tests including opt-in lab-telemetry diagnostics (215 tests)
+# Run core tests including opt-in lab-telemetry diagnostics (224 tests)
 cargo test -p flac-verifier-core --features lab-telemetry --release
 
 # Run strict Clippy across every workspace crate and target
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Build SIMD128 WebAssembly module and run all 62 Web Node/WASM tests (+ 1 skipped optional corpus parity)
+# Build SIMD128 WebAssembly module and run all 63 Web Node/WASM tests (+ 1 skipped optional corpus parity)
 RUSTFLAGS="-C target-feature=+simd128" \
   cargo build -p flac-verifier-wasm --target wasm32-unknown-unknown --profile wasm-release
 bash web/tools/assemble.sh
@@ -413,11 +413,11 @@ cargo build --release -p flac-verifier-cli
 
 | Test suite | Count | Coverage |
 |---|---:|---|
-| `flac-verifier-core` unit & integration tests | 208 (215 w/ `lab-telemetry`) | RFC 9639 8/16/24/32-bit planar FLAC streaming, pure-Rust WAV/RF64 & AIFF/AIFC (incl. 32-bit float PCM), bounded ISO-BMFF ALAC `.m4a` + AAC-in-`.m4a` rejection, pure-Rust WavPack `.wv`/`.wvc` with native `0x26` MD5 & APEv2, ID3v2/ID3v1 virtual stream slicing & Rice-escape fallback, slicing-by-8 CRC-8/16/32 & `16 MiB` frame guard, MD5 & AccurateRip CRCs, 24/32-bit algebraic lattice & DoP, runtime AVX2 / ARM64 NEON / WASM SIMD128 FFT/RFFT/DCT4/batch4 & polyphase FIR numerical parity + release bounds safety, filterbank/SBR/neural/Hi-Res/DSD detectors (`H02.1` Stage 0.1/0.2 V1), `NH1.1` non-finite numerical hardening (`numerical_hardening.rs`, `c7_contract.rs`, `e18_candidate_0000_contract.rs`, `audit_176_characterization.rs`), multi-block `spectral_folding_bwe` guards, scoring, forensic evidence coherence & tag-aware album coherence, `cache_rs` invalidation, LPT work-stealing batching, sparse spectrograms, pure-Rust PNG & parallel PDF 1.4 privacy/generation/cancellation, English-only & UI-separation hygiene |
-| `flac-verifier-desktop` unit & integration tests | 51 (Win) / 50 (Unix) | SQLite WAL schema v1->v2->v3 zero-loss migration, multi-format discovery (FLAC/WAV/AIFF/ALAC/WavPack) & silent AAC-in-`.m4a` library filtering, idempotent covering indexes, flat multi-album folder splitting, per-album `issue_count`/`issue_pct` metrics & `issue_pct` sort, bulk review transactions & multi-disc sorting, full-library search, Quick Drop history remove/clear, CSV/JSON path privacy exports, Windows/POSIX path normalization & Unicode/UNC safety, `.jpg`/`.webp` cover cache & orphan pruning, `ScanManager` multi-album work-stealing / pause / resume / cancel orchestration, `720×320` `.specz` spectrogram bridge, Linux WebKitGTK DMA-BUF default/override logic, persistent `EN`/`ES` settings & embedded `ui_v3/` asset verification, WinHTTP URL allowlist / SSRF / SemVer / `offline_mode` / mandatory SHA-256 updater, `/AUTORELAUNCH` Inno contract & real Windows PowerShell launcher security |
+| `flac-verifier-core` unit & integration tests | 217 (224 w/ `lab-telemetry`) | RFC 9639 8/16/24/32-bit planar FLAC streaming, pure-Rust WAV/RF64 & AIFF/AIFC (incl. 32-bit float PCM), bounded ISO-BMFF ALAC `.m4a` + AAC-in-`.m4a` rejection, pure-Rust WavPack `.wv`/`.wvc` with native `0x26` MD5 & APEv2, ID3v2/ID3v1 virtual stream slicing & Rice-escape fallback, slicing-by-8 CRC-8/16/32 & `16 MiB` frame guard, MD5 & AccurateRip CRCs, 24/32-bit algebraic lattice & DoP, runtime AVX2 / ARM64 NEON / WASM SIMD128 FFT/RFFT/DCT4/batch4 & polyphase FIR numerical parity + release bounds safety, filterbank/SBR/neural/Hi-Res/DSD detectors (`H02.1` Stage 0.1/0.2 V1), `NH1.1` non-finite numerical hardening (`numerical_hardening.rs`, `c7_contract.rs`, `e18_candidate_0000_contract.rs`, `audit_176_characterization.rs`), multi-block `spectral_folding_bwe` guards, scoring, forensic evidence coherence & tag-aware album coherence, `cache_rs` invalidation, LPT work-stealing batching, sparse spectrograms, pure-Rust PNG & parallel PDF 1.4 privacy/generation/cancellation, English-only & UI-separation hygiene |
+| `flac-verifier-desktop` unit & integration tests | 52 (Win) / 51 (Unix) | SQLite WAL schema v1->v2->v3 zero-loss migration, multi-format discovery (FLAC/WAV/AIFF/ALAC/WavPack) & silent AAC-in-`.m4a` library filtering, idempotent covering indexes, flat multi-album folder splitting, per-album `issue_count`/`issue_pct` metrics & `issue_pct` sort, bulk review transactions & multi-disc sorting, full-library search, Quick Drop history remove/clear, CSV/JSON path privacy exports, Windows/POSIX path normalization & Unicode/UNC safety, `.jpg`/`.webp` cover cache & orphan pruning, `ScanManager` multi-album work-stealing / pause / resume / cancel orchestration, `720×320` `.specz` spectrogram bridge, Linux WebKitGTK DMA-BUF default/override logic, persistent `EN`/`ES` settings & embedded `ui_v3/` asset verification, WinHTTP URL allowlist / SSRF / SemVer / `offline_mode` / mandatory SHA-256 updater, `/AUTORELAUNCH` Inno contract & real Windows PowerShell launcher security |
 | `flac-verifier-cli` unit tests | 6 | CLI argument parsing, multi-format `.wav`/`.aiff`/`.m4a`/`.wv` discovery, strict `--mode` validation, `ENGINE_VERSION` / version output, and PDF privacy flags |
 | `flac-verifier-wasm` unit tests | 1 | WASM engine binding & multi-format dispatch check |
-| `web/tests/*.test.js` (Node + live SIMD128 WASM) | 62 (+ 1 skipped) | `56` core/WASM/scheduler/UI/i18n tests (multi-format folder/file intake, 2-axis display formatters & `M4A (AAC)` labeling, EN/ES live i18n parity & persistence, Desktop `ui_v3/` `Shift+Click` selection, active-scan & navigation scroll preservation, scrollbar ergonomics, issue percentage formatting/sort & i18n harness, album-aware LPT worker scheduler & crash/timeout recovery, bounded WASM input buffer, live SIMD128 WASM verification on 16-bit, 24/96, 32-bit RFC 9639, WAV, AIFF, ALAC `.m4a` + AAC rejection, WavPack `.wv` + MD5/hybrid errors, ID3v2/ID3v1-wrapped FLACs, CC0 demo samples, album coherence, spectrogram grid) + `6` bilingual SEO/guide & `_site/` parity checks + `1` skipped optional local corpus parity test |
+| `web/tests/*.test.js` (Node + live SIMD128 WASM) | 63 (+ 1 skipped) | `57` core/WASM/scheduler/UI/i18n tests (multi-format folder/file intake, 2-axis display formatters & `M4A (AAC)` labeling, EN/ES live i18n parity & persistence, Desktop `ui_v3/` `Shift+Click` selection, active-scan & navigation scroll preservation, scrollbar ergonomics, issue percentage formatting/sort & i18n harness, album-aware LPT worker scheduler & crash/timeout recovery, bounded WASM input buffer, live SIMD128 WASM verification on 16-bit, 24/96, 32-bit RFC 9639, WAV, AIFF, ALAC `.m4a` + AAC rejection, WavPack `.wv` + MD5/hybrid errors, ID3v2/ID3v1-wrapped FLACs, CC0 demo samples, album coherence, spectrogram grid) + `6` bilingual SEO/guide & `_site/` parity checks + `1` skipped optional local corpus parity test |
 
 ---
 
