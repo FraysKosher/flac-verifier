@@ -1454,7 +1454,7 @@ fn stream_planar_into_spectrogram_acc<R: std::io::Read + std::io::Seek>(
     Ok(())
 }
 
-/// Computes a `[height, width]` uint8 dBFS spectrogram grid directly from FLAC, WAV, or AIFF bytes.
+/// Computes a `[height, width]` uint8 dBFS spectrogram grid directly from FLAC, WAV, AIFF, ALAC, or WavPack bytes.
 pub fn compute_spectrogram_grid_bytes(
     bytes: &[u8],
     width: usize,
@@ -1462,7 +1462,7 @@ pub fn compute_spectrogram_grid_bytes(
 ) -> Result<SpectrogramGrid, String> {
     let mut cursor = Cursor::new(bytes);
     if !matches!(detect_format_reader(&mut cursor), Ok(Some(_))) {
-        return Err("Not a valid FLAC, WAV, or AIFF signature".to_string());
+        return Err("Not a valid FLAC, WAV, AIFF, ALAC, or WavPack signature".to_string());
     }
     let header = parse_audio_header_reader(&mut cursor)?;
     let mut acc = FullTrackSpectrogramAccumulator::new(
@@ -1505,7 +1505,7 @@ impl<R: std::io::Seek> std::io::Seek for CancelReader<'_, R> {
     }
 }
 
-/// Computes a `[height, width]` uint8 dBFS spectrogram grid from a FLAC, WAV, or AIFF file on disk
+/// Computes a `[height, width]` uint8 dBFS spectrogram grid from a FLAC, WAV, AIFF, ALAC, or WavPack file on disk
 /// in one bounded-memory streaming pass, supporting immediate cancellation.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn compute_spectrogram_grid_file(
@@ -1518,6 +1518,7 @@ pub fn compute_spectrogram_grid_file(
     use std::io::BufReader;
     use std::sync::atomic::Ordering;
 
+    use crate::audio_io::parse_audio_header_from_open_file;
     use crate::flac_io::{normalize_path_fs, retry_io};
 
     if let Some(flag) = cancel {
@@ -1527,12 +1528,12 @@ pub fn compute_spectrogram_grid_file(
     }
     let norm = normalize_path_fs(path);
     let file = retry_io(|| File::open(&norm))
-        .map_err(|_| "Not a valid FLAC, WAV, or AIFF signature".to_string())?;
+        .map_err(|_| "Not a valid FLAC, WAV, AIFF, ALAC, or WavPack signature".to_string())?;
     let mut buffered = BufReader::with_capacity(256 * 1024, file);
     if !matches!(detect_format_reader(&mut buffered), Ok(Some(_))) {
-        return Err("Not a valid FLAC, WAV, or AIFF signature".to_string());
+        return Err("Not a valid FLAC, WAV, AIFF, ALAC, or WavPack signature".to_string());
     }
-    let header = parse_audio_header_reader(&mut buffered)?;
+    let header = parse_audio_header_from_open_file(path, &mut buffered)?;
     let mut acc = FullTrackSpectrogramAccumulator::new(
         header.sample_rate,
         header.channels as usize,

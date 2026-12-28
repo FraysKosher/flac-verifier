@@ -2,12 +2,7 @@
 // Copyright (C) 2026 FLAC VERIFIER Contributors
 //! Multi-format lossless audio container abstraction (`AudioFormat`), magic-byte
 //! detection, shared pure-Rust ID3v2 tag/artwork parser, and unified single-pass
-//! streaming dispatch across FLAC, WAV/RF64, and AIFF/AIFC.
-//!
-//! Designed so Stage 2 formats (ALAC `.m4a` and WavPack `.wv`) can plug into
-//! `AudioFormat`, `parse_audio_header_reader`, `read_audio_header_bundle_reader`,
-//! and `stream_audio_planar_cancellable` without changing downstream DSP or
-//! verdict contracts.
+//! streaming dispatch across FLAC, WAV/RF64, AIFF/AIFC, ALAC (`.m4a`), and WavPack (`.wv`).
 
 #![allow(clippy::needless_range_loop)]
 
@@ -24,6 +19,7 @@ use crate::aiff_io::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::aiff_io::read_aiff_pictures_reader;
+use crate::alac_io;
 use crate::flac_io::{
     classify_flac_io_error, parse_flac_header_reader, parse_id3v2_total_bytes,
     read_flac_header_bundle_reader, stream_flac_planar_cancellable, verify_signature_reader,
@@ -32,11 +28,13 @@ use crate::flac_io::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::flac_io::{normalize_path_fs, read_flac_pictures, read_flac_vorbis_tags, retry_io};
+use crate::model::Md5Report;
 use crate::wav_io::{
     parse_wav_header_bundle_reader, parse_wav_header_reader, stream_wav_planar_cancellable,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::wav_io::read_wav_pictures_reader;
+use crate::wavpack_io;
 
 /// Informative note attached to 32-bit IEEE float PCM containers when the
 /// integer LSB bit-depth padding audit is intentionally skipped.
@@ -50,6 +48,8 @@ pub enum AudioFormat {
     Flac,
     Wav,
     Aiff,
+    Alac,
+    WavPack,
 }
 
 /// Low-level PCM stream layout carried by `ParsedFlacHeader` for single-pass
@@ -71,6 +71,8 @@ pub enum PcmStreamLayout {
     AiffSignedLe24,
     AiffSignedLe32,
     AiffFloatBe32,
+    Alac,
+    WavPack,
 }
 
 impl AudioFormat {
@@ -81,9 +83,16 @@ impl AudioFormat {
     /// - FLAC: `fLaC`, or valid `ID3` (ID3v2) header followed by `fLaC` within `prefix`
     /// - WAV: `RIFF....WAVE` or `RF64....WAVE`
     /// - AIFF: `FORM....AIFF` or `FORM....AIFC`
+    /// - ALAC / ISO-BMFF: `<size >= 12>ftyp`
+    /// - WavPack: `wvpk`
     pub fn from_magic(prefix: &[u8]) -> Option<AudioFormat> {
-        if prefix.len() >= 4 && &prefix[0..4] == b"fLaC" {
-            return Some(AudioFormat::Flac);
+        if prefix.len() >= 4 {
+            if &prefix[0..4] == b"fLaC" {
+                return Some(AudioFormat::Flac);
+            }
+            if &prefix[0..4] == b"wvpk" {
+                return Some(AudioFormat::WavPack);
+            }
         }
         if prefix.len() >= 12 {
             if (&prefix[0..4] == b"RIFF" || &prefix[0..4] == b"RF64") && &prefix[8..12] == b"WAVE" {
@@ -92,6 +101,11 @@ impl AudioFormat {
             if &prefix[0..4] == b"FORM" && (&prefix[8..12] == b"AIFF" || &prefix[8..12] == b"AIFC")
             {
                 return Some(AudioFormat::Aiff);
+            }
+            if u32::from_be_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) >= 12
+                && &prefix[4..8] == b"ftyp"
+            {
+                return Some(AudioFormat::Alac);
             }
         }
         if prefix.len() >= 10 && &prefix[0..3] == b"ID3" {
@@ -111,7 +125,7 @@ impl AudioFormat {
 
     /// Lowercase filename extensions supported by the engine (without leading dot).
     pub const fn supported_extensions() -> &'static [&'static str] {
-        &["flac", "wav", "aif", "aiff"]
+        &["flac", "wav", "aif", "aiff", "m4a", "wv"]
     }
 
     /// Returns `true` when `ext` (with or without leading `.`) matches a supported extension.
@@ -128,17 +142,19 @@ impl AudioFormat {
             AudioFormat::Flac => "FLAC",
             AudioFormat::Wav => "WAV",
             AudioFormat::Aiff => "AIFF",
+            AudioFormat::Alac => "ALAC",
+            AudioFormat::WavPack => "WavPack",
         }
     }
 
     /// Returns `true` when the container specification defines an embedded PCM MD5 checksum.
     pub const fn supports_md5(&self) -> bool {
-        matches!(self, AudioFormat::Flac)
+        matches!(self, AudioFormat::Flac | AudioFormat::WavPack)
     }
 }
 
 /// Returns `true` when `path` carries a supported lossless audio extension
-/// (`.flac`, `.wav`, `.aif`, `.aiff`, ASCII case-insensitive).
+/// (`.flac`, `.wav`, `.aif`, `.aiff`, `.m4a`, `.wv`, ASCII case-insensitive).
 pub fn is_supported_audio_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -154,7 +170,8 @@ pub fn is_supported_audio_filename(name: &str) -> bool {
 }
 
 /// Strips a trailing supported audio extension (`.flac`, `.wav`, `.aif`, `.aiff`,
-/// case-insensitive) from `filename`, returning the original string if none matches.
+/// `.m4a`, `.wv`, case-insensitive) from `filename`, returning the original string
+/// if none matches.
 pub fn strip_supported_audio_extension(filename: &str) -> &str {
     if let Some((stem, ext)) = filename.rsplit_once('.') {
         if AudioFormat::is_supported_extension(ext) && !stem.is_empty() {
@@ -196,41 +213,87 @@ pub fn detect_format_reader<R: Read + Seek>(reader: &mut R) -> std::io::Result<O
     Ok(None)
 }
 
-/// Parses a FLAC, WAV/RF64, or AIFF/AIFC header from any seekable reader by magic bytes.
+/// Parses a FLAC, WAV/RF64, AIFF/AIFC, ALAC, or WavPack header from any seekable
+/// reader by magic bytes.
+///
+/// Hybrid WavPack streams require a companion `.wvc` file on disk and are
+/// rejected immediately on bare `Read + Seek` streams.
 pub fn parse_audio_header_reader<R: Read + Seek>(
     reader: &mut R,
 ) -> Result<ParsedFlacHeader, String> {
     let fmt = detect_format_reader(reader)
         .map_err(|e| format!("I/O error: {e}"))?
-        .ok_or_else(|| "Unsupported or invalid audio signature (expected FLAC, WAV, or AIFF)".to_string())?;
+        .ok_or_else(|| {
+            "Unsupported or invalid audio signature (expected FLAC, WAV, AIFF, ALAC, or WavPack)"
+                .to_string()
+        })?;
     match fmt {
         AudioFormat::Flac => parse_flac_header_reader(reader),
         AudioFormat::Wav => parse_wav_header_reader(reader),
         AudioFormat::Aiff => parse_aiff_header_reader(reader),
+        AudioFormat::Alac => alac_io::parse_alac_header_reader(reader),
+        AudioFormat::WavPack => {
+            let hdr = wavpack_io::parse_wavpack_header_reader(reader)?;
+            if hdr.wavpack_hybrid {
+                return Err(wavpack_io::ERR_WAVPACK_HYBRID_NO_WVC.to_string());
+            }
+            Ok(hdr)
+        }
     }
 }
 
 /// Parses container header, display tags, and optional front-cover artwork in one open.
+///
+/// Hybrid WavPack streams require a companion `.wvc` file on disk and are
+/// rejected immediately on bare `Read + Seek` streams.
 pub fn read_audio_header_bundle_reader<R: Read + Seek>(
     reader: &mut R,
     include_picture: bool,
 ) -> Result<FlacHeaderMetadataBundle, String> {
     let fmt = detect_format_reader(reader)
         .map_err(|e| format!("I/O error: {e}"))?
-        .ok_or_else(|| "Unsupported or invalid audio signature (expected FLAC, WAV, or AIFF)".to_string())?;
+        .ok_or_else(|| {
+            "Unsupported or invalid audio signature (expected FLAC, WAV, AIFF, ALAC, or WavPack)"
+                .to_string()
+        })?;
     match fmt {
         AudioFormat::Flac => read_flac_header_bundle_reader(reader, include_picture),
         AudioFormat::Wav => parse_wav_header_bundle_reader(reader, include_picture),
         AudioFormat::Aiff => parse_aiff_header_bundle_reader(reader, include_picture),
+        AudioFormat::Alac => alac_io::parse_alac_header_bundle_reader(reader, include_picture),
+        AudioFormat::WavPack => {
+            let bundle = wavpack_io::parse_wavpack_header_bundle_reader(reader, include_picture)?;
+            if bundle.header.wavpack_hybrid {
+                return Err(wavpack_io::ERR_WAVPACK_HYBRID_NO_WVC.to_string());
+            }
+            Ok(bundle)
+        }
     }
 }
 
-/// Streams planar signed `i32` sample blocks from FLAC, WAV/RF64, or AIFF/AIFC
-/// in bounded memory with cooperative cancellation.
+/// Streams planar signed `i32` sample blocks from FLAC, WAV/RF64, AIFF/AIFC, ALAC,
+/// or WavPack in bounded memory with cooperative cancellation.
 pub fn stream_audio_planar_cancellable<R, F>(
     reader: R,
     header: &ParsedFlacHeader,
     cancel: Option<&AtomicBool>,
+    on_block: F,
+) -> Result<u64, FlacIoError>
+where
+    R: Read + Seek,
+    F: FnMut(&[&[i32]], usize, u64),
+{
+    stream_audio_planar_with_md5_cancellable(reader, header, cancel, None, on_block)
+}
+
+/// Streams planar signed `i32` sample blocks across all supported lossless formats,
+/// optionally computing inline WavPack MD5 (for 32-bit float and 8-bit unsigned
+/// streams) in the exact same single streaming pass.
+pub fn stream_audio_planar_with_md5_cancellable<R, F>(
+    reader: R,
+    header: &ParsedFlacHeader,
+    cancel: Option<&AtomicBool>,
+    raw_md5_out: Option<&mut Option<Md5Report>>,
     on_block: F,
 ) -> Result<u64, FlacIoError>
 where
@@ -244,6 +307,10 @@ where
         AudioFormat::Flac => stream_flac_planar_cancellable(reader, header, cancel, on_block),
         AudioFormat::Wav => stream_wav_planar_cancellable(reader, header, cancel, on_block),
         AudioFormat::Aiff => stream_aiff_planar_cancellable(reader, header, cancel, on_block),
+        AudioFormat::Alac => alac_io::stream_alac_planar_cancellable(reader, header, cancel, on_block),
+        AudioFormat::WavPack => {
+            wavpack_io::stream_wavpack_planar_with_md5(reader, header, cancel, raw_md5_out, on_block)
+        }
     }
 }
 
@@ -275,16 +342,78 @@ pub fn classify_audio_io_error(err: &FlacIoError, format: AudioFormat) -> String
     }
 }
 
-/// Convenience file-path wrapper around `parse_audio_header_reader`.
+/// Parses an already-open seekable file header while resolving companion `.wvc`
+/// correction files for hybrid WavPack streams on disk.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn parse_audio_header_from_open_file<R: Read + Seek>(
+    path: &Path,
+    reader: &mut R,
+) -> Result<ParsedFlacHeader, String> {
+    let fmt = detect_format_reader(reader)
+        .map_err(|e| format!("I/O error: {e}"))?
+        .ok_or_else(|| {
+            "Unsupported or invalid audio signature (expected FLAC, WAV, AIFF, ALAC, or WavPack)"
+                .to_string()
+        })?;
+    match fmt {
+        AudioFormat::Flac => parse_flac_header_reader(reader),
+        AudioFormat::Wav => parse_wav_header_reader(reader),
+        AudioFormat::Aiff => parse_aiff_header_reader(reader),
+        AudioFormat::Alac => alac_io::parse_alac_header_reader(reader),
+        AudioFormat::WavPack => {
+            let mut hdr = wavpack_io::parse_wavpack_header_reader(reader)?;
+            if hdr.wavpack_hybrid {
+                let wvc = wavpack_io::find_wavpack_correction_path(path)
+                    .ok_or_else(|| wavpack_io::ERR_WAVPACK_HYBRID_NO_WVC.to_string())?;
+                hdr.wvc_path = Some(wvc);
+            }
+            Ok(hdr)
+        }
+    }
+}
+
+/// Parses an already-open seekable file header bundle while resolving companion
+/// `.wvc` correction files for hybrid WavPack streams on disk.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_audio_header_bundle_from_open_file<R: Read + Seek>(
+    path: &Path,
+    reader: &mut R,
+    include_picture: bool,
+) -> Result<FlacHeaderMetadataBundle, String> {
+    let fmt = detect_format_reader(reader)
+        .map_err(|e| format!("I/O error: {e}"))?
+        .ok_or_else(|| {
+            "Unsupported or invalid audio signature (expected FLAC, WAV, AIFF, ALAC, or WavPack)"
+                .to_string()
+        })?;
+    match fmt {
+        AudioFormat::Flac => read_flac_header_bundle_reader(reader, include_picture),
+        AudioFormat::Wav => parse_wav_header_bundle_reader(reader, include_picture),
+        AudioFormat::Aiff => parse_aiff_header_bundle_reader(reader, include_picture),
+        AudioFormat::Alac => alac_io::parse_alac_header_bundle_reader(reader, include_picture),
+        AudioFormat::WavPack => {
+            let mut bundle =
+                wavpack_io::parse_wavpack_header_bundle_reader(reader, include_picture)?;
+            if bundle.header.wavpack_hybrid {
+                let wvc = wavpack_io::find_wavpack_correction_path(path)
+                    .ok_or_else(|| wavpack_io::ERR_WAVPACK_HYBRID_NO_WVC.to_string())?;
+                bundle.header.wvc_path = Some(wvc);
+            }
+            Ok(bundle)
+        }
+    }
+}
+
+/// Convenience file-path wrapper around `parse_audio_header_from_open_file`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn parse_audio_header(path: &Path) -> Result<ParsedFlacHeader, String> {
     let norm = normalize_path_fs(path);
     let file = retry_io(|| File::open(&norm)).map_err(|e| format!("OSError: {e}"))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    parse_audio_header_reader(&mut reader)
+    parse_audio_header_from_open_file(path, &mut reader)
 }
 
-/// Convenience file-path wrapper around `read_audio_header_bundle_reader`.
+/// Convenience file-path wrapper around `read_audio_header_bundle_from_open_file`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_audio_header_bundle(
     path: &Path,
@@ -293,11 +422,11 @@ pub fn read_audio_header_bundle(
     let norm = normalize_path_fs(path);
     let file = retry_io(|| File::open(&norm)).map_err(|e| format!("OSError: {e}"))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    read_audio_header_bundle_reader(&mut reader, include_picture)
+    read_audio_header_bundle_from_open_file(path, &mut reader, include_picture)
 }
 
 /// Reads display tags from any supported audio file (FLAC Vorbis comments, WAV
-/// `LIST/INFO` + `id3 `, or AIFF `NAME`/`AUTH`/`ID3 `).
+/// `LIST/INFO` + `id3 `, AIFF `NAME`/`AUTH`/`ID3 `, ALAC `ilst`, or WavPack APEv2/ID3v1).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_audio_tags(path: &Path) -> Option<FlacVorbisTags> {
     let norm = normalize_path_fs(path);
@@ -312,11 +441,16 @@ pub fn read_audio_tags(path: &Path) -> Option<FlacVorbisTags> {
         AudioFormat::Aiff => parse_aiff_header_bundle_reader(&mut reader, false)
             .ok()
             .map(|b| b.tags),
+        AudioFormat::Alac => alac_io::parse_alac_header_bundle_reader(&mut reader, false)
+            .ok()
+            .map(|b| b.tags),
+        AudioFormat::WavPack => wavpack_io::read_wavpack_tags_reader(&mut reader),
     }
 }
 
 /// Reads embedded artwork from any supported audio file (FLAC `PICTURE` blocks,
-/// or WAV/AIFF embedded ID3v2 `APIC`/`PIC` frames), Front Cover (`type == 3`) first.
+/// WAV/AIFF embedded ID3v2 `APIC`/`PIC`, ALAC `covr`, or WavPack APEv2 `Cover Art`),
+/// Front Cover (`type == 3`) first.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_audio_pictures(path: &Path, max_bytes: usize) -> Vec<FlacPicture> {
     let norm = normalize_path_fs(path);
@@ -331,6 +465,8 @@ pub fn read_audio_pictures(path: &Path, max_bytes: usize) -> Vec<FlacPicture> {
         AudioFormat::Flac => read_flac_pictures(path, max_bytes),
         AudioFormat::Wav => read_wav_pictures_reader(&mut reader, max_bytes),
         AudioFormat::Aiff => read_aiff_pictures_reader(&mut reader, max_bytes),
+        AudioFormat::Alac => alac_io::read_alac_pictures_reader(&mut reader, max_bytes),
+        AudioFormat::WavPack => wavpack_io::read_wavpack_pictures_reader(&mut reader, max_bytes),
     }
 }
 

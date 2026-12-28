@@ -333,6 +333,8 @@ fn scan_aiff_container<R: Read + Seek>(
             md5_supported: false,
             audio_data_bytes: ssnd_audio_bytes,
             pcm_layout: comm.layout,
+            wavpack_hybrid: false,
+            wvc_path: None,
         },
         tags,
         pictures,

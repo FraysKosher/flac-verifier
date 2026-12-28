@@ -2951,7 +2951,13 @@ pub fn forensic_evidence(result: &Map<String, Value>) -> Vec<String> {
             ));
         }
         if get_obj(result, "md5").and_then(|m| get_str(m, "estado")) == Some("match") {
-            evidence.push("STREAMINFO MD5 verified (match)".to_string());
+            let is_wv =
+                get_obj(result, "meta").and_then(|m| get_str(m, "format")) == Some("WavPack");
+            evidence.push(if is_wv {
+                "WavPack MD5 verified (match)".to_string()
+            } else {
+                "STREAMINFO MD5 verified (match)".to_string()
+            });
         }
         return evidence;
     }
@@ -3195,7 +3201,15 @@ pub fn forensic_evidence(result: &Map<String, Value>) -> Vec<String> {
         ));
     }
     match get_obj(result, "md5").and_then(|m| get_str(m, "estado")) {
-        Some("match") => evidence.push("STREAMINFO MD5 verified (match)".to_string()),
+        Some("match") => {
+            let is_wv =
+                get_obj(result, "meta").and_then(|m| get_str(m, "format")) == Some("WavPack");
+            evidence.push(if is_wv {
+                "WavPack MD5 verified (match)".to_string()
+            } else {
+                "STREAMINFO MD5 verified (match)".to_string()
+            });
+        }
         Some("not_supported") => {
             let fmt = get_obj(result, "meta")
                 .and_then(|m| get_str(m, "format"))

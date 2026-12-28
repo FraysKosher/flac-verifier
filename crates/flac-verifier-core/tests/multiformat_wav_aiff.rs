@@ -15,12 +15,16 @@ use flac_verifier_core::audio_io::{
     parse_audio_header_reader, read_audio_header_bundle_reader, strip_supported_audio_extension,
     AudioFormat, FLOAT_PCM_BDI_SKIPPED_NOTE,
 };
+use flac_verifier_core::diagnostic::{
+    build_track_diagnostic, build_verdict_issue_url, DiagnosticContext,
+};
+use flac_verifier_core::model::Md5Status;
 use flac_verifier_core::report_pdf::generate_pdf_report;
 use flac_verifier_core::spectral::SpectralMode;
 use flac_verifier_core::spectrogram::compute_spectrogram_grid_bytes;
 use flac_verifier_core::verdict::{apply_album_coherence, forensic_evidence};
 use flac_verifier_core::{
-    analyze_flac_bytes, analyze_flac_bytes_with_spectrogram, ENGINE_VERSION,
+    analyze_file_phase1, analyze_flac_bytes, analyze_flac_bytes_with_spectrogram, ENGINE_VERSION,
 };
 use md5::{Digest, Md5};
 use serde_json::{json, Value};
@@ -637,23 +641,39 @@ fn assert_forensic_parity(label: &str, flac_res: &Value, other_res: &Value, expe
 fn audio_format_helpers_and_magic_detection_ignore_fake_extensions() {
     assert_eq!(
         AudioFormat::supported_extensions(),
-        &["flac", "wav", "aif", "aiff"]
+        &["flac", "wav", "aif", "aiff", "m4a", "wv"]
     );
     assert_eq!(AudioFormat::Flac.as_str(), "FLAC");
     assert_eq!(AudioFormat::Wav.as_str(), "WAV");
     assert_eq!(AudioFormat::Aiff.as_str(), "AIFF");
+    assert_eq!(AudioFormat::Alac.as_str(), "ALAC");
+    assert_eq!(AudioFormat::WavPack.as_str(), "WavPack");
+
+    assert!(AudioFormat::Flac.supports_md5());
+    assert!(!AudioFormat::Wav.supports_md5());
+    assert!(!AudioFormat::Aiff.supports_md5());
+    assert!(!AudioFormat::Alac.supports_md5());
+    assert!(AudioFormat::WavPack.supports_md5());
 
     assert!(is_supported_audio_filename("01.FLAC"));
     assert!(is_supported_audio_filename("02.wav"));
     assert!(is_supported_audio_filename("03.AIF"));
     assert!(is_supported_audio_filename("04.aiff"));
+    assert!(is_supported_audio_filename("05.m4a"));
+    assert!(is_supported_audio_filename("06.wv"));
+    assert!(!is_supported_audio_filename("06.wvc"));
     assert!(!is_supported_audio_filename("cover.jpg"));
     assert!(!is_supported_audio_filename("track.mp3"));
     assert!(is_supported_audio_path(std::path::Path::new("album/track.aiff")));
+    assert!(is_supported_audio_path(std::path::Path::new("album/track.m4a")));
+    assert!(is_supported_audio_path(std::path::Path::new("album/track.wv")));
+    assert!(!is_supported_audio_path(std::path::Path::new("album/track.wvc")));
     assert_eq!(strip_supported_audio_extension("01 - Song.wav"), "01 - Song");
     assert_eq!(strip_supported_audio_extension("02 - Song.AIFF"), "02 - Song");
     assert_eq!(strip_supported_audio_extension("03 - Song.aif"), "03 - Song");
     assert_eq!(strip_supported_audio_extension("04 - Song.flac"), "04 - Song");
+    assert_eq!(strip_supported_audio_extension("05 - Song.m4a"), "05 - Song");
+    assert_eq!(strip_supported_audio_extension("06 - Song.wv"), "06 - Song");
     assert_eq!(strip_supported_audio_extension("readme.txt"), "readme.txt");
 
     assert_eq!(AudioFormat::from_magic(b"fLaC\x00\x00\x00\x22"), Some(AudioFormat::Flac));
@@ -661,6 +681,8 @@ fn audio_format_helpers_and_magic_detection_ignore_fake_extensions() {
     assert_eq!(AudioFormat::from_magic(b"RF64\xFF\xFF\xFF\xFFWAVE"), Some(AudioFormat::Wav));
     assert_eq!(AudioFormat::from_magic(b"FORM\x00\x00\x01\x00AIFF"), Some(AudioFormat::Aiff));
     assert_eq!(AudioFormat::from_magic(b"FORM\x00\x00\x01\x00AIFC"), Some(AudioFormat::Aiff));
+    assert_eq!(AudioFormat::from_magic(b"\x00\x00\x00\x14ftypM4A "), Some(AudioFormat::Alac));
+    assert_eq!(AudioFormat::from_magic(b"wvpk\x20\x00\x00\x00"), Some(AudioFormat::WavPack));
     assert_eq!(AudioFormat::from_magic(b"OggS\x00\x02"), None);
 
     // Mismatched extension test: WAV bytes named `.flac` and AIFF bytes named `.wav`
@@ -1131,4 +1153,382 @@ fn md5_not_supported_behaves_like_absent_in_coherence_evidence_and_pdf() {
     assert!(pdf.len() > 1000, "expected non-empty PDF payload");
     let _ = std::fs::remove_dir_all(&pdf_dir);
     assert_eq!(ENGINE_VERSION, "18.0");
+}
+
+#[test]
+fn m3a_verdict_diagnostic_pdf_and_wavpack_inline_md5_integration() {
+    // 1. verdict::forensic_evidence wording: WavPack vs FLAC vs ALAC
+    let wv_ev = forensic_evidence(
+        json!({
+            "veredicto": "GENUINE LOSSLESS",
+            "meta": { "format": "WavPack", "bits_per_sample": 16, "sample_rate": 44100, "canales": 2 },
+            "md5": { "estado": "match" },
+            "esp": { "techo_hz": 22050.0, "techo_rel_nyquist": 1.0, "finding_codes": [] },
+            "bdi": { "aplica": false }
+        })
+        .as_object()
+        .unwrap(),
+    );
+    assert!(wv_ev.iter().any(|s| s == "WavPack MD5 verified (match)"));
+    assert!(!wv_ev.iter().any(|s| s.contains("STREAMINFO MD5")));
+
+    let wv_err_ev = forensic_evidence(
+        json!({
+            "md5": { "estado": "match" },
+            "meta": { "format": "WavPack" },
+            "esp": { "error": "too short" }
+        })
+        .as_object()
+        .unwrap(),
+    );
+    assert!(wv_err_ev.iter().any(|s| s == "WavPack MD5 verified (match)"));
+
+    let flac_ev = forensic_evidence(
+        json!({
+            "veredicto": "GENUINE LOSSLESS",
+            "meta": { "bits_per_sample": 16, "sample_rate": 44100, "canales": 2 },
+            "md5": { "estado": "match" },
+            "esp": { "techo_hz": 22050.0, "techo_rel_nyquist": 1.0, "finding_codes": [] },
+            "bdi": { "aplica": false }
+        })
+        .as_object()
+        .unwrap(),
+    );
+    assert!(flac_ev.iter().any(|s| s == "STREAMINFO MD5 verified (match)"));
+
+    let alac_ev = forensic_evidence(
+        json!({
+            "veredicto": "GENUINE LOSSLESS",
+            "meta": { "format": "ALAC", "bits_per_sample": 16, "sample_rate": 44100, "canales": 2 },
+            "md5": { "estado": "not_supported" },
+            "esp": { "techo_hz": 22050.0, "techo_rel_nyquist": 1.0, "finding_codes": [] },
+            "bdi": { "aplica": false }
+        })
+        .as_object()
+        .unwrap(),
+    );
+    assert!(alac_ev.iter().any(|s| s == "Not supported by container (ALAC)"));
+
+    // 2. diagnostic::build_verdict_issue_url strips .m4a and .wv extensions
+    let ctx = DiagnosticContext::new("4.4.0", "Windows");
+    for (fname, expected_diag) in [
+        ("01 - Sample.m4a", "01 - Sample - Diagnostic.json"),
+        ("02 - Sample.wv", "02 - Sample - Diagnostic.json"),
+    ] {
+        let diag = build_track_diagnostic(
+            &json!({ "archivo": fname, "veredicto": "GENUINE LOSSLESS" }),
+            None,
+            &ctx,
+        );
+        let url_info = build_verdict_issue_url(&diag);
+        assert_eq!(url_info.suggested_filename, expected_diag);
+    }
+
+    // 3. report_pdf::generate_pdf_report treats .m4a and .wv paths as single-track
+    let tmp_dir = std::env::temp_dir().join(format!("fv_m3a_pdf_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    for (fname, fmt) in [("01 - ALAC Track.m4a", "ALAC"), ("02 - WV Track.wv", "WavPack")] {
+        let track_path = tmp_dir.join(fname);
+        let res = json!({
+            "archivo": fname,
+            "veredicto": "GENUINE LOSSLESS",
+            "score": 1.0,
+            "meta": { "format": fmt, "sample_rate": 44100, "bits_per_sample": 16, "canales": 2, "duracion": 30.0 },
+            "md5": { "estado": if fmt == "WavPack" { "match" } else { "not_supported" } },
+            "esp": { "techo_hz": 22050.0, "techo_rel_nyquist": 1.0 },
+            "bdi": { "aplica": false },
+            "clip": { "hay_clipping": false },
+            "problemas": [],
+            "notes": []
+        });
+        let outcome = generate_pdf_report(&track_path, &[res], Some(&tmp_dir), |_| None);
+        assert!(outcome.ok, "{fname}: {:?}", outcome.error);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 4. WavPack 8-bit unsigned and 32-bit float inline MD5 match, mismatch, and absent
+    //    through both `analyze_flac_bytes` and `analyze_file_phase1`.
+    fn push_sub(payload: &mut Vec<u8>, func_id: u8, data: &[u8]) {
+        let odd = data.len() % 2 == 1;
+        let wc = data.len().div_ceil(2);
+        let mut id = func_id & 0x3F;
+        if odd {
+            id |= 0x40;
+        }
+        if wc > 255 {
+            id |= 0x80;
+            payload.push(id);
+            payload.push((wc & 0xFF) as u8);
+            payload.push(((wc >> 8) & 0xFF) as u8);
+            payload.push(((wc >> 16) & 0xFF) as u8);
+        } else {
+            payload.push(id);
+            payload.push(wc as u8);
+        }
+        payload.extend_from_slice(data);
+        if odd {
+            payload.push(0);
+        }
+    }
+    fn encode_wv_lossless_mono(samples: &[i32]) -> (Vec<u8>, u32) {
+        struct Bw {
+            out: Vec<u8>,
+            sr: u32,
+            bc: u32,
+        }
+        impl Bw {
+            fn put_bit(&mut self, b: u32) {
+                self.sr |= (b & 1) << self.bc;
+                self.bc += 1;
+                if self.bc == 8 {
+                    self.out.push(self.sr as u8);
+                    self.sr = 0;
+                    self.bc = 0;
+                }
+            }
+            fn put_bits(&mut self, v: u32, n: u32) {
+                for i in 0..n {
+                    self.put_bit((v >> i) & 1);
+                }
+            }
+            fn finish(mut self) -> Vec<u8> {
+                if self.bc > 0 {
+                    self.out.push(self.sr as u8);
+                }
+                if self.out.len() % 2 == 1 {
+                    self.out.push(0);
+                }
+                self.out
+            }
+        }
+        let mut crc = 0xFFFF_FFFFu32;
+        for &s in samples {
+            crc = crc.wrapping_mul(3).wrapping_add(s as u32);
+        }
+        let mut med = [0u32; 3];
+        let mut toks = Vec::with_capacity(samples.len());
+        for &w in samples {
+            let (code, sign) = if w < 0 { ((!w) as u32, 1u32) } else { (w as u32, 0u32) };
+            let m0 = (med[0] >> 4) + 1;
+            let m1 = (med[1] >> 4) + 1;
+            let m2 = (med[2] >> 4) + 1;
+            let (oc, low, high) = if code < m0 {
+                med[0] = med[0].saturating_sub(((med[0] + 126) >> 7) * 2);
+                (0u32, 0u32, m0 - 1)
+            } else if code < m0 + m1 {
+                med[0] = med[0].wrapping_add(((med[0] + 128) >> 7) * 5);
+                med[1] = med[1].saturating_sub(((med[1] + 62) >> 6) * 2);
+                (1u32, m0, m0 + m1 - 1)
+            } else if code < m0 + m1 + m2 {
+                med[0] = med[0].wrapping_add(((med[0] + 128) >> 7) * 5);
+                med[1] = med[1].wrapping_add(((med[1] + 64) >> 6) * 5);
+                med[2] = med[2].saturating_sub(((med[2] + 30) >> 5) * 2);
+                (2u32, m0 + m1, m0 + m1 + m2 - 1)
+            } else {
+                let oc = 2 + (code - m0 - m1) / m2;
+                let l = m0 + m1 + (oc - 2) * m2;
+                med[0] = med[0].wrapping_add(((med[0] + 128) >> 7) * 5);
+                med[1] = med[1].wrapping_add(((med[1] + 64) >> 6) * 5);
+                med[2] = med[2].wrapping_add(((med[2] + 32) >> 5) * 5);
+                (oc, l, l + m2 - 1)
+            };
+            toks.push((oc, code - low, high - low, sign));
+        }
+        let mut bw = Bw {
+            out: Vec::new(),
+            sr: 0,
+            bc: 0,
+        };
+        let mut m_sim = [0u32; 3];
+        let mut h_zero = false;
+        let mut h_one = false;
+        for idx in 0..toks.len() {
+            let (oc, rem, maxcode, sign) = toks[idx];
+            if (m_sim[0] & !1) == 0 && !h_zero && !h_one {
+                bw.put_bit(0);
+            }
+            match oc {
+                0 => m_sim[0] = m_sim[0].saturating_sub(((m_sim[0] + 126) >> 7) * 2),
+                1 => {
+                    m_sim[0] = m_sim[0].wrapping_add(((m_sim[0] + 128) >> 7) * 5);
+                    m_sim[1] = m_sim[1].saturating_sub(((m_sim[1] + 62) >> 6) * 2);
+                }
+                2 => {
+                    m_sim[0] = m_sim[0].wrapping_add(((m_sim[0] + 128) >> 7) * 5);
+                    m_sim[1] = m_sim[1].wrapping_add(((m_sim[1] + 64) >> 6) * 5);
+                    m_sim[2] = m_sim[2].saturating_sub(((m_sim[2] + 30) >> 5) * 2);
+                }
+                _ => {
+                    m_sim[0] = m_sim[0].wrapping_add(((m_sim[0] + 128) >> 7) * 5);
+                    m_sim[1] = m_sim[1].wrapping_add(((m_sim[1] + 64) >> 6) * 5);
+                    m_sim[2] = m_sim[2].wrapping_add(((m_sim[2] + 32) >> 5) * 5);
+                }
+            }
+            if h_zero {
+                h_zero = false;
+            } else {
+                let next_nz = toks.get(idx + 1).is_some_and(|n| n.0 > 0);
+                let base = if h_one { (oc - 1) << 1 } else { oc << 1 };
+                let raw = base | (next_nz as u32);
+                if raw < 16 {
+                    for _ in 0..raw {
+                        bw.put_bit(1);
+                    }
+                    bw.put_bit(0);
+                } else {
+                    for _ in 0..16 {
+                        bw.put_bit(1);
+                    }
+                    bw.put_bit(0);
+                    let r2 = raw - 16;
+                    if r2 < 2 {
+                        for _ in 0..r2 {
+                            bw.put_bit(1);
+                        }
+                        bw.put_bit(0);
+                    } else {
+                        let cb = 32 - r2.leading_zeros();
+                        for _ in 0..cb {
+                            bw.put_bit(1);
+                        }
+                        bw.put_bit(0);
+                        bw.put_bits(r2, cb - 1);
+                    }
+                }
+                h_one = (raw & 1) != 0;
+                h_zero = !h_one;
+            }
+            if maxcode > 0 {
+                let bc = 32 - maxcode.leading_zeros();
+                let ex = (1u64 << bc) - (maxcode as u64) - 1;
+                if (rem as u64) < ex {
+                    bw.put_bits(rem, bc - 1);
+                } else {
+                    let sh = rem + (ex as u32);
+                    bw.put_bits(sh >> 1, bc - 1);
+                    bw.put_bit(sh & 1);
+                }
+            }
+            bw.put_bit(sign);
+        }
+        (bw.finish(), crc)
+    }
+    fn wrap_wvpk(n_frames: u32, flags: u32, crc: u32, payload: &[u8]) -> Vec<u8> {
+        let ck_size = (24 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(8 + ck_size as usize);
+        out.extend_from_slice(b"wvpk");
+        out.extend_from_slice(&ck_size.to_le_bytes());
+        out.extend_from_slice(&0x0410u16.to_le_bytes());
+        out.push(0);
+        out.push(0);
+        out.extend_from_slice(&n_frames.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&n_frames.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    // 4a. 8-bit unsigned WavPack mono: match, mismatch, and absent
+    let n8 = 4096usize;
+    let s8: Vec<i32> = (0..n8)
+        .map(|i| (40.0 * (2.0 * PI * 1000.0 * (i as f64) / 44100.0).sin()).round() as i32)
+        .collect();
+    let mut h8 = Md5::new();
+    for &v in &s8 {
+        h8.update([(v + 128) as u8]);
+    }
+    let md5_8: [u8; 16] = h8.finalize().into();
+    let (bs8, crc8) = encode_wv_lossless_mono(&s8);
+    let flags8 = 0x0000_0004 | 0x0000_0800 | 0x0000_1000 | (9 << 23);
+
+    let mut p8_ok = Vec::new();
+    push_sub(&mut p8_ok, 0x26, &md5_8);
+    push_sub(&mut p8_ok, 0x05, &[0u8; 6]);
+    push_sub(&mut p8_ok, 0x0A, &bs8);
+    let wv8_ok = wrap_wvpk(n8 as u32, flags8, crc8, &p8_ok);
+    let res8_ok = analyze_flac_bytes(&wv8_ok, "u8.wv", SpectralMode::Full, None);
+    assert_eq!(res8_ok["md5"]["estado"].as_str(), Some("match"), "{res8_ok}");
+
+    let mut bad_md5 = md5_8;
+    bad_md5[0] ^= 0xFF;
+    let mut p8_bad = Vec::new();
+    push_sub(&mut p8_bad, 0x26, &bad_md5);
+    push_sub(&mut p8_bad, 0x05, &[0u8; 6]);
+    push_sub(&mut p8_bad, 0x0A, &bs8);
+    let wv8_bad = wrap_wvpk(n8 as u32, flags8, crc8, &p8_bad);
+    let res8_bad = analyze_flac_bytes(&wv8_bad, "u8_bad.wv", SpectralMode::Full, None);
+    assert_eq!(res8_bad["md5"]["estado"].as_str(), Some("mismatch"));
+    assert_eq!(
+        res8_bad["error"].as_str(),
+        Some("WavPack MD5 does not match the decoded audio - file corrupt or modified")
+    );
+
+    let mut p8_abs = Vec::new();
+    push_sub(&mut p8_abs, 0x05, &[0u8; 6]);
+    push_sub(&mut p8_abs, 0x0A, &bs8);
+    let wv8_abs = wrap_wvpk(n8 as u32, flags8, crc8, &p8_abs);
+    let res8_abs = analyze_flac_bytes(&wv8_abs, "u8_abs.wv", SpectralMode::Full, None);
+    assert_eq!(res8_abs["md5"]["estado"].as_str(), Some("absent"));
+    assert_eq!(
+        res8_abs["md5"]["detalle"].as_str(),
+        Some("WavPack stream has no MD5 checksum sub-block recorded")
+    );
+
+    // 4b. 32-bit float WavPack mono: exact 0.5 / -0.5 / 0.25 powers-of-two (zero dropped mantissa bits)
+    let nf = 4096usize;
+    let mut flt_vals = Vec::with_capacity(nf);
+    let mut mantissas = Vec::with_capacity(nf);
+    let mut md5_f = Md5::new();
+    for i in 0..nf {
+        let v: f32 = if i % 4 == 0 {
+            0.5
+        } else if i % 4 == 1 {
+            -0.5
+        } else if i % 4 == 2 {
+            0.25
+        } else {
+            -0.25
+        };
+        flt_vals.push(v);
+        md5_f.update(v.to_le_bytes());
+        let bits = v.to_bits();
+        let sign = (bits >> 31) != 0;
+        let exp = ((bits >> 23) & 0xFF) as i32;
+        let raw_m = ((0x80_0000u32 >> (126 - exp)) as i32) * if sign { -1 } else { 1 };
+        mantissas.push(raw_m);
+    }
+    let md5_flt: [u8; 16] = md5_f.finalize().into();
+    let (bs_f, crc_f) = encode_wv_lossless_mono(&mantissas);
+    let mut pf = Vec::new();
+    push_sub(&mut pf, 0x26, &md5_flt);
+    push_sub(&mut pf, 0x05, &[0u8; 6]);
+    push_sub(&mut pf, 0x08, &[0x04, 0, 126, 127]);
+    push_sub(&mut pf, 0x0A, &bs_f);
+    let flags_f = 3 | 0x0000_0004 | 0x0000_0080 | 0x0000_0800 | 0x0000_1000 | (9 << 23);
+    let wv_flt = wrap_wvpk(nf as u32, flags_f, crc_f, &pf);
+
+    let res_f = analyze_flac_bytes(&wv_flt, "float32.wv", SpectralMode::Full, None);
+    assert_eq!(res_f["meta"]["format"].as_str(), Some("WavPack"), "{res_f}");
+    assert_eq!(res_f["meta"]["is_float_pcm"].as_bool(), Some(true));
+    assert_eq!(res_f["md5"]["estado"].as_str(), Some("match"));
+    assert_eq!(res_f["bdi"]["aplica"].as_bool(), Some(false));
+    assert!(res_f["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some(FLOAT_PCM_BDI_SKIPPED_NOTE)));
+
+    let p1_dir = std::env::temp_dir().join(format!("fv_m3a_p1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p1_dir);
+    std::fs::create_dir_all(&p1_dir).unwrap();
+    let flt_path = p1_dir.join("float32.wv");
+    std::fs::write(&flt_path, &wv_flt).unwrap();
+    let p1 = analyze_file_phase1(&flt_path);
+    assert!(p1.error.is_none());
+    assert_eq!(p1.md5.unwrap().status, Md5Status::Match);
+    assert!(!p1.bdi.unwrap().applies);
+    let _ = std::fs::remove_dir_all(&p1_dir);
 }

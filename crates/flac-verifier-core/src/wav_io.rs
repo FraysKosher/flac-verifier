@@ -444,6 +444,8 @@ fn scan_wav_container<R: Read + Seek>(
             md5_supported: false,
             audio_data_bytes: data_bytes,
             pcm_layout: fmt.layout,
+            wavpack_hybrid: false,
+            wvc_path: None,
         },
         tags,
         pictures,

@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::audio_io::{
     detect_format_reader, is_supported_audio_filename, is_supported_audio_path,
-    parse_audio_header_reader, read_audio_header_bundle_reader,
+    parse_audio_header_from_open_file, read_audio_header_bundle_from_open_file,
 };
 use crate::cache::{cache_path, read_cache_with_meta, write_cache_with_meta};
 use crate::flac_io::{hex_lower, normalize_path_fs, retry_io, FlacHeaderMetadataBundle};
@@ -125,7 +125,7 @@ pub fn is_appledouble_stub(path: &Path) -> bool {
     std::io::Read::read_exact(&mut f, &mut buf).is_ok() && buf == APPLEDOUBLE_MAGIC
 }
 
-/// Collects supported lossless audio files (`.flac`, `.wav`, `.aif`, `.aiff`)
+/// Collects supported lossless audio files (`.flac`, `.wav`, `.aif`, `.aiff`, `.m4a`, `.wv`)
 /// from a single path or directory (natural-sorted, AppleDouble-filtered).
 pub fn collect_flac_files(path: &Path) -> Result<Vec<PathBuf>, String> {
     let norm = normalize_path_fs(path);
@@ -159,7 +159,7 @@ pub fn collect_flac_files(path: &Path) -> Result<Vec<PathBuf>, String> {
             .filter(|p| !is_appledouble_stub(p))
             .collect();
         if files.is_empty() {
-            return Err("No supported audio files found (.flac, .wav, .aif, .aiff)".to_string());
+            return Err("No supported audio files found (.flac, .wav, .aif, .aiff, .m4a, .wv)".to_string());
         }
         return Ok(files);
     }
@@ -242,9 +242,11 @@ fn probe_single_track(
             let mut reader = BufReader::with_capacity(cap, file);
             if matches!(detect_format_reader(&mut reader), Ok(Some(_))) {
                 if options.capture_header_bundle {
-                    if let Ok(bundle) =
-                        read_audio_header_bundle_reader(&mut reader, options.capture_picture)
-                    {
+                    if let Ok(bundle) = read_audio_header_bundle_from_open_file(
+                        path,
+                        &mut reader,
+                        options.capture_picture,
+                    ) {
                         let has_md5 = bundle.header.md5_supported
                             && bundle.header.md5_bytes.iter().any(|&b| b != 0);
                         let md5_hex = has_md5.then(|| hex_lower(&bundle.header.md5_bytes));
@@ -263,7 +265,7 @@ fn probe_single_track(
                             bundle_out = Some(bundle);
                         }
                     }
-                } else if let Ok(hdr) = parse_audio_header_reader(&mut reader) {
+                } else if let Ok(hdr) = parse_audio_header_from_open_file(path, &mut reader) {
                     let has_md5 = hdr.md5_supported && hdr.md5_bytes.iter().any(|&b| b != 0);
                     let md5_hex = has_md5.then(|| hex_lower(&hdr.md5_bytes));
                     if let Some(mut cached) = read_cache_with_meta(

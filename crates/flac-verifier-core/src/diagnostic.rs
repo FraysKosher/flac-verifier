@@ -567,7 +567,7 @@ pub fn build_verdict_issue_url(diagnostic_payload: &Value) -> VerdictIssueUrl {
     } else {
         clean_diagnostic_filename(
             track_name
-                .map(|n| n.strip_suffix(".flac").or_else(|| n.strip_suffix(".FLAC")).unwrap_or(n))
+                .map(crate::audio_io::strip_supported_audio_extension)
                 .or(album_label),
         )
     };

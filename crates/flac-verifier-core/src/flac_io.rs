@@ -440,6 +440,10 @@ pub struct ParsedFlacHeader {
     pub audio_data_bytes: u64,
     /// Container-specific PCM sample layout (used by WAV/AIFF streaming).
     pub pcm_layout: PcmStreamLayout,
+    /// `true` when the WavPack stream carries `FLAG_HYBRID` and requires a `.wvc` correction file.
+    pub wavpack_hybrid: bool,
+    /// Optional disk path to a companion `.wvc` correction stream for hybrid WavPack.
+    pub wvc_path: Option<std::path::PathBuf>,
 }
 
 impl Default for ParsedFlacHeader {
@@ -458,6 +462,8 @@ impl Default for ParsedFlacHeader {
             md5_supported: true,
             audio_data_bytes: 0,
             pcm_layout: PcmStreamLayout::Flac,
+            wavpack_hybrid: false,
+            wvc_path: None,
         }
     }
 }

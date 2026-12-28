@@ -8,6 +8,7 @@
 //! compile cleanly to `wasm32-unknown-unknown` over in-memory byte slices.
 
 pub mod aiff_io;
+pub mod alac_io;
 pub mod audio_io;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod batch;
@@ -29,6 +30,7 @@ pub mod spectral;
 pub mod spectrogram;
 pub mod verdict;
 pub mod wav_io;
+pub mod wavpack_io;
 
 use std::io::{Cursor, Read, Seek};
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,10 +43,10 @@ use serde_json::{json, Value};
 
 use crate::audio_io::{
     classify_audio_io_error, detect_format_reader, parse_audio_header_reader,
-    stream_audio_planar_cancellable, AudioFormat, FLOAT_PCM_BDI_SKIPPED_NOTE,
+    stream_audio_planar_with_md5_cancellable, AudioFormat, FLOAT_PCM_BDI_SKIPPED_NOTE,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::audio_io::read_audio_header_bundle_reader;
+use crate::audio_io::{parse_audio_header_from_open_file, read_audio_header_bundle_from_open_file};
 use crate::bits::{
     classify_from_clip_stats, peak_abs_planar, silence_floor, AccurateRipAccumulator,
     ClippingAccumulator, DrAccumulator, ForensicBitsAccumulator, Md5Accumulator,
@@ -167,8 +169,23 @@ fn flush_planar_block_to_spectral(
     }
 }
 
+fn format_container_header_error(fmt: AudioFormat, msg: &str, phase1: bool) -> String {
+    if msg == alac_io::ERR_AAC_IN_M4A
+        || msg == wavpack_io::ERR_WAVPACK_HYBRID_NO_WVC
+        || msg.starts_with("Unsupported non-ALAC codec inside .m4a container")
+        || msg == "WavPack DSD streams are not supported (PCM only)"
+    {
+        return msg.to_string();
+    }
+    if phase1 {
+        format!("invalid {} metadata: {msg}", fmt.as_str())
+    } else {
+        format!("Could not read {} metadata: {msg}", fmt.as_str())
+    }
+}
+
 /// Runs the complete Phase 1 single-pass streaming analysis on one supported audio file
-/// (FLAC, WAV/RF64, or AIFF/AIFC).
+/// (FLAC, WAV/RF64, AIFF/AIFC, ALAC, or WavPack).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
     let norm = flac_io::normalize_path_fs(path);
@@ -177,7 +194,7 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
         Err(_) => {
             return make_error(
                 path,
-                "file is not a valid FLAC, WAV, or AIFF audio file (unrecognized signature)",
+                "file is not a valid FLAC, WAV, AIFF, ALAC, or WavPack audio file (unrecognized signature)",
                 None,
             );
         }
@@ -188,21 +205,18 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
         _ => {
             return make_error(
                 path,
-                "file is not a valid FLAC, WAV, or AIFF audio file (unrecognized signature)",
+                "file is not a valid FLAC, WAV, AIFF, ALAC, or WavPack audio file (unrecognized signature)",
                 None,
             );
         }
     };
 
-    let header = match parse_audio_header_reader(&mut reader) {
+    let header = match parse_audio_header_from_open_file(path, &mut reader) {
         Ok(h) => h,
         Err(msg) => {
-            let meta = model::FlacMetadata::invalid(Some(msg.clone()));
-            return make_error(
-                path,
-                format!("invalid {} metadata: {msg}", detected.as_str()),
-                Some(meta),
-            );
+            let formatted = format_container_header_error(detected, &msg, true);
+            let meta = model::FlacMetadata::invalid(Some(formatted.clone()));
+            return make_error(path, formatted, Some(meta));
         }
     };
     let meta = header.to_metadata();
@@ -212,11 +226,14 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
     let channels = header.channels as usize;
     let scale = 1.0 / ((1u64 << bits.saturating_sub(1)) as f64);
 
-    let mut md5_acc = if header.md5_supported {
+    let use_inline_wv_md5 =
+        header.format == AudioFormat::WavPack && (header.is_float_pcm || header.bits_per_sample == 8);
+    let mut md5_acc = if header.md5_supported && !use_inline_wv_md5 {
         Some(Md5Accumulator::new(bits, header.md5_bytes))
     } else {
         None
     };
+    let mut inline_wv_md5: Option<Md5Report> = None;
     let mut ar_acc = AccurateRipAccumulator::new(bits, sr, header.channels);
     let mut clip_acc = ClippingAccumulator::new(channels, bits);
     let mut dr_acc = DrAccumulator::new(sr, channels, bits);
@@ -229,10 +246,11 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
 
     let mut peak_abs_int: u32 = 0;
 
-    let stream_res = stream_audio_planar_cancellable(
+    let stream_res = stream_audio_planar_with_md5_cancellable(
         reader,
         &header,
         None,
+        use_inline_wv_md5.then_some(&mut inline_wv_md5),
         |ch_slices, n_frames, offset| {
             if n_frames == 0 {
                 return;
@@ -262,18 +280,30 @@ pub fn analyze_file_phase1(path: &Path) -> Phase1TrackResult {
     }
 
     let peak = (peak_abs_int as f64) * scale;
-    let md5 = match md5_acc {
-        Some(acc) => acc.finalize(),
-        None => Md5Report {
-            status: Md5Status::NotSupported,
+    let mut md5 = if use_inline_wv_md5 {
+        inline_wv_md5.unwrap_or_else(|| Md5Report {
+            status: Md5Status::Absent,
             calculated: None,
             stored: None,
-            detail: Some(format!(
-                "Not supported by container ({})",
-                header.format.as_str()
-            )),
-        },
+            detail: Some("WavPack stream has no MD5 checksum sub-block recorded".to_string()),
+        })
+    } else {
+        match md5_acc {
+            Some(acc) => acc.finalize(),
+            None => Md5Report {
+                status: Md5Status::NotSupported,
+                calculated: None,
+                stored: None,
+                detail: Some(format!(
+                    "Not supported by container ({})",
+                    header.format.as_str()
+                )),
+            },
+        }
     };
+    if header.format == AudioFormat::WavPack && md5.status == Md5Status::Absent {
+        md5.detail = Some("WavPack stream has no MD5 checksum sub-block recorded".to_string());
+    }
     let (clip, clip_stats) = clip_acc.finalize();
     let dr = dr_acc.finalize();
 
@@ -401,11 +431,14 @@ fn analyze_stream_metrics<R: Read + Seek>(
     let channels = header.channels as usize;
     let scale = 1.0 / ((1u64 << bits.saturating_sub(1)) as f64);
 
-    let mut md5_acc = if header.md5_supported {
+    let use_inline_wv_md5 =
+        header.format == AudioFormat::WavPack && (header.is_float_pcm || header.bits_per_sample == 8);
+    let mut md5_acc = if header.md5_supported && !use_inline_wv_md5 {
         Some(Md5Accumulator::new(bits, header.md5_bytes))
     } else {
         None
     };
+    let mut inline_wv_md5: Option<Md5Report> = None;
     let mut ar_acc = AccurateRipAccumulator::new(bits, sr, header.channels);
     let mut clip_acc = ClippingAccumulator::new(channels, bits);
     let mut dr_acc = DrAccumulator::new(sr, channels, bits);
@@ -439,8 +472,12 @@ fn analyze_stream_metrics<R: Read + Seek>(
         .collect();
     let mut planar_offset: u64 = 0;
 
-    let stream_res =
-        stream_audio_planar_cancellable(reader, header, cancel, |ch_slices, n_frames, offset| {
+    let stream_res = stream_audio_planar_with_md5_cancellable(
+        reader,
+        header,
+        cancel,
+        use_inline_wv_md5.then_some(&mut inline_wv_md5),
+        |ch_slices, n_frames, offset| {
             if n_frames == 0 {
                 return;
             }
@@ -533,18 +570,30 @@ fn analyze_stream_metrics<R: Read + Seek>(
     drop(planar_blk);
 
     let peak = (peak_abs_int as f64) * scale;
-    let md5 = match md5_acc {
-        Some(acc) => acc.finalize(),
-        None => Md5Report {
-            status: Md5Status::NotSupported,
+    let mut md5 = if use_inline_wv_md5 {
+        inline_wv_md5.unwrap_or_else(|| Md5Report {
+            status: Md5Status::Absent,
             calculated: None,
             stored: None,
-            detail: Some(format!(
-                "Not supported by container ({})",
-                header.format.as_str()
-            )),
-        },
+            detail: Some("WavPack stream has no MD5 checksum sub-block recorded".to_string()),
+        })
+    } else {
+        match md5_acc {
+            Some(acc) => acc.finalize(),
+            None => Md5Report {
+                status: Md5Status::NotSupported,
+                calculated: None,
+                stored: None,
+                detail: Some(format!(
+                    "Not supported by container ({})",
+                    header.format.as_str()
+                )),
+            },
+        }
     };
+    if header.format == AudioFormat::WavPack && md5.status == Md5Status::Absent {
+        md5.detail = Some("WavPack stream has no MD5 checksum sub-block recorded".to_string());
+    }
     if peak < silence_floor(bits) {
         return (
             json!({
@@ -558,13 +607,18 @@ fn analyze_stream_metrics<R: Read + Seek>(
         );
     }
     if md5.status == Md5Status::Mismatch {
+        let mismatch_msg = if header.format == AudioFormat::WavPack {
+            "WavPack MD5 does not match the decoded audio - file corrupt or modified"
+        } else {
+            "STREAMINFO MD5 does not match the decoded audio \u{2014} file corrupt or modified"
+        };
         return (
             json!({
                 "archivo": filename,
                 "ruta": path_str,
                 "meta": meta,
                 "md5": md5,
-                "error": "STREAMINFO MD5 does not match the decoded audio — file corrupt or modified",
+                "error": mismatch_msg,
             }),
             None,
         );
@@ -720,7 +774,7 @@ fn analyze_file_phase3a_impl(
             return json!({
                 "archivo": filename,
                 "ruta": path_str,
-                "error": "Not a valid FLAC, WAV, or AIFF signature",
+                "error": "Not a valid FLAC, WAV, AIFF, ALAC, or WavPack signature",
             });
         }
     };
@@ -731,17 +785,17 @@ fn analyze_file_phase3a_impl(
             return json!({
                 "archivo": filename,
                 "ruta": path_str,
-                "error": "Not a valid FLAC, WAV, or AIFF signature",
+                "error": "Not a valid FLAC, WAV, AIFF, ALAC, or WavPack signature",
             });
         }
     };
-    let header = match parse_audio_header_reader(&mut reader) {
+    let header = match parse_audio_header_from_open_file(path, &mut reader) {
         Ok(h) => h,
         Err(msg) => {
             return json!({
                 "archivo": filename,
                 "ruta": path_str,
-                "error": format!("Could not read {} metadata: {msg}", detected.as_str()),
+                "error": format_container_header_error(detected, &msg, false),
             });
         }
     };
@@ -821,7 +875,7 @@ fn analyze_file_full_with_options_impl(
                 result: json!({
                     "archivo": filename,
                     "ruta": path_str,
-                    "error": "Not a valid FLAC, WAV, or AIFF signature",
+                    "error": "Not a valid FLAC, WAV, AIFF, ALAC, or WavPack signature",
                 }),
                 bundle: None,
                 spectrogram: None,
@@ -836,7 +890,7 @@ fn analyze_file_full_with_options_impl(
                 result: json!({
                     "archivo": filename,
                     "ruta": path_str,
-                    "error": "Not a valid FLAC, WAV, or AIFF signature",
+                    "error": "Not a valid FLAC, WAV, AIFF, ALAC, or WavPack signature",
                 }),
                 bundle: None,
                 spectrogram: None,
@@ -845,7 +899,7 @@ fn analyze_file_full_with_options_impl(
     };
 
     let (header, bundle) = if options.capture_header_bundle {
-        match read_audio_header_bundle_reader(&mut reader, options.capture_picture) {
+        match read_audio_header_bundle_from_open_file(path, &mut reader, options.capture_picture) {
             Ok(b) => {
                 let h = b.header.clone();
                 (h, Some(b))
@@ -855,7 +909,7 @@ fn analyze_file_full_with_options_impl(
                     result: json!({
                         "archivo": filename,
                         "ruta": path_str,
-                        "error": format!("Could not read {} metadata: {msg}", detected.as_str()),
+                        "error": format_container_header_error(detected, &msg, false),
                     }),
                     bundle: None,
                     spectrogram: None,
@@ -863,14 +917,14 @@ fn analyze_file_full_with_options_impl(
             }
         }
     } else {
-        match parse_audio_header_reader(&mut reader) {
+        match parse_audio_header_from_open_file(path, &mut reader) {
             Ok(h) => (h, None),
             Err(msg) => {
                 return FileAnalysisOutput {
                     result: json!({
                         "archivo": filename,
                         "ruta": path_str,
-                        "error": format!("Could not read {} metadata: {msg}", detected.as_str()),
+                        "error": format_container_header_error(detected, &msg, false),
                     }),
                     bundle: None,
                     spectrogram: None,
@@ -1019,7 +1073,7 @@ fn analyze_flac_bytes_impl(
             return json!({
                 "archivo": filename,
                 "ruta": filename,
-                "error": "Not a valid FLAC, WAV, or AIFF signature",
+                "error": "Not a valid FLAC, WAV, AIFF, ALAC, or WavPack signature",
             });
         }
     };
@@ -1029,7 +1083,7 @@ fn analyze_flac_bytes_impl(
             return json!({
                 "archivo": filename,
                 "ruta": filename,
-                "error": format!("Could not read {} metadata: {msg}", detected.as_str()),
+                "error": format_container_header_error(detected, &msg, false),
             });
         }
     };
@@ -1074,7 +1128,7 @@ pub fn analyze_flac_bytes_with_spectrogram(
                 json!({
                     "archivo": filename,
                     "ruta": filename,
-                    "error": "Not a valid FLAC, WAV, or AIFF signature",
+                    "error": "Not a valid FLAC, WAV, AIFF, ALAC, or WavPack signature",
                 }),
                 None,
             );
@@ -1087,7 +1141,7 @@ pub fn analyze_flac_bytes_with_spectrogram(
                 json!({
                     "archivo": filename,
                     "ruta": filename,
-                    "error": format!("Could not read {} metadata: {msg}", detected.as_str()),
+                    "error": format_container_header_error(detected, &msg, false),
                 }),
                 None,
             );

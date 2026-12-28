@@ -1776,7 +1776,7 @@ fn build_cover_page(
     page
 }
 
-/// Strip supported audio extensions (`.flac`, `.wav`, `.aif`, `.aiff`) and
+/// Strip supported audio extensions (`.flac`, `.wav`, `.aif`, `.aiff`, `.m4a`, `.wv`) and
 /// common leading disc/track numbering prefixes
 /// (`01-01 `, `1-02 - `, `01. `, `01 - `, `01_`, zero-padded `01 `) for clean
 /// display titles while preserving numeric song titles (`1989`, `7 Rings`, `24K Magic`, `2-Step`).
@@ -2580,10 +2580,8 @@ where
         .into_bytes(),
     );
 
-    let is_single_track = analyzed_path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
-        || normalize_path_fs(analyzed_path).is_file();
+    let is_single_track =
+        is_supported_audio_path(analyzed_path) || normalize_path_fs(analyzed_path).is_file();
     let mut built_pages: Vec<PageBuilder> = Vec::with_capacity(ordered.len() + 3);
     built_pages.push(build_cover_page(&cover_target_label, is_single_track, &ordered));
 
