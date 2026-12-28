@@ -1427,6 +1427,7 @@ test('Desktop v4.3.1 UX: scrollbar ergonomics CSS, album issue percentage format
       navigateView,
       enterAlbumSelectMode,
       refreshCurrentView,
+      getTrackContainerLabel,
     } = app;
 
     // 3a) Percentage formatting helper edge cases
@@ -1579,6 +1580,59 @@ test('Desktop v4.3.1 UX: scrollbar ergonomics CSS, album issue percentage format
     await navigateView('tracks');
     assert.equal(state.lastOpenedAlbumId, null, 'Changing sidebar section must clear last-opened highlight');
     assert.equal(vp.scrollTop, 0, 'Changing sidebar section must reset scrollTop to 0');
+
+    // Stage 2: ALAC & WavPack EN/ES core evidence, primary findings, and truncated stream note
+    assert.equal(
+      translateCoreEvidence('es', 'Not supported by container (ALAC)'),
+      'No soportado por el contenedor (ALAC)',
+    );
+    assert.equal(
+      translateCoreEvidence('es', 'WavPack MD5 verified (match)'),
+      'MD5 de WavPack verificado (coincide)',
+    );
+    assert.equal(
+      translateCoreEvidence('es', 'WavPack stream has no MD5 checksum sub-block recorded'),
+      'El flujo WavPack no tiene sub-bloque de suma MD5 registrado',
+    );
+    assert.equal(
+      translateCoreEvidence('es', 'WavPack MD5 does not match the decoded audio - file corrupt or modified'),
+      'El MD5 de WavPack no coincide con el audio decodificado - archivo corrupto o modificado',
+    );
+    assert.equal(
+      translateCoreEvidence('es', 'Lossy AAC inside .m4a container (not ALAC lossless)'),
+      'AAC con pérdida dentro de contenedor .m4a (no es ALAC lossless)',
+    );
+    assert.equal(
+      translateCoreEvidence('es', 'WavPack hybrid lossy stream (missing .wvc correction file)'),
+      'Flujo híbrido lossy de WavPack (falta archivo de corrección .wvc)',
+    );
+    assert.equal(
+      translateCoreEvidence('es', 'Unsupported non-ALAC codec inside .m4a container (Opus)'),
+      'Códec no ALAC no compatible dentro del contenedor .m4a (Opus)',
+    );
+    assert.equal(
+      translateCoreEvidence('es', 'ALAC decode error: bad packet'),
+      'Error de decodificación ALAC: bad packet',
+    );
+    assert.equal(
+      translateCoreEvidence('es', 'Could not decode the audio: ALAC decode error: bad packet'),
+      'Error de decodificación ALAC: bad packet',
+    );
+    assert.equal(
+      translateCoreEvidence('es', 'WavPack decode error: CRC mismatch'),
+      'Error de decodificación WavPack: CRC mismatch',
+    );
+    assert.equal(
+      translateCoreEvidence('es', 'Could not decode the audio: WavPack decode error: CRC mismatch'),
+      'Error de decodificación WavPack: CRC mismatch',
+    );
+    assert.equal(translatePrimaryFinding('es', 'Lossy AAC (.m4a)'), 'AAC lossy (.m4a)');
+    assert.equal(translatePrimaryFinding('es', 'WavPack hybrid (no .wvc)'), 'WavPack híbrido (sin .wvc)');
+    assert.equal(getTrackContainerLabel({ format: 'WavPack' }), 'WavPack');
+    assert.equal(getTrackContainerLabel({ format: 'WAVPACK' }), 'WavPack');
+    assert.equal(getTrackContainerLabel({ raw_result: { meta: { format: 'WavPack' } } }), 'WavPack');
+    assert.equal(getTrackContainerLabel({ filename: '01.wv' }), 'WavPack');
+    assert.equal(getTrackContainerLabel({ format: 'alac' }), 'ALAC');
   } finally {
     await new Promise((r) => setTimeout(r, 120));
     globalThis.document = prevGlobals.document;

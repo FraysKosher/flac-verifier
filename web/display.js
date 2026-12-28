@@ -128,11 +128,20 @@ export const fmtDepthMeta = (meta, lang = 'en') => {
   return meta.is_float_pcm ? `${base} float` : base;
 };
 export const containerLabel = (e) => {
-  const explicit = String(e?.meta?.format || '').trim().toUpperCase();
-  if (explicit) return explicit;
+  const explicit = String(e?.meta?.format || '').trim();
+  if (explicit) {
+    const low = explicit.toLowerCase();
+    if (low === 'wavpack') return 'WavPack';
+    if (low === 'flac' || low === 'wav' || low === 'aiff' || low === 'alac') {
+      return low.toUpperCase();
+    }
+    return explicit;
+  }
   const name = String(e?.archivo || e?.ruta || '').toLowerCase();
   if (name.endsWith('.wav')) return 'WAV';
   if (name.endsWith('.aiff') || name.endsWith('.aif')) return 'AIFF';
+  if (name.endsWith('.m4a')) return 'ALAC';
+  if (name.endsWith('.wv')) return 'WavPack';
   return 'FLAC';
 };
 export const fmtRate = (r, _lang = 'en') => (typeof r !== 'number' || r <= 0 ? DASH

@@ -10,7 +10,7 @@ const IGNORED_SCAN_DIRS = new Set([
   "#recycle",
 ]);
 
-const SUPPORTED_AUDIO_RE = /\.(flac|wav|aiff?)$/i;
+const SUPPORTED_AUDIO_RE = /\.(flac|wav|aiff?|m4a|wv)$/i;
 
 export function isSupportedAudioName(name) {
   return SUPPORTED_AUDIO_RE.test(String(name || ""));

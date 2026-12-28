@@ -137,7 +137,7 @@ const EN = {
   "welcome.sub": "Connect a root music folder to discover and audit every album recursively in the background, or run a one-off check with Quick Drop.",
   "welcome.addBtn": "Add Music Library Folder...",
   "welcome.dropBtn": "Open Quick Drop",
-  "welcome.hint": "Tip: drag and drop any .flac file or album folder onto this window at any time.",
+  "welcome.hint": "Tip: drag and drop any lossless audio file (.flac, .wav, .aiff, .m4a, .wv) or album folder onto this window at any time.",
 
   "albums.empty": "No albums match the current filter.",
   "albums.actionsTitle": "Album actions",
@@ -203,11 +203,11 @@ const EN = {
   "ctx.clearSelection": "Clear selection",
 
   "drop.heading": "Quick Forensic Drop",
-  "drop.subheading": "Run a one-off audit on a single FLAC file, album, or multi-album folder without indexing your persistent library.",
-  "drop.zoneTitle": "Drop a .flac file, album, or multi-album folder here",
+  "drop.subheading": "Run a one-off audit on a single lossless audio file, album, or multi-album folder without indexing your persistent library.",
+  "drop.zoneTitle": "Drop an audio file (.flac, .wav, .aiff, .m4a, .wv), album, or multi-album folder here",
   "drop.zoneSub": "One-off audit only · does not index your library · leaves source files untouched",
   "drop.selectFolder": "Select folder...",
-  "drop.selectFlac": "Select .flac...",
+  "drop.selectFlac": "Select audio file...",
   "drop.genPdf": "Generate PDF report",
   "drop.ignoreCache": "Ignore cache",
   "drop.workers": "Workers",
@@ -235,7 +235,7 @@ const EN = {
   "drop.removeRecentTitle": "Remove from recently checked list",
   "drop.removeRecentAria": "Remove {label} from recently checked list",
   "drop.scrimTitle": "Drop to run Quick Forensic Audit",
-  "drop.scrimSub": "One-off audit only - does not index your full library · supports .flac files, albums, or folders",
+  "drop.scrimSub": "One-off audit only - does not index your full library · supports .flac, .wav, .aiff, .m4a, .wv files, albums, or folders",
 
   "insp.header": "Forensic Inspector",
   "insp.closeTitle": "Close inspector (Esc)",
@@ -670,7 +670,7 @@ const ES = {
   "welcome.sub": "Conecta una carpeta raíz de música para descubrir y auditar cada álbum recursivamente en segundo plano, o ejecuta una comprobación puntual con Análisis rápido.",
   "welcome.addBtn": "Añadir carpeta de biblioteca...",
   "welcome.dropBtn": "Abrir Análisis rápido",
-  "welcome.hint": "Consejo: arrastra y suelta cualquier archivo .flac o carpeta de álbum sobre esta ventana en cualquier momento.",
+  "welcome.hint": "Consejo: arrastra y suelta cualquier archivo lossless (.flac, .wav, .aiff, .m4a, .wv) o carpeta de álbum sobre esta ventana en cualquier momento.",
 
   "albums.empty": "Ningún álbum coincide con el filtro actual.",
   "albums.actionsTitle": "Acciones del álbum",
@@ -736,11 +736,11 @@ const ES = {
   "ctx.clearSelection": "Limpiar selección",
 
   "drop.heading": "Análisis rápido forense",
-  "drop.subheading": "Ejecuta una auditoría puntual sobre un archivo FLAC, un álbum o una carpeta multiálbum sin indexar tu biblioteca persistente.",
-  "drop.zoneTitle": "Suelta aquí un archivo .flac, álbum o carpeta multiálbum",
+  "drop.subheading": "Ejecuta una auditoría puntual sobre un archivo lossless, un álbum o una carpeta multiálbum sin indexar tu biblioteca persistente.",
+  "drop.zoneTitle": "Suelta aquí un archivo (.flac, .wav, .aiff, .m4a, .wv), álbum o carpeta multiálbum",
   "drop.zoneSub": "Solo auditoría puntual · no indexa tu biblioteca · deja intactos los archivos fuente",
   "drop.selectFolder": "Elegir carpeta...",
-  "drop.selectFlac": "Elegir .flac...",
+  "drop.selectFlac": "Elegir archivo...",
   "drop.genPdf": "Generar informe PDF",
   "drop.ignoreCache": "Ignorar caché",
   "drop.workers": "Hilos",
@@ -768,7 +768,7 @@ const ES = {
   "drop.removeRecentTitle": "Quitar de la lista reciente",
   "drop.removeRecentAria": "Quitar {label} de la lista reciente",
   "drop.scrimTitle": "Suelta para ejecutar auditoría forense rápida",
-  "drop.scrimSub": "Solo auditoría puntual - no indexa toda la biblioteca · admite archivos .flac, álbumes o carpetas",
+  "drop.scrimSub": "Solo auditoría puntual - no indexa toda la biblioteca · admite archivos .flac, .wav, .aiff, .m4a, .wv, álbumes o carpetas",
 
   "insp.header": "Inspector forense",
   "insp.closeTitle": "Cerrar inspector (Esc)",
@@ -1234,6 +1234,8 @@ export function translateTechGlossaryTerm(lang, term) {
 const EXACT_FINDING_ES = {
   "Corrupt MD5": "MD5 corrupto",
   "Digital silence": "Silencio digital",
+  "Lossy AAC (.m4a)": "AAC lossy (.m4a)",
+  "WavPack hybrid (no .wvc)": "WavPack híbrido (sin .wvc)",
   "Decode error": "Error de decodificación",
   "AI · Neural vocoder": "IA · Vocoder neuronal",
   "Spectral folding BWE": "Plegado espectral BWE",
@@ -1373,6 +1375,22 @@ const EXACT_CORE_ES = {
     "Análisis cancelado",
   "STREAMINFO MD5 verified (match)":
     "STREAMINFO MD5 verificado (coincide)",
+  "WavPack MD5 verified (match)":
+    "MD5 de WavPack verificado (coincide)",
+  "WavPack stream has no MD5 checksum sub-block recorded":
+    "El flujo WavPack no tiene sub-bloque de suma MD5 registrado",
+  "WavPack MD5 does not match the decoded audio - file corrupt or modified":
+    "El MD5 de WavPack no coincide con el audio decodificado - archivo corrupto o modificado",
+  "Lossy AAC inside .m4a container (not ALAC lossless)":
+    "AAC con pérdida dentro de contenedor .m4a (no es ALAC lossless)",
+  "WavPack hybrid lossy stream (missing .wvc correction file)":
+    "Flujo híbrido lossy de WavPack (falta archivo de corrección .wvc)",
+  "Not a valid FLAC, WAV, AIFF, ALAC, or WavPack signature":
+    "No es una firma válida de FLAC, WAV, AIFF, ALAC o WavPack",
+  "WavPack DSD streams are not supported (PCM only)":
+    "Los flujos WavPack DSD no son compatibles (solo PCM)",
+  "Not supported by container (ALAC)":
+    "No soportado por el contenedor (ALAC)",
   "32-bit float PCM container: integer bit-depth padding check skipped":
     "Contenedor PCM flotante de 32 bits: comprobación de relleno entero omitida",
   "Analogue high-res roll-off with a continuous ultrasonic floor":
@@ -1633,16 +1651,24 @@ const CORE_REGEX_ES = [
     (_, detail) => `Envoltorio ID3v2/ID3v1 detectado (${detail})`,
   ],
   [
-    /^Could not read FLAC metadata: (.+)$/,
-    (_, err) => `No se pudieron leer los metadatos FLAC: ${err}`,
+    /^Could not read (FLAC|WAV|AIFF|ALAC|WavPack) metadata: (.+)$/,
+    (_, fmt, err) => `No se pudieron leer los metadatos ${fmt}: ${err}`,
   ],
   [
-    /^Could not decode the audio: truncated FLAC stream: (.+); file ended before completing declared audio frames$/,
-    (_, detail) => `No se pudo decodificar el audio: flujo FLAC truncado (${detail}); el archivo terminó antes de completar las tramas de audio declaradas`,
+    /^Could not decode the audio: truncated (FLAC|WAV|AIFF|ALAC|WavPack) stream: (.+); file ended before completing declared audio frames$/,
+    (_, fmt, detail) => `No se pudo decodificar el audio: flujo ${fmt} truncado (${detail}); el archivo terminó antes de completar las tramas de audio declaradas`,
   ],
   [
-    /^Could not decode the audio: truncated FLAC stream: (.+)$/,
-    (_, detail) => `No se pudo decodificar el audio: flujo FLAC truncado (${detail})`,
+    /^Could not decode the audio: truncated (FLAC|WAV|AIFF|ALAC|WavPack) stream: (.+)$/,
+    (_, fmt, detail) => `No se pudo decodificar el audio: flujo ${fmt} truncado (${detail})`,
+  ],
+  [
+    /^(?:Could not decode the audio: )?(FLAC|WAV|AIFF|ALAC|WavPack) decode error: (.+)$/,
+    (_, fmt, msg) => `Error de decodificación ${fmt}: ${msg}`,
+  ],
+  [
+    /^Unsupported non-ALAC codec inside \.m4a container \(([^)]+)\)$/,
+    (_, codec) => `Códec no ALAC no compatible dentro del contenedor .m4a (${codec})`,
   ],
   [
     /^Spectral ceiling ([\d.]+ kHz)(?: \((\d+%) of Nyquist\))?$/,
@@ -1751,10 +1777,6 @@ const CORE_REGEX_ES = [
   [
     /^Not supported by container \(([^)]+)\)$/,
     (_, fmt) => `No soportado por el contenedor (${fmt})`,
-  ],
-  [
-    /^Could not decode the audio: truncated (WAV|AIFF) stream: (.+); file ended before completing declared audio frames$/,
-    (_, fmt, detail) => `No se pudo decodificar el audio: flujo ${fmt} truncado (${detail}); el archivo terminó antes de completar las tramas de audio declaradas`,
   ],
 ];
 

@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use flac_verifier_core::audio_io::{
-    detect_format_reader, is_supported_audio_path, read_audio_header_bundle_reader,
+    detect_format_reader, is_supported_audio_path, read_audio_header_bundle_from_open_file,
 };
 use flac_verifier_core::batch::{
     collect_flac_files, run_batch_two_phase_with_options, BatchOptions, MAX_WORKERS,
@@ -42,7 +42,10 @@ use std::sync::mpsc;
 
 use crate::covers;
 use crate::library_db::LibraryDb;
-use crate::paths::{basename_of, discover_albums, normalize_path, parent_dir_of, path_key};
+use crate::paths::{
+    basename_of, discover_albums, discover_albums_quick_drop, normalize_path, parent_dir_of,
+    path_key,
+};
 use crate::spectrogram_bridge::{
     get_interactive_spectrogram, persist_spectrogram_grid_to_cache, try_get_cached_grid,
 };
@@ -907,17 +910,17 @@ impl ScanManager {
         let album_targets: Vec<String> = if Path::new(&norm_target).is_file() {
             if !is_supported_audio_path(Path::new(&norm_target)) {
                 return Err(
-                    "Selected file is not a supported lossless audio file (.flac, .wav, .aif, .aiff)"
+                    "Selected file is not a supported lossless audio file (.flac, .wav, .aif, .aiff, .m4a, .wv)"
                         .to_string(),
                 );
             }
             vec![norm_target.clone()]
         } else {
-            let discovered = discover_albums(&norm_target);
+            let discovered = discover_albums_quick_drop(&norm_target);
             let dirs: Vec<String> = discovered.into_iter().map(|d| d.folder_path).collect();
             if dirs.is_empty() {
                 return Err(
-                    "No supported audio files found in selected folder (.flac, .wav, .aif, .aiff)"
+                    "No supported audio files found in selected folder (.flac, .wav, .aif, .aiff, .m4a, .wv)"
                         .to_string(),
                 );
             }
@@ -1686,7 +1689,9 @@ fn process_library_track_job(
             if let Ok(file) = retry_io(|| File::open(&norm)) {
                 let mut reader = BufReader::with_capacity(64 * 1024, file);
                 if matches!(detect_format_reader(&mut reader), Ok(Some(_))) {
-                    if let Ok(bundle) = read_audio_header_bundle_reader(&mut reader, true) {
+                    if let Ok(bundle) =
+                        read_audio_header_bundle_from_open_file(&job.path, &mut reader, true)
+                    {
                         let has_md5 = bundle.header.md5_supported
                             && bundle.header.md5_bytes.iter().any(|&b| b != 0);
                         let md5_hex = has_md5.then(|| hex_lower(&bundle.header.md5_bytes));

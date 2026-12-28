@@ -2668,11 +2668,20 @@ function detachVirtualScroll() {
 }
 
 function getTrackContainerLabel(tr) {
-  const explicit = String(tr?.format || tr?.raw_result?.meta?.format || "").trim().toUpperCase();
-  if (explicit) return explicit;
+  const explicit = String(tr?.format || tr?.raw_result?.meta?.format || "").trim();
+  if (explicit) {
+    const low = explicit.toLowerCase();
+    if (low === "wavpack") return "WavPack";
+    if (low === "flac" || low === "wav" || low === "aiff" || low === "alac") {
+      return low.toUpperCase();
+    }
+    return explicit;
+  }
   const p = String(tr?.file_path || tr?.filename || "").toLowerCase();
   if (p.endsWith(".wav")) return "WAV";
   if (p.endsWith(".aiff") || p.endsWith(".aif")) return "AIFF";
+  if (p.endsWith(".m4a")) return "ALAC";
+  if (p.endsWith(".wv")) return "WavPack";
   if (p.endsWith(".flac")) return "FLAC";
   return "";
 }
@@ -3424,8 +3433,8 @@ function renderInspector(tr, opts = {}) {
   const verdictDisplay = translateVerdict(state.lang, verdictUpper, false);
   const isProbLossless = verdictUpper === "PROBABLY LOSSLESS";
   const probPassTip = isProbLossless ? t(state.lang, "verdictTip.PROBABLY LOSSLESS") : "";
-  const hasTruncatedError = evidence.some((e) => /truncated (?:flac|wav|aiff) stream/i.test(String(e?.text || "")))
-    || /truncated (?:flac|wav|aiff) stream/i.test(String(tr.raw_result?.error || ""));
+  const hasTruncatedError = evidence.some((e) => /truncated (?:flac|wav|aiff|alac|wavpack) stream/i.test(String(e?.text || "")))
+    || /truncated (?:flac|wav|aiff|alac|wavpack) stream/i.test(String(tr.raw_result?.error || ""));
   const containerLabel = getTrackContainerLabel(tr) || "FLAC";
   const floatPcm = isTrackFloatPcm(tr);
   const depthText = tr.bit_depth
@@ -3859,7 +3868,7 @@ function parseQuickDropTrackNum(filename) {
 }
 
 function cleanQuickDropTrackTitle(filename) {
-  const stem = String(filename || "").replace(/^.*[\\/]/, "").replace(/\.(flac|wav|aiff?)$/i, "");
+  const stem = String(filename || "").replace(/^.*[\\/]/, "").replace(/\.(flac|wav|aiff?|m4a|wv)$/i, "");
   // 1. Disc-track prefix: "01-01 Song", "1-02 - Song", "02.07. Song".
   const dt = stem.match(/^\s*\d{1,2}\s*[-.]\s*\d{1,3}[\s._)\-–—]+(.+)$/);
   if (dt && dt[1].trim() && !/^\d+$/.test(dt[1].trim())) return dt[1].trim();
@@ -3916,6 +3925,8 @@ function normalizeQuickDropResult(ev, albumFolder, albumIndex = 0) {
   let finding = "Check evidence";
   if (md5.estado === "mismatch") finding = "Corrupt MD5";
   else if (isSilenceErr) finding = "Digital silence";
+  else if (errStr === "Lossy AAC inside .m4a container (not ALAC lossless)") finding = "Lossy AAC (.m4a)";
+  else if (errStr === "WavPack hybrid lossy stream (missing .wvc correction file)") finding = "WavPack hybrid (no .wvc)";
   else if (errStr) finding = "Decode error";
   else if (hasCode("neural_vocoder_artifacts")) {
     const sp = Number(esp.vocoder_comb_spacing_hz || 0);
@@ -5404,4 +5415,5 @@ export {
   clearLastOpenedAlbumHighlight,
   setAlbumsSort,
   navigateView,
+  getTrackContainerLabel,
 };

@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flac_verifier_core::alac_io::is_lossless_m4a_path;
 use flac_verifier_core::audio_io::{is_supported_audio_filename, is_supported_audio_path};
 use flac_verifier_core::batch::{is_appledouble_stub, natural_sort_key};
 
@@ -340,9 +341,37 @@ pub fn parent_dir_of(path: &str) -> String {
         .unwrap_or_default()
 }
 
+fn is_m4a_filename(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("m4a"))
+}
+
+fn is_m4a_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m4a"))
+}
+
 /// Recursively discovers album folders containing supported lossless audio files
-/// (`.flac`, `.wav`, `.aif`, `.aiff`) matching `library_db.py::discover_albums`.
+/// (`.flac`, `.wav`, `.aif`, `.aiff`, ALAC `.m4a`, `.wv`) matching
+/// `library_db.py::discover_albums`.
+///
+/// Lossy AAC / non-ALAC `.m4a` files are silently skipped so they are excluded
+/// from library indexing just like `.mp3` files.
 pub fn discover_albums(root_path: &str) -> Vec<DiscoveredAlbum> {
+    discover_albums_with_options(root_path, true)
+}
+
+/// Recursively discovers album folders for Quick Drop one-off auditing.
+///
+/// Unlike `discover_albums`, this keeps `.m4a` files in dropped folders
+/// (`skip_lossy_m4a = false`) so the forensic engine explicitly surfaces
+/// `"Lossy AAC inside .m4a container (not ALAC lossless)"` in Quick Drop.
+pub fn discover_albums_quick_drop(root_path: &str) -> Vec<DiscoveredAlbum> {
+    discover_albums_with_options(root_path, false)
+}
+
+fn discover_albums_with_options(root_path: &str, skip_lossy_m4a: bool) -> Vec<DiscoveredAlbum> {
     let norm_root = normalize_path(root_path);
     if norm_root.is_empty() {
         return Vec::new();
@@ -353,6 +382,9 @@ pub fn discover_albums(root_path: &str) -> Vec<DiscoveredAlbum> {
     };
     if meta.is_file() {
         if !is_supported_audio_path(root) || is_appledouble_stub(root) {
+            return Vec::new();
+        }
+        if skip_lossy_m4a && is_m4a_path(root) && !is_lossless_m4a_path(root) {
             return Vec::new();
         }
         let parent = parent_dir_of(&norm_root);
@@ -368,11 +400,11 @@ pub fn discover_albums(root_path: &str) -> Vec<DiscoveredAlbum> {
     }
 
     let mut albums = Vec::new();
-    walk_dir_albums(root, &mut albums);
+    walk_dir_albums(root, &mut albums, skip_lossy_m4a);
     albums
 }
 
-fn walk_dir_albums(dir: &Path, out: &mut Vec<DiscoveredAlbum>) {
+fn walk_dir_albums(dir: &Path, out: &mut Vec<DiscoveredAlbum>, skip_lossy_m4a: bool) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
@@ -398,6 +430,13 @@ fn walk_dir_albums(dir: &Path, out: &mut Vec<DiscoveredAlbum>) {
             }
             subdirs.push((name, entry.path()));
         } else if ft.is_file() && is_supported_audio_filename(&name) {
+            let entry_path = entry.path();
+            if is_appledouble_stub(&entry_path) {
+                continue;
+            }
+            if skip_lossy_m4a && is_m4a_filename(&name) && !is_lossless_m4a_path(&entry_path) {
+                continue;
+            }
             flac_names.push(name);
         }
     }
@@ -421,7 +460,7 @@ fn walk_dir_albums(dir: &Path, out: &mut Vec<DiscoveredAlbum>) {
 
     subdirs.sort_by_cached_key(|(name, _)| natural_sort_key(name));
     for (_, sub) in subdirs {
-        walk_dir_albums(&sub, out);
+        walk_dir_albums(&sub, out, skip_lossy_m4a);
     }
 }
 

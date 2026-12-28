@@ -101,6 +101,10 @@ test('two-axis Stream Integrity (MD5) and Origin Analysis helpers preserve label
   assert.equal(integrityAxisLabel({}), '-');
   assert.equal(containerLabel({ meta: { format: 'WAV' } }), 'WAV');
   assert.equal(containerLabel({ meta: { format: 'AIFF' } }), 'AIFF');
+  assert.equal(containerLabel({ meta: { format: 'ALAC' } }), 'ALAC');
+  assert.equal(containerLabel({ meta: { format: 'WavPack' } }), 'WavPack');
+  assert.equal(containerLabel({ archivo: '01.m4a' }), 'ALAC');
+  assert.equal(containerLabel({ archivo: '02.wv' }), 'WavPack');
   assert.equal(containerLabel({ meta: {} }), 'FLAC');
   assert.equal(fmtDepthMeta({ bits_per_sample: 32, is_float_pcm: true }), '32 bit float');
   assert.equal(fmtDepthMeta({ bits_per_sample: 32, is_float_pcm: true }, 'es'), '32 bits float');

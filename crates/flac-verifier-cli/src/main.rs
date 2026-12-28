@@ -6,9 +6,9 @@
 //! - `--path <file_or_dir>` Full `motor_flac.py`-compatible two-phase NDJSON protocol
 //!   (`inicio` -> `resultado`... -> `fin` / `error`), with LPT worker pool
 //!   (`--workers`), cache (`--no-cache`), and album coherence.
-//! - `--analyze <f1.flac> ...`    Full Engine 17.6 analysis (NDJSON, supports `--workers N`).
-//! - `--batch <f1.flac> ...`      Full Engine 17.6 analysis + album coherence (`{updated, results}`).
-//! - `--phase1 <f1.flac> ...`     Stream-decode FLAC files and emit Phase 1 JSON lines.
+//! - `--analyze <f1> ...`         Full Engine 18.0 analysis (NDJSON, supports `--workers N`).
+//! - `--batch <f1> ...`           Full Engine 18.0 analysis + album coherence (`{updated, results}`).
+//! - `--phase1 <f1> ...`          Stream-decode audio files and emit Phase 1 JSON lines.
 //! - `--phase3a|--phase3b|--phase3c1` Pre-verdict metrics (for phase parity scripts).
 //! - `--phase2-score`             Finalize verdict on stdin JSON lines.
 //! - `--phase2-coherence`         Apply album coherence to a stdin JSON array.
@@ -774,10 +774,10 @@ fn run_cli(args: &[String]) -> ExitCode {
             "flac-verifier-rs ({RUST_PORT_PHASE})\n\
              Usage:\n  \
                flac-verifier-rs --path <file_or_dir> [--mode full|center|seconds] [--seconds N] [--workers N] [--no-cache] [--png] [--pdf] [--include-drive-path] [--hide-folder-names] [--output-dir <dir>]\n  \
-               flac-verifier-rs --analyze [--mode full|center|seconds] [--seconds N] [--workers N] <path1.flac|.wav|.aiff> ...\n  \
-               flac-verifier-rs --batch [--mode full|center|seconds] [--seconds N] [--workers N] <path1.flac|.wav|.aiff> ...\n  \
-               flac-verifier-rs --phase1 <path1.flac|.wav|.aiff> ...\n  \
-               flac-verifier-rs --phase3a [--mode full|center|seconds] [--seconds N] <path1.flac|.wav|.aiff> ...\n  \
+               flac-verifier-rs --analyze [--mode full|center|seconds] [--seconds N] [--workers N] <path1.flac|.wav|.aiff|.m4a|.wv> ...\n  \
+               flac-verifier-rs --batch [--mode full|center|seconds] [--seconds N] [--workers N] <path1.flac|.wav|.aiff|.m4a|.wv> ...\n  \
+               flac-verifier-rs --phase1 <path1.flac|.wav|.aiff|.m4a|.wv> ...\n  \
+               flac-verifier-rs --phase3a [--mode full|center|seconds] [--seconds N] <path1.flac|.wav|.aiff|.m4a|.wv> ...\n  \
                flac-verifier-rs --phase2-score < tracks.ndjson\n  \
                flac-verifier-rs --phase2-coherence < batch.json\n  \
                flac-verifier-rs --version"
@@ -1058,5 +1058,481 @@ mod tests {
             assert_eq!(run_cli(&sv(&["--path", &s_path, "--lab-telemetry"])), ExitCode::SUCCESS);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn cli_supports_alac_aac_rejection_wavpack_md5_and_hybrid_wvc_handling() {
+        use flac_verifier_core::alac_io::ERR_AAC_IN_M4A;
+        use flac_verifier_core::bits::Md5Accumulator;
+        use flac_verifier_core::wavpack_io::ERR_WAVPACK_HYBRID_NO_WVC;
+
+        fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let total = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(&total.to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn mp4_fullbox(fourcc: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+            let mut body = Vec::with_capacity(4 + payload.len());
+            body.push(version);
+            body.extend_from_slice(&flags.to_be_bytes()[1..4]);
+            body.extend_from_slice(payload);
+            mp4_box(fourcc, &body)
+        }
+        fn build_aac_m4a() -> Vec<u8> {
+            let ftyp = mp4_box(b"ftyp", b"M4A \x00\x00\x00\x00M4A mp42isom");
+            let mut hdlr_p = Vec::new();
+            hdlr_p.extend_from_slice(&0u32.to_be_bytes());
+            hdlr_p.extend_from_slice(b"soun");
+            hdlr_p.extend_from_slice(&[0u8; 12]);
+            hdlr_p.extend_from_slice(b"Sound\0");
+            let hdlr = mp4_fullbox(b"hdlr", 0, 0, &hdlr_p);
+
+            let mut entry_p = Vec::new();
+            entry_p.extend_from_slice(&[0u8; 6]);
+            entry_p.extend_from_slice(&1u16.to_be_bytes());
+            entry_p.extend_from_slice(&[0u8; 8]);
+            entry_p.extend_from_slice(&2u16.to_be_bytes());
+            entry_p.extend_from_slice(&16u16.to_be_bytes());
+            entry_p.extend_from_slice(&0u32.to_be_bytes());
+            entry_p.extend_from_slice(&(44100u32 << 16).to_be_bytes());
+            let entry = mp4_box(b"mp4a", &entry_p);
+            let mut stsd_p = Vec::new();
+            stsd_p.extend_from_slice(&1u32.to_be_bytes());
+            stsd_p.extend_from_slice(&entry);
+            let stsd = mp4_fullbox(b"stsd", 0, 0, &stsd_p);
+            let stbl = mp4_box(b"stbl", &stsd);
+            let minf = mp4_box(b"minf", &stbl);
+            let mut mdia_p = hdlr;
+            mdia_p.extend_from_slice(&minf);
+            let mdia = mp4_box(b"mdia", &mdia_p);
+            let trak = mp4_box(b"trak", &mdia);
+            let moov = mp4_box(b"moov", &trak);
+            let mut out = ftyp;
+            out.extend_from_slice(&moov);
+            out
+        }
+        fn build_uncompressed_alac_m4a(sr: u32, n_frames: usize) -> Vec<u8> {
+            let frames_per_pkt = 1024usize;
+            let mut packets = Vec::new();
+            let mut durs = Vec::new();
+            let mut pos = 0usize;
+            while pos < n_frames {
+                let nf = frames_per_pkt.min(n_frames - pos);
+                let is_partial = nf != frames_per_pkt;
+                let mut bits_acc = 0u64;
+                let mut bits_used = 0u32;
+                let mut raw = Vec::new();
+                let push_bits = |raw: &mut Vec<u8>, acc: &mut u64, used: &mut u32, v: u64, n: u32| {
+                    for s in (0..n).rev() {
+                        *acc = (*acc << 1) | ((v >> s) & 1);
+                        *used += 1;
+                        if *used == 8 {
+                            raw.push(*acc as u8);
+                            *acc = 0;
+                            *used = 0;
+                        }
+                    }
+                };
+                push_bits(&mut raw, &mut bits_acc, &mut bits_used, 1, 3); // CPE
+                push_bits(&mut raw, &mut bits_acc, &mut bits_used, 0, 4);
+                push_bits(&mut raw, &mut bits_acc, &mut bits_used, 0, 12);
+                push_bits(&mut raw, &mut bits_acc, &mut bits_used, is_partial as u64, 1);
+                push_bits(&mut raw, &mut bits_acc, &mut bits_used, 0, 2);
+                push_bits(&mut raw, &mut bits_acc, &mut bits_used, 1, 1); // uncompressed
+                if is_partial {
+                    push_bits(&mut raw, &mut bits_acc, &mut bits_used, nf as u64, 32);
+                }
+                for i in 0..nf {
+                    let t = ((pos + i) as f64) / (sr as f64);
+                    let l = (12000.0 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()).round() as i16;
+                    let r = -l;
+                    push_bits(&mut raw, &mut bits_acc, &mut bits_used, l as u16 as u64, 16);
+                    push_bits(&mut raw, &mut bits_acc, &mut bits_used, r as u16 as u64, 16);
+                }
+                push_bits(&mut raw, &mut bits_acc, &mut bits_used, 7, 3);
+                if bits_used > 0 {
+                    raw.push((bits_acc << (8 - bits_used)) as u8);
+                }
+                packets.push(raw);
+                durs.push(nf as u32);
+                pos += nf;
+            }
+
+            let mut cookie = Vec::with_capacity(24);
+            cookie.extend_from_slice(&(frames_per_pkt as u32).to_be_bytes());
+            cookie.push(0);
+            cookie.push(16);
+            cookie.extend_from_slice(&[40, 10, 14, 2]);
+            cookie.extend_from_slice(&255u16.to_be_bytes());
+            cookie.extend_from_slice(&0u32.to_be_bytes());
+            cookie.extend_from_slice(&0u32.to_be_bytes());
+            cookie.extend_from_slice(&sr.to_be_bytes());
+            let alac_box = mp4_fullbox(b"alac", 0, 0, &cookie);
+
+            let mut entry_p = Vec::new();
+            entry_p.extend_from_slice(&[0u8; 6]);
+            entry_p.extend_from_slice(&1u16.to_be_bytes());
+            entry_p.extend_from_slice(&[0u8; 8]);
+            entry_p.extend_from_slice(&2u16.to_be_bytes());
+            entry_p.extend_from_slice(&16u16.to_be_bytes());
+            entry_p.extend_from_slice(&0u32.to_be_bytes());
+            entry_p.extend_from_slice(&(sr << 16).to_be_bytes());
+            entry_p.extend_from_slice(&alac_box);
+            let entry = mp4_box(b"alac", &entry_p);
+            let mut stsd_p = Vec::new();
+            stsd_p.extend_from_slice(&1u32.to_be_bytes());
+            stsd_p.extend_from_slice(&entry);
+            let stsd = mp4_fullbox(b"stsd", 0, 0, &stsd_p);
+
+            let mut stts_p = Vec::new();
+            stts_p.extend_from_slice(&(durs.len() as u32).to_be_bytes());
+            for d in &durs {
+                stts_p.extend_from_slice(&1u32.to_be_bytes());
+                stts_p.extend_from_slice(&d.to_be_bytes());
+            }
+            let stts = mp4_fullbox(b"stts", 0, 0, &stts_p);
+
+            let mut stsz_p = Vec::new();
+            stsz_p.extend_from_slice(&0u32.to_be_bytes());
+            stsz_p.extend_from_slice(&(packets.len() as u32).to_be_bytes());
+            for p in &packets {
+                stsz_p.extend_from_slice(&(p.len() as u32).to_be_bytes());
+            }
+            let stsz = mp4_fullbox(b"stsz", 0, 0, &stsz_p);
+
+            let mut stsc_p = Vec::new();
+            stsc_p.extend_from_slice(&1u32.to_be_bytes());
+            stsc_p.extend_from_slice(&1u32.to_be_bytes());
+            stsc_p.extend_from_slice(&(packets.len() as u32).to_be_bytes());
+            stsc_p.extend_from_slice(&1u32.to_be_bytes());
+            let stsc = mp4_fullbox(b"stsc", 0, 0, &stsc_p);
+
+            let ftyp = mp4_box(b"ftyp", b"M4A \x00\x00\x00\x00M4A mp42isom");
+            let mut mdat_payload = Vec::new();
+            for p in &packets {
+                mdat_payload.extend_from_slice(p);
+            }
+            let mdat = mp4_box(b"mdat", &mdat_payload);
+
+            let build_moov = |chunk_off: u32| -> Vec<u8> {
+                let mut hdlr_p = Vec::new();
+                hdlr_p.extend_from_slice(&0u32.to_be_bytes());
+                hdlr_p.extend_from_slice(b"soun");
+                hdlr_p.extend_from_slice(&[0u8; 12]);
+                hdlr_p.extend_from_slice(b"Sound\0");
+                let hdlr = mp4_fullbox(b"hdlr", 0, 0, &hdlr_p);
+
+                let mut stco_p = Vec::new();
+                stco_p.extend_from_slice(&1u32.to_be_bytes());
+                stco_p.extend_from_slice(&chunk_off.to_be_bytes());
+                let stco = mp4_fullbox(b"stco", 0, 0, &stco_p);
+
+                let mut stbl_p = stsd.clone();
+                stbl_p.extend_from_slice(&stts);
+                stbl_p.extend_from_slice(&stsz);
+                stbl_p.extend_from_slice(&stsc);
+                stbl_p.extend_from_slice(&stco);
+                let stbl = mp4_box(b"stbl", &stbl_p);
+                let minf = mp4_box(b"minf", &stbl);
+                let mut mdia_p = hdlr;
+                mdia_p.extend_from_slice(&minf);
+                let mdia = mp4_box(b"mdia", &mdia_p);
+                let trak = mp4_box(b"trak", &mdia);
+                mp4_box(b"moov", &trak)
+            };
+
+            let dummy_moov = build_moov(0);
+            let mdat_data_off = (ftyp.len() + dummy_moov.len() + 8) as u32;
+            let moov = build_moov(mdat_data_off);
+            let mut out = ftyp;
+            out.extend_from_slice(&moov);
+            out.extend_from_slice(&mdat);
+            out
+        }
+        fn push_sub_block(payload: &mut Vec<u8>, func_id: u8, data: &[u8]) {
+            let odd = data.len() % 2 == 1;
+            let word_count = data.len().div_ceil(2);
+            let mut id = func_id & 0x3F;
+            if odd {
+                id |= 0x40;
+            }
+            if word_count > 255 {
+                id |= 0x80;
+                payload.push(id);
+                payload.push((word_count & 0xFF) as u8);
+                payload.push(((word_count >> 8) & 0xFF) as u8);
+                payload.push(((word_count >> 16) & 0xFF) as u8);
+            } else {
+                payload.push(id);
+                payload.push(word_count as u8);
+            }
+            payload.extend_from_slice(data);
+            if odd {
+                payload.push(0);
+            }
+        }
+        fn build_zero_run_wavpack(sr: u32, n_frames: usize, md5_bytes: [u8; 16], hybrid: bool) -> Vec<u8> {
+            // 16-bit mono all-zero stream uses compact zero-run encoding? Better: encode a non-silent
+            // constant amplitude +1/-1? Actually, let's encode non-silent `s = +1` / `-1`?
+            // Use `WvBitWriter` minimal holding_zero=0, ones_count=0 (all 0s) or `s = +1` -> ones_count=1.
+            // To ensure non-silence, emit one block of `n_frames` samples via `ID_WV_BITSTREAM` with
+            // simple literal zero-run? Wait: all-zero triggers digital silence! Let's encode alternating +1024/-1024?
+            // Even easier: use `wv` with 0x0600 median and small values, OR encode `s = 1`?
+            // Wait: with median[0]=0, m0=1 -> code=1 is in [1..1] -> oc=1, rem=0, maxcode=0!
+            // With median[0]=0, let's encode `n_frames` of `w = 0` after 1 sample of `w = 1`?
+            // Simplest: encode `w = 1` for all frames? No, median grows!
+            // Let's use the exact 2-pass encoder for 16-bit mono `[1000 * sin]` so it's valid & non-silent!
+            struct Bw {
+                out: Vec<u8>,
+                sr: u32,
+                bc: u32,
+            }
+            impl Bw {
+                fn put_bit(&mut self, b: u32) {
+                    self.sr |= (b & 1) << self.bc;
+                    self.bc += 1;
+                    if self.bc == 8 {
+                        self.out.push(self.sr as u8);
+                        self.sr = 0;
+                        self.bc = 0;
+                    }
+                }
+                fn put_bits(&mut self, v: u32, n: u32) {
+                    for i in 0..n {
+                        self.put_bit((v >> i) & 1);
+                    }
+                }
+                fn finish(mut self) -> Vec<u8> {
+                    if self.bc > 0 {
+                        self.out.push(self.sr as u8);
+                    }
+                    if self.out.len() % 2 == 1 {
+                        self.out.push(0);
+                    }
+                    self.out
+                }
+            }
+            let samples: Vec<i32> = (0..n_frames)
+                .map(|i| {
+                    let t = (i as f64) / (sr as f64);
+                    (12000.0 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()).round() as i32
+                })
+                .collect();
+            let mut crc = 0xFFFF_FFFFu32;
+            for &s in &samples {
+                crc = crc.wrapping_mul(3).wrapping_add(s as u32);
+            }
+
+            let mut med = [0u32; 3];
+            let mut toks = Vec::with_capacity(n_frames);
+            for &w in &samples {
+                let (code, sign) = if w < 0 { ((!w) as u32, 1u32) } else { (w as u32, 0u32) };
+                let m0 = (med[0] >> 4) + 1;
+                let m1 = (med[1] >> 4) + 1;
+                let m2 = (med[2] >> 4) + 1;
+                let (oc, low, high) = if code < m0 {
+                    med[0] = med[0].saturating_sub(((med[0] + 126) >> 7) * 2);
+                    (0u32, 0u32, m0 - 1)
+                } else if code < m0 + m1 {
+                    med[0] = med[0].wrapping_add(((med[0] + 128) >> 7) * 5);
+                    med[1] = med[1].saturating_sub(((med[1] + 62) >> 6) * 2);
+                    (1u32, m0, m0 + m1 - 1)
+                } else if code < m0 + m1 + m2 {
+                    med[0] = med[0].wrapping_add(((med[0] + 128) >> 7) * 5);
+                    med[1] = med[1].wrapping_add(((med[1] + 64) >> 6) * 5);
+                    med[2] = med[2].saturating_sub(((med[2] + 30) >> 5) * 2);
+                    (2u32, m0 + m1, m0 + m1 + m2 - 1)
+                } else {
+                    let oc = 2 + (code - m0 - m1) / m2;
+                    let l = m0 + m1 + (oc - 2) * m2;
+                    med[0] = med[0].wrapping_add(((med[0] + 128) >> 7) * 5);
+                    med[1] = med[1].wrapping_add(((med[1] + 64) >> 6) * 5);
+                    med[2] = med[2].wrapping_add(((med[2] + 32) >> 5) * 5);
+                    (oc, l, l + m2 - 1)
+                };
+                toks.push((oc, code - low, high - low, sign));
+            }
+            let mut bw = Bw { out: Vec::new(), sr: 0, bc: 0 };
+            let mut m_sim = [0u32; 3];
+            let mut h_zero = false;
+            let mut h_one = false;
+            for idx in 0..toks.len() {
+                let (oc, rem, maxcode, sign) = toks[idx];
+                if (m_sim[0] & !1) == 0 && !h_zero && !h_one {
+                    bw.put_bit(0);
+                }
+                match oc {
+                    0 => m_sim[0] = m_sim[0].saturating_sub(((m_sim[0] + 126) >> 7) * 2),
+                    1 => {
+                        m_sim[0] = m_sim[0].wrapping_add(((m_sim[0] + 128) >> 7) * 5);
+                        m_sim[1] = m_sim[1].saturating_sub(((m_sim[1] + 62) >> 6) * 2);
+                    }
+                    2 => {
+                        m_sim[0] = m_sim[0].wrapping_add(((m_sim[0] + 128) >> 7) * 5);
+                        m_sim[1] = m_sim[1].wrapping_add(((m_sim[1] + 64) >> 6) * 5);
+                        m_sim[2] = m_sim[2].saturating_sub(((m_sim[2] + 30) >> 5) * 2);
+                    }
+                    _ => {
+                        m_sim[0] = m_sim[0].wrapping_add(((m_sim[0] + 128) >> 7) * 5);
+                        m_sim[1] = m_sim[1].wrapping_add(((m_sim[1] + 64) >> 6) * 5);
+                        m_sim[2] = m_sim[2].wrapping_add(((m_sim[2] + 32) >> 5) * 5);
+                    }
+                }
+                if h_zero {
+                    h_zero = false;
+                } else {
+                    let next_nz = toks.get(idx + 1).is_some_and(|n| n.0 > 0);
+                    let base = if h_one { (oc - 1) << 1 } else { oc << 1 };
+                    let raw = base | (next_nz as u32);
+                    if raw < 16 {
+                        for _ in 0..raw { bw.put_bit(1); }
+                        bw.put_bit(0);
+                    } else {
+                        for _ in 0..16 { bw.put_bit(1); }
+                        bw.put_bit(0);
+                        let r2 = raw - 16;
+                        if r2 < 2 {
+                            for _ in 0..r2 { bw.put_bit(1); }
+                            bw.put_bit(0);
+                        } else {
+                            let cb = 32 - r2.leading_zeros();
+                            for _ in 0..cb { bw.put_bit(1); }
+                            bw.put_bit(0);
+                            bw.put_bits(r2, cb - 1);
+                        }
+                    }
+                    h_one = (raw & 1) != 0;
+                    h_zero = !h_one;
+                }
+                if maxcode > 0 {
+                    let bc = 32 - maxcode.leading_zeros();
+                    let ex = (1u64 << bc) - (maxcode as u64) - 1;
+                    if (rem as u64) < ex {
+                        bw.put_bits(rem, bc - 1);
+                    } else {
+                        let sh = rem + (ex as u32);
+                        bw.put_bits(sh >> 1, bc - 1);
+                        bw.put_bit(sh & 1);
+                    }
+                }
+                bw.put_bit(sign);
+            }
+
+            let mut payload = Vec::new();
+            push_sub_block(&mut payload, 0x26, &md5_bytes);
+            push_sub_block(&mut payload, 0x05, &[0u8; 6]);
+            push_sub_block(&mut payload, 0x0A, &bw.finish());
+
+            let flags: u32 = 1 | 0x0000_0004 | (if hybrid { 0x0000_0008 } else { 0 }) | 0x0000_0800 | 0x0000_1000 | (9 << 23);
+            let ck_size = (24 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(8 + ck_size as usize);
+            out.extend_from_slice(b"wvpk");
+            out.extend_from_slice(&ck_size.to_le_bytes());
+            out.extend_from_slice(&0x0410u16.to_le_bytes());
+            out.push(0);
+            out.push(0);
+            out.extend_from_slice(&(n_frames as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(n_frames as u32).to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&payload);
+            out
+        }
+
+        let dir = std::env::temp_dir().join(format!("fv_cli_multiformat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let alac_path = dir.join("01_alac.m4a");
+        let aac_path = dir.join("02_aac.m4a");
+        let wv_path = dir.join("03_wv.wv");
+        let wv_hyb_path = dir.join("04_hybrid.wv");
+        let wvc_dummy_path = dir.join("99_ignored.wvc");
+
+        let alac_bytes = build_uncompressed_alac_m4a(44100, 4096);
+        std::fs::write(&alac_path, &alac_bytes).unwrap();
+        std::fs::write(&aac_path, build_aac_m4a()).unwrap();
+
+        // Compute exact MD5 for the 4096-sample 16-bit mono WavPack stream.
+        let wv_samples: Vec<i32> = (0..4096usize)
+            .map(|i| {
+                let t = (i as f64) / 44100.0;
+                (12000.0 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()).round() as i32
+            })
+            .collect();
+        let mut md5_acc = Md5Accumulator::new(16, [1u8; 16]);
+        let slices: [&[i32]; 1] = [&wv_samples];
+        md5_acc.update_planar(&slices, wv_samples.len());
+        let calc_hex = md5_acc.finalize().calculated.unwrap();
+        let mut md5_bytes = [0u8; 16];
+        for i in 0..16 {
+            md5_bytes[i] = u8::from_str_radix(&calc_hex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        std::fs::write(&wv_path, build_zero_run_wavpack(44100, 4096, md5_bytes, false)).unwrap();
+        std::fs::write(&wv_hyb_path, build_zero_run_wavpack(44100, 4096, md5_bytes, true)).unwrap();
+        std::fs::write(&wvc_dummy_path, b"wvpk").unwrap();
+
+        // 1. Directory collection includes .m4a and .wv while ignoring .wvc.
+        let collected = collect_flac_files(&dir).unwrap();
+        assert_eq!(collected.len(), 4);
+        assert!(!collected.iter().any(|p| p.extension().is_some_and(|e| e == "wvc")));
+
+        // 2. CLI invocation across --analyze, --batch, --phase1, --phase3a, --path, and --help.
+        let s_alac = alac_path.to_string_lossy().into_owned();
+        let s_aac = aac_path.to_string_lossy().into_owned();
+        let s_wv = wv_path.to_string_lossy().into_owned();
+        let s_hyb = wv_hyb_path.to_string_lossy().into_owned();
+        let s_dir = dir.to_string_lossy().into_owned();
+
+        assert_eq!(run_cli(&sv(&["--help"])), ExitCode::SUCCESS);
+        assert_eq!(
+            run_cli(&sv(&["--analyze", "--no-cache", &s_alac, &s_aac, &s_wv, &s_hyb])),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_cli(&sv(&["--batch", "--no-cache", &s_alac, &s_wv])),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(run_cli(&sv(&["--phase1", &s_alac, &s_aac, &s_wv, &s_hyb])), ExitCode::SUCCESS);
+        assert_eq!(run_cli(&sv(&["--phase3a", &s_alac, &s_wv])), ExitCode::SUCCESS);
+        assert_eq!(run_cli(&sv(&["--path", &s_dir, "--no-cache"])), ExitCode::SUCCESS);
+
+        // 3. Verify exact JSON payloads emitted by core functions used by CLI.
+        let results = analyze_files_parallel(
+            &[alac_path.clone(), aac_path.clone(), wv_path.clone(), wv_hyb_path.clone()],
+            SpectralMode::Full,
+            None,
+            1,
+        );
+        assert_eq!(results[0]["meta"]["format"].as_str(), Some("ALAC"));
+        assert_eq!(results[0]["md5"]["estado"].as_str(), Some("not_supported"));
+        assert!(results[0].get("error").is_none(), "ALAC unexpected error: {}", results[0]);
+
+        assert_eq!(results[1]["error"].as_str(), Some(ERR_AAC_IN_M4A));
+
+        assert_eq!(results[2]["meta"]["format"].as_str(), Some("WavPack"));
+        assert_eq!(results[2]["md5"]["estado"].as_str(), Some("match"));
+        assert!(results[2].get("error").is_none(), "WavPack unexpected error: {}", results[2]);
+        assert!(results[2]["evidencias_forenses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("WavPack MD5 verified (match)")));
+
+        assert_eq!(results[3]["error"].as_str(), Some(ERR_WAVPACK_HYBRID_NO_WVC));
+
+        let p1_aac = analyze_file_phase1(&aac_path);
+        assert_eq!(p1_aac.error.as_deref(), Some(ERR_AAC_IN_M4A));
+        let p1_wv = analyze_file_phase1(&wv_path);
+        assert!(p1_wv.error.is_none());
+        assert_eq!(p1_wv.md5.unwrap().status, flac_verifier_core::model::Md5Status::Match);
+        let p1_hyb = analyze_file_phase1(&wv_hyb_path);
+        assert_eq!(p1_hyb.error.as_deref(), Some(ERR_WAVPACK_HYBRID_NO_WVC));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

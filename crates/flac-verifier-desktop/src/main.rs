@@ -616,7 +616,10 @@ async fn fv_pick_flac_file(app: AppHandle, directory: Option<String>) -> Value {
         let mut builder = app
             .dialog()
             .file()
-            .add_filter("Lossless audio (FLAC, WAV, AIFF)", &["flac", "wav", "aif", "aiff"]);
+            .add_filter(
+                "Lossless audio (FLAC, WAV, AIFF, ALAC, WavPack)",
+                &["flac", "wav", "aif", "aiff", "m4a", "wv"],
+            );
         if !dir_s.trim().is_empty() && Path::new(&dir_s).is_dir() {
             builder = builder.set_directory(&dir_s);
         }

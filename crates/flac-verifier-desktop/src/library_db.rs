@@ -3371,11 +3371,16 @@ pub fn derive_primary_finding(
     }
     if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
         if !err.is_empty() {
-            return if err.to_ascii_lowercase().contains("silence") {
-                "Digital silence".to_string()
-            } else {
-                "Decode error".to_string()
-            };
+            if err.to_ascii_lowercase().contains("silence") {
+                return "Digital silence".to_string();
+            }
+            if err == flac_verifier_core::alac_io::ERR_AAC_IN_M4A {
+                return "Lossy AAC (.m4a)".to_string();
+            }
+            if err == flac_verifier_core::wavpack_io::ERR_WAVPACK_HYBRID_NO_WVC {
+                return "WavPack hybrid (no .wvc)".to_string();
+            }
+            return "Decode error".to_string();
         }
     }
 

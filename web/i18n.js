@@ -43,10 +43,10 @@ const EN = {
   'drop.heading': 'Quick Drop',
   'drop.subheading': 'Drop a FLAC album folder or individual tracks to audit authenticity locally in your browser.',
   'drop.zoneAria': 'Drop a FLAC folder or click to choose files',
-  'drop.title': 'Drop a FLAC folder or audio files here',
-  'drop.sub': 'Runs v4.3.0 · Engine 18.0 locally via Rust/WASM SIMD128 · Nothing is uploaded',
+  'drop.title': 'Drop a lossless folder or audio files here',
+  'drop.sub': 'Runs v4.3.0 · Engine 18.0 locally via Rust/WASM SIMD128 · Supports FLAC, WAV, AIFF, ALAC (.m4a), WavPack (.wv)',
   'drop.chooseFolder': 'Choose folder',
-  'drop.chooseFiles': 'Choose FLAC files',
+  'drop.chooseFiles': 'Choose audio files',
   'drop.tryDemo': 'Try an example',
   'drop.loadingDemo': 'Loading demo tracks...',
   'drop.demoSub': '1-click Lossless vs MP3 320k comparison · 12s CC0 audio · runs locally in WASM',
@@ -197,7 +197,7 @@ const EN = {
   'toast.copiedAndOpenedGithub': 'Diagnostic JSON copied and GitHub Issue Form opened',
   'toast.diagExportFailed': 'Diagnostic export failed: {msg}',
 
-  'error.noFlacFiles': 'No supported audio files found. Choose a folder or .flac, .wav, .aif, or .aiff files.',
+  'error.noFlacFiles': 'No supported audio files found. Choose a folder or .flac, .wav, .aif, .aiff, .m4a, or .wv files.',
   'error.demoLoadFailed': 'Could not load the demo tracks ({msg}). If you are offline, choose your own local FLAC files.',
   'error.dropReadFailed': 'Could not read the dropped items: {msg}. Try Choose folder.',
   'error.simdUnsupported': 'Your browser does not support WebAssembly SIMD128, which is required by FLAC Verifier Web (v4.3.0 · Engine 18.0). Update to a modern Chrome, Edge, Firefox, or Safari release, or download the native Desktop app from GitHub Releases.',
@@ -239,10 +239,10 @@ const ES = {
   'drop.heading': 'Análisis rápido',
   'drop.subheading': 'Suelta una carpeta de álbum FLAC o pistas sueltas para auditar su autenticidad en local desde tu navegador.',
   'drop.zoneAria': 'Suelta una carpeta FLAC o haz clic para elegir archivos',
-  'drop.title': 'Suelta aquí una carpeta FLAC o archivos de audio',
-  'drop.sub': 'Ejecuta v4.3.0 · Engine 18.0 en local mediante Rust/WASM SIMD128 · No se sube ningún archivo',
+  'drop.title': 'Suelta aquí una carpeta o archivos lossless',
+  'drop.sub': 'Ejecuta v4.3.0 · Engine 18.0 en local vía Rust/WASM SIMD128 · Admite FLAC, WAV, AIFF, ALAC (.m4a) y WavPack (.wv)',
   'drop.chooseFolder': 'Elegir carpeta',
-  'drop.chooseFiles': 'Elegir archivos FLAC',
+  'drop.chooseFiles': 'Elegir archivos de audio',
   'drop.tryDemo': 'Probar un ejemplo',
   'drop.loadingDemo': 'Cargando pistas de demostración...',
   'drop.demoSub': 'Comparación en 1 clic: Lossless vs MP3 320k · audio CC0 de 12 s · ejecución local en WASM',
@@ -393,7 +393,7 @@ const ES = {
   'toast.copiedAndOpenedGithub': 'JSON diagnóstico copiado y formulario de GitHub abierto',
   'toast.diagExportFailed': 'Error al exportar el diagnóstico: {msg}',
 
-  'error.noFlacFiles': 'No se encontraron archivos de audio compatibles. Elige una carpeta o archivos .flac, .wav, .aif o .aiff.',
+  'error.noFlacFiles': 'No se encontraron archivos de audio compatibles. Elige una carpeta o archivos .flac, .wav, .aif, .aiff, .m4a o .wv.',
   'error.demoLoadFailed': 'No se pudieron cargar las pistas de demostración ({msg}). Si estás sin conexión, elige tus propios archivos FLAC locales.',
   'error.dropReadFailed': 'No se pudieron leer los elementos soltados: {msg}. Prueba con Elegir carpeta.',
   'error.simdUnsupported': 'Tu navegador no admite WebAssembly SIMD128, necesario para FLAC Verifier Web (v4.3.0 · Engine 18.0). Actualiza a una versión moderna de Chrome, Edge, Firefox o Safari, o descarga la app Desktop nativa desde GitHub Releases.',
@@ -626,6 +626,22 @@ const EXACT_CORE_ES = {
     'Análisis cancelado',
   'STREAMINFO MD5 verified (match)':
     'STREAMINFO MD5 verificado (coincide)',
+  'WavPack MD5 verified (match)':
+    'MD5 de WavPack verificado (coincide)',
+  'WavPack stream has no MD5 checksum sub-block recorded':
+    'El flujo WavPack no tiene sub-bloque de suma MD5 registrado',
+  'WavPack MD5 does not match the decoded audio - file corrupt or modified':
+    'El MD5 de WavPack no coincide con el audio decodificado - archivo corrupto o modificado',
+  'Lossy AAC inside .m4a container (not ALAC lossless)':
+    'AAC con pérdida dentro de contenedor .m4a (no es ALAC lossless)',
+  'WavPack hybrid lossy stream (missing .wvc correction file)':
+    'Flujo híbrido lossy de WavPack (falta archivo de corrección .wvc)',
+  'Not a valid FLAC, WAV, AIFF, ALAC, or WavPack signature':
+    'No es una firma válida de FLAC, WAV, AIFF, ALAC o WavPack',
+  'WavPack DSD streams are not supported (PCM only)':
+    'Los flujos WavPack DSD no son compatibles (solo PCM)',
+  'Not supported by container (ALAC)':
+    'No soportado por el contenedor (ALAC)',
   '32-bit float PCM container: integer bit-depth padding check skipped':
     'Contenedor PCM flotante de 32 bits: comprobación de relleno entero omitida',
   'Analogue high-res roll-off with a continuous ultrasonic floor':
@@ -886,16 +902,24 @@ const CORE_REGEX_ES = [
     (_, detail) => `Envoltorio ID3v2/ID3v1 detectado (${detail})`,
   ],
   [
-    /^Could not read FLAC metadata: (.+)$/,
-    (_, err) => `No se pudieron leer los metadatos FLAC: ${err}`,
+    /^Could not read (FLAC|WAV|AIFF|ALAC|WavPack) metadata: (.+)$/,
+    (_, fmt, err) => `No se pudieron leer los metadatos ${fmt}: ${err}`,
   ],
   [
-    /^Could not decode the audio: truncated FLAC stream: (.+); file ended before completing declared audio frames$/,
-    (_, detail) => `No se pudo decodificar el audio: flujo FLAC truncado (${detail}); el archivo terminó antes de completar las tramas de audio declaradas`,
+    /^Could not decode the audio: truncated (FLAC|WAV|AIFF|ALAC|WavPack) stream: (.+); file ended before completing declared audio frames$/,
+    (_, fmt, detail) => `No se pudo decodificar el audio: flujo ${fmt} truncado (${detail}); el archivo terminó antes de completar las tramas de audio declaradas`,
   ],
   [
-    /^Could not decode the audio: truncated FLAC stream: (.+)$/,
-    (_, detail) => `No se pudo decodificar el audio: flujo FLAC truncado (${detail})`,
+    /^Could not decode the audio: truncated (FLAC|WAV|AIFF|ALAC|WavPack) stream: (.+)$/,
+    (_, fmt, detail) => `No se pudo decodificar el audio: flujo ${fmt} truncado (${detail})`,
+  ],
+  [
+    /^(?:Could not decode the audio: )?(FLAC|WAV|AIFF|ALAC|WavPack) decode error: (.+)$/,
+    (_, fmt, msg) => `Error de decodificación ${fmt}: ${msg}`,
+  ],
+  [
+    /^Unsupported non-ALAC codec inside \.m4a container \(([^)]+)\)$/,
+    (_, codec) => `Códec no ALAC no compatible dentro del contenedor .m4a (${codec})`,
   ],
   [
     /^Spectral ceiling ([\d.]+ kHz)(?: \((\d+%) of Nyquist\))?$/,
@@ -1004,10 +1028,6 @@ const CORE_REGEX_ES = [
   [
     /^Not supported by container \(([^)]+)\)$/,
     (_, fmt) => `No soportado por el contenedor (${fmt})`,
-  ],
-  [
-    /^Could not decode the audio: truncated (WAV|AIFF) stream: (.+); file ended before completing declared audio frames$/,
-    (_, fmt, detail) => `No se pudo decodificar el audio: flujo ${fmt} truncado (${detail}); el archivo terminó antes de completar las tramas de audio declaradas`,
   ],
 ];
 

@@ -823,7 +823,7 @@ export function renderInspector() {
     li.style.setProperty('--dot', `var(--${dotTone})`); list.append(li);
   }
   panel.append(evHead, evHelp, list);
-  if (typeof e.error === 'string' && /truncated flac stream/i.test(e.error)) {
+  if (typeof e.error === 'string' && /truncated (?:flac|wav|aiff|alac|wavpack) stream/i.test(e.error)) {
     const truncNote = document.createElement('div');
     truncNote.className = 'ev-context-note';
     truncNote.textContent = t(lang, 'inspector.truncatedNote');

@@ -923,3 +923,79 @@ test('Desktop ui_v3 v4.3.1 i18n keys exist in EN and ES with full parity', async
     assert.ok(desktopI18n.DICTIONARIES.es[key], `Missing ES key: ${key}`);
   }
 });
+
+test('Web Stage 2 (ALAC + WavPack) EN/ES translations and CORE_REGEX_ES rules', () => {
+  assert.equal(
+    translateCoreMessage('es', 'Not supported by container (ALAC)'),
+    'No soportado por el contenedor (ALAC)',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'WavPack MD5 verified (match)'),
+    'MD5 de WavPack verificado (coincide)',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'WavPack stream has no MD5 checksum sub-block recorded'),
+    'El flujo WavPack no tiene sub-bloque de suma MD5 registrado',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'WavPack MD5 does not match the decoded audio - file corrupt or modified'),
+    'El MD5 de WavPack no coincide con el audio decodificado - archivo corrupto o modificado',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'Lossy AAC inside .m4a container (not ALAC lossless)'),
+    'AAC con pérdida dentro de contenedor .m4a (no es ALAC lossless)',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'WavPack hybrid lossy stream (missing .wvc correction file)'),
+    'Flujo híbrido lossy de WavPack (falta archivo de corrección .wvc)',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'Not a valid FLAC, WAV, AIFF, ALAC, or WavPack signature'),
+    'No es una firma válida de FLAC, WAV, AIFF, ALAC o WavPack',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'WavPack DSD streams are not supported (PCM only)'),
+    'Los flujos WavPack DSD no son compatibles (solo PCM)',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'Could not read ALAC metadata: truncated box'),
+    'No se pudieron leer los metadatos ALAC: truncated box',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'Could not read WavPack metadata: bad block'),
+    'No se pudieron leer los metadatos WavPack: bad block',
+  );
+  assert.equal(
+    translateCoreMessage(
+      'es',
+      'Could not decode the audio: truncated ALAC stream: unexpected EOF; file ended before completing declared audio frames',
+    ),
+    'No se pudo decodificar el audio: flujo ALAC truncado (unexpected EOF); el archivo terminó antes de completar las tramas de audio declaradas',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'Could not decode the audio: truncated WavPack stream: short block'),
+    'No se pudo decodificar el audio: flujo WavPack truncado (short block)',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'ALAC decode error: invalid frame'),
+    'Error de decodificación ALAC: invalid frame',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'Could not decode the audio: ALAC decode error: invalid frame'),
+    'Error de decodificación ALAC: invalid frame',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'WavPack decode error: WavPack block CRC mismatch'),
+    'Error de decodificación WavPack: WavPack block CRC mismatch',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'Could not decode the audio: WavPack decode error: WavPack block CRC mismatch'),
+    'Error de decodificación WavPack: WavPack block CRC mismatch',
+  );
+  assert.equal(
+    translateCoreMessage('es', 'Unsupported non-ALAC codec inside .m4a container (Opus)'),
+    'Códec no ALAC no compatible dentro del contenedor .m4a (Opus)',
+  );
+  assert.match(t('en', 'error.noFlacFiles'), /\.m4a, or \.wv/);
+  assert.match(t('es', 'error.noFlacFiles'), /\.m4a o \.wv/);
+});

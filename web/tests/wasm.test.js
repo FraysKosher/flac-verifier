@@ -660,3 +660,438 @@ test('WASM matches baseline album verdicts, scores, and spectrogram grids (<= 1 
     assert.equal(res.album_coherence_action ?? null, base.album_coherence_action ?? null);
   }
 });
+
+// ─── STAGE 2: ALAC (.m4a), AAC-IN-.m4a, AND WAVPACK (.wv) WASM TESTS ─────────
+
+function genFlacSeedStereo16(numFrames = 44100) {
+  const amp = 12000;
+  let seed = 0x12345678;
+  const nextSample = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const u = (seed / 0x100000000) * 2 - 1;
+    return Math.trunc(u * amp);
+  };
+  const ch0 = new Int16Array(numFrames);
+  const ch1 = new Int16Array(numFrames);
+  const blockSize = 1024;
+  for (let off = 0; off < numFrames; off += blockSize) {
+    const n = Math.min(blockSize, numFrames - off);
+    for (let i = 0; i < n; i++) ch0[off + i] = nextSample();
+    for (let i = 0; i < n; i++) ch1[off + i] = nextSample();
+  }
+  return [ch0, ch1];
+}
+
+function mp4Box(fourcc, payload) {
+  const out = Buffer.allocUnsafe(8 + payload.length);
+  out.writeUInt32BE(8 + payload.length, 0);
+  out.write(fourcc, 4, 'ascii');
+  Buffer.from(payload).copy(out, 8);
+  return out;
+}
+
+function mp4FullBox(fourcc, ver, flags, payload) {
+  const body = Buffer.allocUnsafe(4 + payload.length);
+  body[0] = ver;
+  body[1] = (flags >> 16) & 0xff;
+  body[2] = (flags >> 8) & 0xff;
+  body[3] = flags & 0xff;
+  Buffer.from(payload).copy(body, 4);
+  return mp4Box(fourcc, body);
+}
+
+function makeSyntheticAlac16FromFlacSeed({ sampleRate = 44100, numFrames = 44100 } = {}) {
+  const [ch0, ch1] = genFlacSeedStereo16(numFrames);
+  const frameLen = 4096;
+  const packets = [];
+  const durs = [];
+
+  for (let pos = 0; pos < numFrames; pos += frameLen) {
+    const nf = Math.min(frameLen, numFrames - pos);
+    const isPartial = nf !== frameLen ? 1 : 0;
+    const bytes = [];
+    let cur = 0;
+    let used = 0;
+    const writeBits = (val, n) => {
+      for (let s = n - 1; s >= 0; s--) {
+        cur = (cur << 1) | ((val >>> s) & 1);
+        used += 1;
+        if (used === 8) {
+          bytes.push(cur);
+          cur = 0;
+          used = 0;
+        }
+      }
+    };
+    writeBits(1, 3); // CPE
+    writeBits(0, 4);
+    writeBits(0, 12);
+    writeBits(isPartial, 1);
+    writeBits(0, 2);
+    writeBits(1, 1); // uncompressed
+    if (isPartial) writeBits(nf >>> 0, 32);
+    for (let i = 0; i < nf; i++) {
+      writeBits(ch0[pos + i] & 0xffff, 16);
+      writeBits(ch1[pos + i] & 0xffff, 16);
+    }
+    writeBits(7, 3);
+    if (used > 0) bytes.push(cur << (8 - used));
+    packets.push(Buffer.from(bytes));
+    durs.push(nf);
+  }
+
+  const cookie = Buffer.alloc(24);
+  cookie.writeUInt32BE(frameLen, 0);
+  cookie[5] = 16;
+  cookie[6] = 40;
+  cookie[7] = 10;
+  cookie[8] = 14;
+  cookie[9] = 2;
+  cookie.writeUInt16BE(255, 10);
+  cookie.writeUInt32BE(sampleRate, 20);
+  const alacBox = mp4FullBox('alac', 0, 0, cookie);
+
+  const entry = Buffer.alloc(28 + alacBox.length);
+  entry.writeUInt16BE(1, 6);
+  entry.writeUInt16BE(2, 16);
+  entry.writeUInt16BE(16, 18);
+  entry.writeUInt32BE((sampleRate << 16) >>> 0, 24);
+  alacBox.copy(entry, 28);
+  const stsdP = Buffer.alloc(4 + 8 + entry.length);
+  stsdP.writeUInt32BE(1, 0);
+  mp4Box('alac', entry).copy(stsdP, 4);
+  const stsd = mp4FullBox('stsd', 0, 0, stsdP);
+
+  const sttsRuns = [];
+  for (const d of durs) {
+    if (sttsRuns.length && sttsRuns[sttsRuns.length - 1][1] === d) sttsRuns[sttsRuns.length - 1][0] += 1;
+    else sttsRuns.push([1, d]);
+  }
+  const sttsP = Buffer.alloc(4 + sttsRuns.length * 8);
+  sttsP.writeUInt32BE(sttsRuns.length, 0);
+  sttsRuns.forEach(([c, d], i) => {
+    sttsP.writeUInt32BE(c, 4 + i * 8);
+    sttsP.writeUInt32BE(d, 8 + i * 8);
+  });
+  const stts = mp4FullBox('stts', 0, 0, sttsP);
+
+  const stszP = Buffer.alloc(8 + packets.length * 4);
+  stszP.writeUInt32BE(0, 0);
+  stszP.writeUInt32BE(packets.length, 4);
+  packets.forEach((p, i) => stszP.writeUInt32BE(p.length, 8 + i * 4));
+  const stsz = mp4FullBox('stsz', 0, 0, stszP);
+
+  const stscP = Buffer.alloc(16);
+  stscP.writeUInt32BE(1, 0);
+  stscP.writeUInt32BE(1, 4);
+  stscP.writeUInt32BE(packets.length, 8);
+  stscP.writeUInt32BE(1, 12);
+  const stsc = mp4FullBox('stsc', 0, 0, stscP);
+
+  const ftyp = mp4Box('ftyp', Buffer.from('M4A \0\0\0\0M4A isom', 'latin1'));
+  const mdatPayload = Buffer.concat(packets);
+  const mdat = mp4Box('mdat', mdatPayload);
+
+  const makeMoov = (chunkOff) => {
+    const stcoP = Buffer.alloc(8);
+    stcoP.writeUInt32BE(1, 0);
+    stcoP.writeUInt32BE(chunkOff, 4);
+    const stco = mp4FullBox('stco', 0, 0, stcoP);
+    const stbl = mp4Box('stbl', Buffer.concat([stsd, stts, stsc, stsz, stco]));
+    const minf = mp4Box('minf', stbl);
+    const mdhdP = Buffer.alloc(20);
+    mdhdP.writeUInt32BE(sampleRate, 8);
+    mdhdP.writeUInt32BE(numFrames, 12);
+    const mdhd = mp4FullBox('mdhd', 0, 0, mdhdP);
+    const hdlrP = Buffer.concat([Buffer.alloc(4), Buffer.from('soun'), Buffer.alloc(12), Buffer.from('Audio\0')]);
+    const hdlr = mp4FullBox('hdlr', 0, 0, hdlrP);
+    const mdia = mp4Box('mdia', Buffer.concat([mdhd, hdlr, minf]));
+    return mp4Box('moov', mp4Box('trak', mdia));
+  };
+
+  const dummyMoov = makeMoov(0);
+  const chunkOff = ftyp.length + dummyMoov.length + 8;
+  return new Uint8Array(Buffer.concat([ftyp, makeMoov(chunkOff), mdat]));
+}
+
+function makeSyntheticAacM4a() {
+  const ftyp = mp4Box('ftyp', Buffer.from('M4A \0\0\0\0M4A mp42', 'latin1'));
+  const entry = Buffer.alloc(28);
+  entry.writeUInt16BE(1, 6);
+  entry.writeUInt16BE(2, 16);
+  entry.writeUInt16BE(16, 18);
+  entry.writeUInt32BE((44100 << 16) >>> 0, 24);
+  const stsdP = Buffer.alloc(4 + 8 + entry.length);
+  stsdP.writeUInt32BE(1, 0);
+  mp4Box('mp4a', entry).copy(stsdP, 4);
+  const stsd = mp4FullBox('stsd', 0, 0, stsdP);
+  const stts = mp4FullBox('stts', 0, 0, Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 4, 0]));
+  const stsc = mp4FullBox('stsc', 0, 0, Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]));
+  const stsz = mp4FullBox('stsz', 0, 0, Buffer.from([0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 16]));
+  const stco = mp4FullBox('stco', 0, 0, Buffer.from([0, 0, 0, 1, 0, 0, 0, 128]));
+  const minf = mp4Box('minf', mp4Box('stbl', Buffer.concat([stsd, stts, stsc, stsz, stco])));
+  const hdlr = mp4FullBox('hdlr', 0, 0, Buffer.concat([Buffer.alloc(4), Buffer.from('soun'), Buffer.alloc(13)]));
+  const mdia = mp4Box('mdia', Buffer.concat([mp4FullBox('mdhd', 0, 0, Buffer.alloc(20)), hdlr, minf]));
+  return new Uint8Array(Buffer.concat([ftyp, mp4Box('moov', mp4Box('trak', mdia))]));
+}
+
+function makeWvSubBlock(funcId, data) {
+  const odd = data.length % 2 === 1;
+  const words = Math.ceil(data.length / 2);
+  let id = funcId & 0x3f;
+  if (odd) id |= 0x40;
+  const hdr = [];
+  if (words > 255) {
+    id |= 0x80;
+    hdr.push(id, words & 0xff, (words >>> 8) & 0xff, (words >>> 16) & 0xff);
+  } else {
+    hdr.push(id, words);
+  }
+  const pad = odd ? Buffer.from([0]) : Buffer.alloc(0);
+  return Buffer.concat([Buffer.from(hdr), Buffer.from(data), pad]);
+}
+
+function makeWvpkBlock(totalSamples, blockIndex, blockSamples, flags, crc, payload) {
+  const hdr = Buffer.alloc(32);
+  hdr.write('wvpk', 0, 'ascii');
+  hdr.writeUInt32LE(24 + payload.length, 4);
+  hdr.writeUInt16LE(0x0410, 8);
+  hdr[10] = 0;
+  hdr[11] = 0;
+  hdr.writeUInt32LE(totalSamples >>> 0, 12);
+  hdr.writeUInt32LE(blockIndex >>> 0, 16);
+  hdr.writeUInt32LE(blockSamples >>> 0, 20);
+  hdr.writeUInt32LE(flags >>> 0, 24);
+  hdr.writeUInt32LE(crc >>> 0, 28);
+  return Buffer.concat([hdr, payload]);
+}
+
+function encodeWvLosslessStereoWords(ch0, ch1, start, nf) {
+  const tokens = [];
+  const med = [[0, 0, 0], [0, 0, 0]];
+  for (let i = 0; i < nf; i++) {
+    for (let ch = 0; ch < 2; ch++) {
+      const w = ch === 0 ? ch0[start + i] : ch1[start + i];
+      const sign = w < 0 ? 1 : 0;
+      const code = w < 0 ? ((~w) >>> 0) : (w >>> 0);
+      const m0 = (med[ch][0] >>> 4) + 1;
+      const m1 = (med[ch][1] >>> 4) + 1;
+      const m2 = (med[ch][2] >>> 4) + 1;
+      let oc;
+      let low;
+      let high;
+      if (code < m0) {
+        med[ch][0] = Math.max(0, med[ch][0] - (((med[ch][0] + 126) >>> 7) * 2));
+        oc = 0;
+        low = 0;
+        high = m0 - 1;
+      } else if (code < m0 + m1) {
+        med[ch][0] = (med[ch][0] + (((med[ch][0] + 128) >>> 7) * 5)) >>> 0;
+        med[ch][1] = Math.max(0, med[ch][1] - (((med[ch][1] + 62) >>> 6) * 2));
+        oc = 1;
+        low = m0;
+        high = m0 + m1 - 1;
+      } else if (code < m0 + m1 + m2) {
+        med[ch][0] = (med[ch][0] + (((med[ch][0] + 128) >>> 7) * 5)) >>> 0;
+        med[ch][1] = (med[ch][1] + (((med[ch][1] + 64) >>> 6) * 5)) >>> 0;
+        med[ch][2] = Math.max(0, med[ch][2] - (((med[ch][2] + 30) >>> 5) * 2));
+        oc = 2;
+        low = m0 + m1;
+        high = m0 + m1 + m2 - 1;
+      } else {
+        oc = 2 + Math.floor((code - m0 - m1) / m2);
+        low = m0 + m1 + (oc - 2) * m2;
+        high = low + m2 - 1;
+        med[ch][0] = (med[ch][0] + (((med[ch][0] + 128) >>> 7) * 5)) >>> 0;
+        med[ch][1] = (med[ch][1] + (((med[ch][1] + 64) >>> 6) * 5)) >>> 0;
+        med[ch][2] = (med[ch][2] + (((med[ch][2] + 32) >>> 5) * 5)) >>> 0;
+      }
+      tokens.push({ oc, rem: code - low, maxcode: high - low, sign });
+    }
+  }
+
+  const out = [];
+  let sr = 0;
+  let bc = 0;
+  const putBit = (bit) => {
+    sr |= (bit & 1) << bc;
+    bc += 1;
+    if (bc === 8) {
+      out.push(sr);
+      sr = 0;
+      bc = 0;
+    }
+  };
+  const putBits = (val, n) => {
+    for (let i = 0; i < n; i++) putBit((val >>> i) & 1);
+  };
+  const writeRaw = (raw) => {
+    if (raw < 16) {
+      for (let i = 0; i < raw; i++) putBit(1);
+      putBit(0);
+    } else {
+      for (let i = 0; i < 16; i++) putBit(1);
+      putBit(0);
+      const rem = raw - 16;
+      if (rem < 2) {
+        for (let i = 0; i < rem; i++) putBit(1);
+        putBit(0);
+      } else {
+        const cbits = 32 - Math.clz32(rem);
+        for (let i = 0; i < cbits; i++) putBit(1);
+        putBit(0);
+        putBits(rem, cbits - 1);
+      }
+    }
+  };
+  const writeCode = (code, maxcode) => {
+    if (maxcode === 0) return;
+    const bitcount = 32 - Math.clz32(maxcode);
+    const extras = (1 << bitcount) - maxcode - 1;
+    if (code < extras) {
+      putBits(code, bitcount - 1);
+    } else {
+      const shifted = code + extras;
+      putBits(shifted >>> 1, bitcount - 1);
+      putBit(shifted & 1);
+    }
+  };
+
+  const mSim = [[0, 0, 0], [0, 0, 0]];
+  let hZero = false;
+  let hOne = false;
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const ch = idx % 2;
+    const tok = tokens[idx];
+    if (ch === 0 && (mSim[0][0] & ~1) === 0 && !hZero && !hOne && (mSim[1][0] & ~1) === 0) {
+      putBit(0);
+    }
+    if (tok.oc === 0) {
+      mSim[ch][0] = Math.max(0, mSim[ch][0] - (((mSim[ch][0] + 126) >>> 7) * 2));
+    } else if (tok.oc === 1) {
+      mSim[ch][0] = (mSim[ch][0] + (((mSim[ch][0] + 128) >>> 7) * 5)) >>> 0;
+      mSim[ch][1] = Math.max(0, mSim[ch][1] - (((mSim[ch][1] + 62) >>> 6) * 2));
+    } else if (tok.oc === 2) {
+      mSim[ch][0] = (mSim[ch][0] + (((mSim[ch][0] + 128) >>> 7) * 5)) >>> 0;
+      mSim[ch][1] = (mSim[ch][1] + (((mSim[ch][1] + 64) >>> 6) * 5)) >>> 0;
+      mSim[ch][2] = Math.max(0, mSim[ch][2] - (((mSim[ch][2] + 30) >>> 5) * 2));
+    } else {
+      mSim[ch][0] = (mSim[ch][0] + (((mSim[ch][0] + 128) >>> 7) * 5)) >>> 0;
+      mSim[ch][1] = (mSim[ch][1] + (((mSim[ch][1] + 64) >>> 6) * 5)) >>> 0;
+      mSim[ch][2] = (mSim[ch][2] + (((mSim[ch][2] + 32) >>> 5) * 5)) >>> 0;
+    }
+    if (hZero) {
+      hZero = false;
+    } else {
+      const nextNz = idx + 1 < tokens.length && tokens[idx + 1].oc > 0;
+      const base = hOne ? ((tok.oc - 1) << 1) : (tok.oc << 1);
+      const raw = base | (nextNz ? 1 : 0);
+      writeRaw(raw);
+      hOne = (raw & 1) !== 0;
+      hZero = !hOne;
+    }
+    writeCode(tok.rem, tok.maxcode);
+    putBit(tok.sign);
+  }
+  if (bc > 0) out.push(sr);
+  if (out.length % 2 === 1) out.push(0);
+  return Buffer.from(out);
+}
+
+function makeSyntheticWavpack16FromFlacSeed({ numFrames = 44100, corruptMd5 = false, hybrid = false } = {}) {
+  if (hybrid) {
+    const payload = Buffer.concat([
+      makeWvSubBlock(0x05, Buffer.alloc(6)),
+      makeWvSubBlock(0x0A, Buffer.alloc(4)),
+    ]);
+    const flags = 1 | 0x04 | 0x08 | 0x0800 | 0x1000 | (9 << 23);
+    return new Uint8Array(makeWvpkBlock(16, 0, 16, flags, 0xffffffff, payload));
+  }
+  const [ch0, ch1] = genFlacSeedStereo16(numFrames);
+  const rawLe = Buffer.allocUnsafe(numFrames * 4);
+  for (let i = 0; i < numFrames; i++) {
+    rawLe.writeInt16LE(ch0[i], i * 4);
+    rawLe.writeInt16LE(ch1[i], i * 4 + 2);
+  }
+  const md5 = crypto.createHash('md5').update(rawLe).digest();
+  if (corruptMd5) md5[0] ^= 0xff;
+
+  const blocks = [];
+  const blockFrames = 4096;
+  for (let pos = 0; pos < numFrames; pos += blockFrames) {
+    const nf = Math.min(blockFrames, numFrames - pos);
+    let crc = 0xffffffff;
+    for (let i = 0; i < nf; i++) {
+      crc = (Math.imul(crc, 3) + (ch0[pos + i] | 0)) >>> 0;
+      crc = (Math.imul(crc, 3) + (ch1[pos + i] | 0)) >>> 0;
+    }
+    const parts = [];
+    if (pos === 0) parts.push(makeWvSubBlock(0x26, md5));
+    parts.push(makeWvSubBlock(0x05, Buffer.alloc(12)));
+    parts.push(makeWvSubBlock(0x0a, encodeWvLosslessStereoWords(ch0, ch1, pos, nf)));
+    const flags = 1 | 0x0800 | 0x1000 | (9 << 23);
+    blocks.push(makeWvpkBlock(numFrames, pos, nf, flags, crc, Buffer.concat(parts)));
+  }
+  return new Uint8Array(Buffer.concat(blocks));
+}
+
+test('WASM analyzes ALAC (.m4a) + WavPack (.wv) with FLAC parity and surfaces AAC/hybrid/MD5 errors', async () => {
+  const engine = await loadFlacVerifierWasm(fs.readFileSync(wasmPath));
+  const flacBytes = makeSyntheticFlac({ sampleRate: 44100, bitsPerSample: 16, channels: 2, numFrames: 44100 });
+  const alacBytes = makeSyntheticAlac16FromFlacSeed({ sampleRate: 44100, numFrames: 44100 });
+  const wvBytes = makeSyntheticWavpack16FromFlacSeed({ numFrames: 44100 });
+
+  const flacOut = engine.analyzeFlacAndSpectrogram(flacBytes, 'ref.flac', { mode: 'full', width: 128, height: 64 });
+  const alacOut = engine.analyzeFlacAndSpectrogram(alacBytes, 'ref.m4a', { mode: 'full', width: 128, height: 64 });
+  const wvOut = engine.analyzeFlacAndSpectrogram(wvBytes, 'ref.wv', { mode: 'full', width: 128, height: 64 });
+
+  assert.equal(alacOut.result.error, undefined);
+  assert.equal(alacOut.result.meta.format, 'ALAC');
+  assert.equal(alacOut.result.md5.estado, 'not_supported');
+  assert.equal(alacOut.result.veredicto, flacOut.result.veredicto);
+  assert.equal(alacOut.result.score, flacOut.result.score);
+  assert.deepEqual(alacOut.result.esp.finding_codes, flacOut.result.esp.finding_codes);
+  assert.deepEqual(alacOut.result.dr, flacOut.result.dr);
+  assert.deepEqual(alacOut.result.bdi, flacOut.result.bdi);
+
+  assert.equal(wvOut.result.error, undefined);
+  assert.equal(wvOut.result.meta.format, 'WavPack');
+  assert.equal(wvOut.result.md5.estado, 'match');
+  assert.equal(wvOut.result.veredicto, flacOut.result.veredicto);
+  assert.equal(wvOut.result.score, flacOut.result.score);
+  assert.deepEqual(wvOut.result.esp.finding_codes, flacOut.result.esp.finding_codes);
+  assert.deepEqual(wvOut.result.dr, flacOut.result.dr);
+  assert.deepEqual(wvOut.result.bdi, flacOut.result.bdi);
+
+  for (const [label, out] of [['ALAC', alacOut], ['WavPack', wvOut]]) {
+    assert.ok(out.spec !== null, `${label} spectrogram must be produced`);
+    let maxPixelDiff = 0;
+    for (let i = 0; i < flacOut.spec.gridBytes.length; i++) {
+      const d = Math.abs(out.spec.gridBytes[i] - flacOut.spec.gridBytes[i]);
+      if (d > maxPixelDiff) maxPixelDiff = d;
+    }
+    assert.equal(maxPixelDiff, 0, `${label} spectrogram must match FLAC bit-for-bit`);
+  }
+
+  // Lossy AAC inside .m4a is explicitly rejected
+  const aacOut = engine.analyzeFlacAndSpectrogram(makeSyntheticAacM4a(), 'lossy.m4a', { mode: 'full' });
+  assert.equal(aacOut.result.error, 'Lossy AAC inside .m4a container (not ALAC lossless)');
+  assert.equal(aacOut.spec, null);
+
+  // WavPack MD5 mismatch
+  const wvBadMd5 = engine.analyzeFlacBytes(
+    makeSyntheticWavpack16FromFlacSeed({ numFrames: 44100, corruptMd5: true }),
+    'corrupt.wv',
+    { mode: 'full' },
+  );
+  assert.equal(wvBadMd5.md5.estado, 'mismatch');
+  assert.equal(wvBadMd5.error, 'WavPack MD5 does not match the decoded audio - file corrupt or modified');
+
+  // Hybrid WavPack without .wvc in WASM memory
+  const wvHybrid = engine.analyzeFlacBytes(
+    makeSyntheticWavpack16FromFlacSeed({ hybrid: true }),
+    'hybrid.wv',
+    { mode: 'full' },
+  );
+  assert.equal(wvHybrid.error, 'WavPack hybrid lossy stream (missing .wvc correction file)');
+});
