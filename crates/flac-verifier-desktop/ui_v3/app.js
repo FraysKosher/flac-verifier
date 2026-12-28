@@ -1093,7 +1093,7 @@ async function refreshCurrentView(opts = {}) {
 
   if (state.view === "drop") {
     updateViewHeaderFromState();
-    renderQuickDrop();
+    renderQuickDrop(opts);
     return;
   }
 
@@ -1192,7 +1192,11 @@ const FALCON_MARK_SVG = (cls) => `
 
 function renderWelcomeEmptyState() {
   detachVirtualScroll();
-  $("#viewport").innerHTML = `
+  const prevScrollTop = opts && opts.scrollTop != null
+    ? Number(opts.scrollTop)
+    : (preserveScroll && vp ? Number(vp.scrollTop || 0) : 0);
+
+  vp.innerHTML = `
     <div class="welcome-wrap">
       <div class="welcome-card">
         <div class="welcome-mark-badge">
@@ -2176,7 +2180,7 @@ function clearMissingAlbumPdf(albumId) {
   state.albumPdfPaths.set(key, null);
   if (state.activeAlbum && Number(state.activeAlbum.id) === key) {
     state.activeAlbum.pdf_path = null;
-    if (state.view === "album_detail") renderAlbumDetail();
+    if (state.view === "album_detail") renderAlbumDetail({ preserveScroll: true });
   }
   updateInspectorPdfButton();
 }
@@ -2667,6 +2671,18 @@ function detachVirtualScroll() {
   }
 }
 
+function isLossyAacM4aTrack(tr) {
+  const err = String(tr?.error || tr?.raw_result?.error || "");
+  const finding = String(tr?.primary_finding || "");
+  const evMatch = Array.isArray(tr?.evidence)
+    && tr.evidence.some((item) => String(item?.text || item || "").includes("Lossy AAC inside .m4a"));
+  return err.includes("Lossy AAC inside .m4a")
+    || err.includes("Lossy AAC (.m4a)")
+    || finding.includes("Lossy AAC inside .m4a")
+    || finding.includes("Lossy AAC (.m4a)")
+    || evMatch;
+}
+
 function getTrackContainerLabel(tr) {
   const explicit = String(tr?.format || tr?.raw_result?.meta?.format || "").trim();
   if (explicit) {
@@ -2677,6 +2693,7 @@ function getTrackContainerLabel(tr) {
     }
     return explicit;
   }
+  if (isLossyAacM4aTrack(tr)) return "M4A (AAC)";
   const p = String(tr?.file_path || tr?.filename || "").toLowerCase();
   if (p.endsWith(".wav")) return "WAV";
   if (p.endsWith(".aiff") || p.endsWith(".aif")) return "AIFF";
@@ -2994,8 +3011,10 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "", opts = {}
 /* ==========================================================================
    QUICK DROP VIEW (100% parity with v2.13.2)
    ========================================================================== */
-function renderQuickDrop() {
+function renderQuickDrop(opts = {}) {
   detachVirtualScroll();
+  const vp = $("#viewport");
+  const preserveScroll = Boolean(opts && (opts.preserveScroll || opts.scrollTop != null));
   const workerOpts = buildWorkerOptionsHTML(state.dropWorkers);
 
   const hasResults = state.dropResults.length > 0;
@@ -3068,7 +3087,11 @@ function renderQuickDrop() {
       `).join("")}
     </div>` : "";
 
-  $("#viewport").innerHTML = `
+  const prevScrollTop = opts && opts.scrollTop != null
+    ? Number(opts.scrollTop)
+    : (preserveScroll && vp ? Number(vp.scrollTop || 0) : 0);
+
+  vp.innerHTML = `
     <div class="drop-wrap">
       <div class="drop-header">
         <h2>${esc(t(state.lang, "drop.heading"))}</h2>
@@ -3255,13 +3278,22 @@ function renderQuickDrop() {
         state.recentQuickDrops = Array.isArray(res.recent_quick_drops)
           ? res.recent_quick_drops
           : state.recentQuickDrops.filter((r) => Number(r.id) !== dropId);
-        renderQuickDrop();
+        renderQuickDrop({ preserveScroll: true });
         showToast(t(state.lang, "toast.removedRecent"));
       } else {
         showToast((res && res.error) || t(state.lang, "toast.couldNotRemoveRecent"));
       }
     };
   });
+
+  if (vp) {
+    if (opts && opts.resetScroll) {
+      vp.scrollTop = 0;
+    } else if (preserveScroll) {
+      const maxScroll = Math.max(0, Number(vp.scrollHeight || 0) - Number(vp.clientHeight || 0));
+      vp.scrollTop = Math.min(Math.max(0, prevScrollTop), maxScroll);
+    }
+  }
   const clearRecentBtn = $("#btn-drop-clear-recent");
   if (clearRecentBtn) {
     clearRecentBtn.onclick = async () => {
@@ -4028,7 +4060,7 @@ async function flushLibraryViewRefresh() {
   libTerminalEvent = null;
   try {
     await refreshOverview();
-    await refreshCurrentView();
+    await refreshCurrentView({ preserveScroll: true });
     if (terminal) {
       showToast(t(state.lang, terminal === "cancelled" ? "toast.scanCancelledSaved" : "toast.scanComplete"));
     }
@@ -4056,7 +4088,7 @@ function scheduleQuickDropRender() {
   dropRafId = requestAnimationFrame(() => {
     dropRafId = null;
     sortDropResultsInPlace();
-    if (state.view === "drop") renderQuickDrop();
+    if (state.view === "drop") renderQuickDrop({ preserveScroll: true });
   });
 }
 
@@ -4121,7 +4153,7 @@ const onBackendEvent = async (ev) => {
       }
       if (state.view === "drop") {
         updateViewHeaderFromState();
-        renderQuickDrop();
+        renderQuickDrop({ preserveScroll: true });
       }
       if (ev.event === "finished") {
         if (state.dropPdfs.length) {
@@ -4142,7 +4174,7 @@ const onBackendEvent = async (ev) => {
         state.albumPdfPaths.set(aid, ev.pdf_path);
         if (state.activeAlbum && Number(state.activeAlbum.id) === aid) {
           state.activeAlbum.pdf_path = ev.pdf_path;
-          if (state.view === "album_detail") renderAlbumDetail();
+          if (state.view === "album_detail") renderAlbumDetail({ preserveScroll: true });
         }
         updateInspectorPdfButton();
       }
@@ -4157,10 +4189,10 @@ const onBackendEvent = async (ev) => {
       : (ev.pdf_path ? [ev.pdf_path] : []);
     if (ev.ok && paths.length) {
       state.dropPdfs = paths;
-      if (state.view === "drop") renderQuickDrop();
+      if (state.view === "drop") renderQuickDrop({ preserveScroll: true });
       showPdfSavedToast(paths[0], paths.length - 1);
     } else {
-      if (state.view === "drop") renderQuickDrop();
+      if (state.view === "drop") renderQuickDrop({ preserveScroll: true });
       showToast(ev.error || t(state.lang, "toast.couldNotGenPdf"));
     }
   } else if (ev.lane === "updater") {

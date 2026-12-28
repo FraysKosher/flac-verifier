@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FLAC VERIFIER Contributors
 //! ALAC (`.m4a` / ISO-BMFF) bounded container probing, `ilst`/`covr` metadata
-//! extraction, and single-pass planar streaming decode via `symphonia` (`isomp4` + `alac`).
+//! extraction, and single-pass planar streaming decode via a pure-Rust ISO-BMFF
+//! walker and `symphonia` (`alac`).
 //!
 //! Uses a strict bounded pure-Rust ISO-BMFF atom walker for probing, metadata/artwork
 //! parsing, and sample tables so:

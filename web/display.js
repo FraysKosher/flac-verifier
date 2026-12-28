@@ -137,6 +137,16 @@ export const containerLabel = (e) => {
     }
     return explicit;
   }
+  const err = String(e?.error || '');
+  const finding = String(e?.primary_finding || '');
+  if (
+    err.includes('Lossy AAC inside .m4a')
+    || err.includes('Lossy AAC (.m4a)')
+    || finding.includes('Lossy AAC inside .m4a')
+    || finding.includes('Lossy AAC (.m4a)')
+  ) {
+    return 'M4A (AAC)';
+  }
   const name = String(e?.archivo || e?.ruta || '').toLowerCase();
   if (name.endsWith('.wav')) return 'WAV';
   if (name.endsWith('.aiff') || name.endsWith('.aif')) return 'AIFF';

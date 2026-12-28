@@ -1633,6 +1633,22 @@ test('Desktop v4.3.1 UX: scrollbar ergonomics CSS, album issue percentage format
     assert.equal(getTrackContainerLabel({ raw_result: { meta: { format: 'WavPack' } } }), 'WavPack');
     assert.equal(getTrackContainerLabel({ filename: '01.wv' }), 'WavPack');
     assert.equal(getTrackContainerLabel({ format: 'alac' }), 'ALAC');
+    assert.equal(getTrackContainerLabel({ filename: '01.m4a' }), 'ALAC');
+    assert.equal(
+      getTrackContainerLabel({ file_path: 'C:\\Music\\track.m4a', error: 'Lossy AAC inside .m4a container (not ALAC lossless)' }),
+      'M4A (AAC)',
+    );
+    assert.equal(
+      getTrackContainerLabel({
+        file_path: 'C:\\Music\\track.m4a',
+        raw_result: { error: 'Lossy AAC inside .m4a container (not ALAC lossless)' },
+      }),
+      'M4A (AAC)',
+    );
+    assert.equal(
+      getTrackContainerLabel({ filename: 'track.m4a', primary_finding: 'Lossy AAC (.m4a)' }),
+      'M4A (AAC)',
+    );
   } finally {
     await new Promise((r) => setTimeout(r, 120));
     globalThis.document = prevGlobals.document;
@@ -1640,5 +1656,261 @@ test('Desktop v4.3.1 UX: scrollbar ergonomics CSS, album issue percentage format
     globalThis.localStorage = prevGlobals.localStorage;
     globalThis.location = prevGlobals.location;
     globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+  }
+});
+
+test('Desktop v4.4.0 UX: active scan album_done/finished and Quick Drop live events preserve scrollTop across views', async () => {
+  const html = readUiText('index.html');
+  const { document, selection, winListeners } = createDesktopDom(html);
+  const storage = createMemoryStorage();
+
+  const albumsFixture = Array.from({ length: 8 }, (_, idx) => ({
+    id: idx + 1,
+    title: `Album ${idx + 1}`,
+    artist: `Artist ${idx + 1}`,
+    bit_depth: 16,
+    sample_rate: 44100,
+    year: '2024',
+    track_count: 10,
+    flagged_count: idx % 3 === 0 ? 1 : 0,
+    suspicious_count: 0,
+    issue_count: idx % 3 === 0 ? 1 : 0,
+    issue_pct: idx % 3 === 0 ? 10 : 0,
+    indeterminate_count: 0,
+    reviewed_count: 0,
+  }));
+
+  const tracksFixture = Array.from({ length: 20 }, (_, idx) => ({
+    id: 200 + idx,
+    album_id: 1,
+    track_number: String(idx + 1).padStart(2, '0'),
+    title: `Track ${idx + 1}`,
+    artist: 'Artist 1',
+    album_title: 'Album 1',
+    verdict: idx % 2 === 0 ? 'PROBABLE UPSCALE' : 'GENUINE LOSSLESS',
+    verdict_class: idx % 2 === 0 ? 'bad' : 'ok',
+    score: idx % 2 === 0 ? 15 : 98,
+    bit_depth: 16,
+    sample_rate: 44100,
+    dr: 10,
+    ceiling_hz: 20000,
+    primary_finding: idx % 2 === 0 ? '20 kHz shelf' : 'Clean',
+    md5_status: 'match',
+    file_path: `C:\\Music\\${String(idx + 1).padStart(2, '0')}.flac`,
+    evidence: [],
+    album_coherence: '',
+    engine_version: '18.0',
+    reviewed: false,
+  }));
+
+  const countsFixture = {
+    albums: albumsFixture.length,
+    missing_albums: 0,
+    tracks: tracksFixture.length,
+    genuine: 10,
+    suspicious: 0,
+    flagged: 10,
+    needs_review: 10,
+    reviewed: 0,
+    corrupt_md5: 0,
+    lossy: 10,
+    hires_upscaled: 0,
+    fake_24bit: 0,
+    ai_neural: 0,
+  };
+
+  let inFlightScrollBump = null;
+
+  const prevGlobals = {
+    document: globalThis.document,
+    window: globalThis.window,
+    localStorage: globalThis.localStorage,
+    location: globalThis.location,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+  };
+
+  const mockWindow = {
+    location: { search: '' },
+    devicePixelRatio: 1,
+    getSelection: () => selection,
+    addEventListener(type, fn, capture) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      fn._capture = Boolean(capture);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = winListeners.get(type);
+      if (arr) winListeners.set(type, arr.filter((f) => f !== fn));
+    },
+    pywebview: {
+      api: {
+        async bootstrap() {
+          return {
+            ok: true,
+            app_version: '4.4.0',
+            engine_version: '18.0',
+            portable: false,
+            cpu_count: 8,
+            theme: 'dark',
+            settings: {
+              theme: 'dark', language: 'en', startup_view: 'albums', workers: 0,
+              pdf_dest_mode: 'album', custom_pdf_dir: '', quick_drop_pdf: false, offline_mode: false,
+              albums_view: 'grid', albums_sort: 'artist', albums_sort_desc: false,
+              library_pdf: false, library_no_cache: false,
+              report_include_drive_path: false, report_include_folder_names: true,
+            },
+            counts: countsFixture,
+            roots: [{ id: 1, label: 'Music', path: 'C:\\Music', online: true, album_count: albumsFixture.length }],
+            outdated: { total_outdated: 0, flagged_outdated: 0, versions: [] },
+            library_status: { state: 'scanning', paused: false, queued_albums: 4, total_albums: 8, done_albums: 4, tracks_done: 10, tracks_total: 20, progress_pct: 50, current_album: 'Album 5', current_album_path: 'C:\\Music\\Album 5', current_track_file: '01.flac', current_track_index: 1, current_track_total: 10, active_workers: 4, up_next: [] },
+            recent_quick_drops: [],
+            update_info: null,
+          };
+        },
+        async get_overview() {
+          return {
+            ok: true,
+            counts: countsFixture,
+            roots: [{ id: 1, label: 'Music', path: 'C:\\Music', online: true, album_count: albumsFixture.length }],
+            outdated: { total_outdated: 0, flagged_outdated: 0, versions: [] },
+            library_status: { state: 'scanning', paused: false, queued_albums: 3, total_albums: 8, done_albums: 5, tracks_done: 12, tracks_total: 20, progress_pct: 60, current_album: 'Album 6', current_album_path: 'C:\\Music\\Album 6', current_track_file: '02.flac', current_track_index: 2, current_track_total: 10, active_workers: 4, up_next: [] },
+          };
+        },
+        async get_albums() {
+          await new Promise((r) => setTimeout(r, 8));
+          if (typeof inFlightScrollBump === 'function') {
+            const fn = inFlightScrollBump;
+            inFlightScrollBump = null;
+            fn();
+          }
+          return { ok: true, albums: albumsFixture.slice(), pill_counts: { all: 8, ok: 5, warn: 0, bad: 3 } };
+        },
+        async get_tracks() {
+          await new Promise((r) => setTimeout(r, 8));
+          if (typeof inFlightScrollBump === 'function') {
+            const fn = inFlightScrollBump;
+            inFlightScrollBump = null;
+            fn();
+          }
+          return { ok: true, tracks: tracksFixture.slice(), pill_counts: { all: 20, ok: 10, warn: 0, bad: 10 } };
+        },
+        async save_preferences() { return { ok: true }; },
+        async check_updates() { return { ok: true, available: false }; },
+        async prefetch_spectrogram() {},
+      },
+    },
+  };
+
+  globalThis.document = document;
+  globalThis.window = mockWindow;
+  globalThis.localStorage = storage;
+  globalThis.location = mockWindow.location;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = setTimeout(cb, 0);
+    id.unref?.();
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+
+  try {
+    const appUrl = new URL('../../crates/flac-verifier-desktop/ui_v3/app.js', import.meta.url);
+    const app = await import(`${appUrl.href}?t=${Date.now()}_v440scroll`);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const { state, onBackendEvent, refreshCurrentView, renderQuickDrop } = app;
+    const vp = document.getElementById('viewport');
+    vp.scrollHeight = 3200;
+    vp.clientHeight = 700;
+
+    // 1) Albums Grid: album_done + finished preserve scrollTop (including user scrolling mid-IPC)
+    state.view = 'albums';
+    state.albumsView = 'grid';
+    await refreshCurrentView();
+    vp.scrollTop = 920;
+    inFlightScrollBump = () => { vp.scrollTop = 1040; };
+    await onBackendEvent({ lane: 'library', event: 'album_done', state: 'scanning', done_albums: 5, total_albums: 8 });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(vp.scrollTop, 1040, 'Albums Grid album_done must preserve live scrollTop including mid-IPC scroll');
+
+    await onBackendEvent({ lane: 'library', event: 'finished', state: 'idle', done_albums: 8, total_albums: 8 });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(vp.scrollTop, 1040, 'Albums Grid finished must preserve scrollTop');
+
+    // 2) Albums List: album_done + finished preserve scrollTop
+    state.view = 'albums';
+    state.albumsView = 'list';
+    await refreshCurrentView();
+    vp.scrollTop = 760;
+    await onBackendEvent({ lane: 'library', event: 'album_done', state: 'scanning', done_albums: 6, total_albums: 8 });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(vp.scrollTop, 760, 'Albums List album_done must preserve scrollTop');
+
+    await onBackendEvent({ lane: 'library', event: 'finished', state: 'idle', done_albums: 8, total_albums: 8 });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(vp.scrollTop, 760, 'Albums List finished must preserve scrollTop');
+
+    // 3) All Tracks: album_done + finished preserve scrollTop (even when innerHTML resets scroll in real browsers)
+    state.view = 'tracks';
+    state.smartFilter = null;
+    await refreshCurrentView();
+    vp.scrollTop = 640;
+    inFlightScrollBump = () => { vp.scrollTop = 720; };
+    await onBackendEvent({ lane: 'library', event: 'album_done', state: 'scanning', done_albums: 7, total_albums: 8 });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(vp.scrollTop, 720, 'All Tracks album_done must preserve live scrollTop');
+
+    await onBackendEvent({ lane: 'library', event: 'finished', state: 'idle', done_albums: 8, total_albums: 8 });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(vp.scrollTop, 720, 'All Tracks finished must preserve scrollTop');
+
+    // 4) Needs Review: album_done + finished preserve scrollTop
+    state.view = 'needs_review';
+    state.smartFilter = null;
+    await refreshCurrentView();
+    vp.scrollTop = 510;
+    await onBackendEvent({ lane: 'library', event: 'album_done', state: 'scanning', done_albums: 7, total_albums: 8 });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(vp.scrollTop, 510, 'Needs Review album_done must preserve scrollTop');
+
+    await onBackendEvent({ lane: 'library', event: 'finished', state: 'idle', done_albums: 8, total_albums: 8 });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(vp.scrollTop, 510, 'Needs Review finished must preserve scrollTop');
+
+    // 5) Quick Drop: live track_result & finished preserve scrollTop
+    state.view = 'drop';
+    state.dropRunning = true;
+    state.dropTarget = 'C:\\Music\\TestAlbum';
+    state.dropResults = [];
+    renderQuickDrop({ resetScroll: true });
+    vp.scrollTop = 420;
+    await onBackendEvent({
+      lane: 'quick_drop',
+      event: 'track_result',
+      album_folder: 'TestAlbum',
+      album_index: 0,
+      result: {
+        archivo: '01.flac',
+        ruta: 'C:\\Music\\TestAlbum\\01.flac',
+        veredicto: 'GENUINE LOSSLESS',
+        score: 1.0,
+        meta: { format: 'FLAC', bits_per_sample: 16, sample_rate: 44100 },
+        md5: { estado: 'match' },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(vp.scrollTop, 420, 'Quick Drop live track_result must preserve scrollTop');
+
+    await onBackendEvent({ lane: 'quick_drop', event: 'finished', track_count: 1 });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(vp.scrollTop, 420, 'Quick Drop finished must preserve scrollTop');
+  } finally {
+    await new Promise((r) => setTimeout(r, 120));
+    globalThis.document = prevGlobals.document;
+    globalThis.window = prevGlobals.window;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.location = prevGlobals.location;
+    globalThis.requestAnimationFrame = prevGlobals.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
   }
 });

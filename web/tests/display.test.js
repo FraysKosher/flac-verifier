@@ -104,6 +104,14 @@ test('two-axis Stream Integrity (MD5) and Origin Analysis helpers preserve label
   assert.equal(containerLabel({ meta: { format: 'ALAC' } }), 'ALAC');
   assert.equal(containerLabel({ meta: { format: 'WavPack' } }), 'WavPack');
   assert.equal(containerLabel({ archivo: '01.m4a' }), 'ALAC');
+  assert.equal(
+    containerLabel({ archivo: '01.m4a', error: 'Lossy AAC inside .m4a container (not ALAC lossless)' }),
+    'M4A (AAC)',
+  );
+  assert.equal(
+    containerLabel({ archivo: '01.m4a', primary_finding: 'Lossy AAC (.m4a)' }),
+    'M4A (AAC)',
+  );
   assert.equal(containerLabel({ archivo: '02.wv' }), 'WavPack');
   assert.equal(containerLabel({ meta: {} }), 'FLAC');
   assert.equal(fmtDepthMeta({ bits_per_sample: 32, is_float_pcm: true }), '32 bit float');
