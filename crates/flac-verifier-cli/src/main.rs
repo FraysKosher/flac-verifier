@@ -829,7 +829,7 @@ fn run_cli(args: &[String]) -> ExitCode {
     }
 
     if parsed.files.is_empty() {
-        eprintln!("error: no FLAC paths provided");
+        eprintln!("error: no audio paths provided");
         return ExitCode::from(2);
     }
 

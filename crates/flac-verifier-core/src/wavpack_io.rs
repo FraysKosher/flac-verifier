@@ -46,7 +46,9 @@ const WV_VERSION_MAX: u16 = 0x0410;
 
 pub const MAX_WAVPACK_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BLOCK_SAMPLES: u32 = 1 << 20;
-const MAX_CHANNELS: usize = 256;
+const MAX_CHANNELS: usize = 32;
+const MAX_GROUP_SAMPLES_TOTAL: usize = 32 * 262_144;
+const MAX_SAMPLE_RATE: u32 = 1_536_000;
 const MAX_DECORR_TERMS: usize = 16;
 const MAX_TAIL_MD5_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_APEV2_BYTES: u64 = 32 * 1024 * 1024;
@@ -157,7 +159,10 @@ const NBITS_TABLE: [u8; 256] = [
 #[inline]
 fn wp_exp2s(log: i32) -> i32 {
     if log < 0 {
-        return -wp_exp2s(-log);
+        if log == i32::MIN {
+            return 0;
+        }
+        return wp_exp2s(-log).wrapping_neg();
     }
     let value = (EXP2_TABLE[(log & 0xFF) as usize] as u32) | 0x100;
     let shift = log >> 8;
@@ -671,9 +676,12 @@ fn find_md5_in_tail_window<R: Read + Seek>(
     }
 
     // First pass: find a valid wvpk block chain ending exactly at `audio_end` (`buf.len()`).
+    // Track visited offsets to guarantee O(N) scanning even against adversarial buffers
+    // containing tens of thousands of crafted `wvpk` headers.
+    let mut visited = vec![false; buf.len()];
     let mut pos = 0usize;
     while pos + WV_HEADER_BYTES <= buf.len() {
-        if &buf[pos..pos + 4] == WV_MAGIC {
+        if !visited[pos] && &buf[pos..pos + 4] == WV_MAGIC {
             let raw: [u8; WV_HEADER_BYTES] = buf[pos..pos + WV_HEADER_BYTES].try_into().ok()?;
             if let Ok(hdr) = WavpackBlockHeader::parse(&raw) {
                 let blk_len = 8 + (hdr.ck_size as usize);
@@ -683,6 +691,10 @@ fn find_md5_in_tail_window<R: Read + Seek>(
                     let mut md5_found: Option<[u8; 16]> = None;
                     let mut valid_chain = true;
                     while cur < buf.len() {
+                        if visited[cur] {
+                            valid_chain = false;
+                            break;
+                        }
                         if cur + WV_HEADER_BYTES > buf.len() || &buf[cur..cur + 4] != WV_MAGIC {
                             valid_chain = false;
                             break;
@@ -698,6 +710,7 @@ fn find_md5_in_tail_window<R: Read + Seek>(
                             valid_chain = false;
                             break;
                         }
+                        visited[cur] = true;
                         if md5_found.is_none() {
                             if let Ok(subs) =
                                 parse_sub_blocks(&buf[cur + WV_HEADER_BYTES..cur + ch_len])
@@ -718,8 +731,7 @@ fn find_md5_in_tail_window<R: Read + Seek>(
                         if md5_found.is_some() {
                             return md5_found;
                         }
-                        // Valid chain found without MD5; keep scanning? No, a chain from
-                        // earlier in the buffer covers all blocks down to EOF.
+                        // Valid chain found without MD5; covers all blocks down to EOF.
                         return None;
                     }
                 }
@@ -730,6 +742,8 @@ fn find_md5_in_tail_window<R: Read + Seek>(
 
     // Fallback: if trailing non-wvpk bytes sit at `audio_end`, inspect any valid
     // wvpk block in the tail window whose sub-blocks cleanly parse and contain `0x26`.
+    let fallback_budget = buf.len().saturating_mul(2);
+    let mut fallback_scanned = 0usize;
     for p in 0..=buf.len().saturating_sub(WV_HEADER_BYTES) {
         if &buf[p..p + 4] != WV_MAGIC {
             continue;
@@ -743,6 +757,10 @@ fn find_md5_in_tail_window<R: Read + Seek>(
         let blk_len = 8 + (hdr.ck_size as usize);
         if p.checked_add(blk_len).is_none_or(|e| e > buf.len()) {
             continue;
+        }
+        fallback_scanned = fallback_scanned.saturating_add(blk_len);
+        if fallback_scanned > fallback_budget {
+            break;
         }
         if let Ok(subs) = parse_sub_blocks(&buf[p + WV_HEADER_BYTES..p + blk_len]) {
             for sub in subs {
@@ -824,6 +842,11 @@ fn parse_wavpack_header_bundle_inner<R: Read + Seek>(
             "WavPackHeaderError: missing ID_SAMPLE_RATE sub-block for custom rate".to_string()
         })?
     };
+    if sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE {
+        return Err(format!(
+            "WavPackHeaderError: unsupported sample rate {sample_rate} Hz"
+        ));
+    }
 
     let bps = hdr0.bytes_per_sample() * 8;
     let is_float_pcm = (hdr0.flags & FLAG_FLOAT_DATA) != 0;
@@ -1035,32 +1058,44 @@ fn get_med(c: &EntropyChan, idx: usize) -> u32 {
 
 #[inline]
 fn inc_med0(c: &mut EntropyChan) {
-    c.median[0] = c.median[0].wrapping_add(((c.median[0] + 128) >> 7) * 5);
+    let delta = ((u64::from(c.median[0]) + 128) >> 7) * 5;
+    c.median[0] = u64::from(c.median[0])
+        .saturating_add(delta)
+        .min(u64::from(u32::MAX)) as u32;
 }
 
 #[inline]
 fn dec_med0(c: &mut EntropyChan) {
-    c.median[0] = c.median[0].saturating_sub(((c.median[0] + 126) >> 7) * 2);
+    let delta = (((u64::from(c.median[0]) + 126) >> 7) * 2).min(u64::from(u32::MAX)) as u32;
+    c.median[0] = c.median[0].saturating_sub(delta);
 }
 
 #[inline]
 fn inc_med1(c: &mut EntropyChan) {
-    c.median[1] = c.median[1].wrapping_add(((c.median[1] + 64) >> 6) * 5);
+    let delta = ((u64::from(c.median[1]) + 64) >> 6) * 5;
+    c.median[1] = u64::from(c.median[1])
+        .saturating_add(delta)
+        .min(u64::from(u32::MAX)) as u32;
 }
 
 #[inline]
 fn dec_med1(c: &mut EntropyChan) {
-    c.median[1] = c.median[1].saturating_sub(((c.median[1] + 62) >> 6) * 2);
+    let delta = (((u64::from(c.median[1]) + 62) >> 6) * 2).min(u64::from(u32::MAX)) as u32;
+    c.median[1] = c.median[1].saturating_sub(delta);
 }
 
 #[inline]
 fn inc_med2(c: &mut EntropyChan) {
-    c.median[2] = c.median[2].wrapping_add(((c.median[2] + 32) >> 5) * 5);
+    let delta = ((u64::from(c.median[2]) + 32) >> 5) * 5;
+    c.median[2] = u64::from(c.median[2])
+        .saturating_add(delta)
+        .min(u64::from(u32::MAX)) as u32;
 }
 
 #[inline]
 fn dec_med2(c: &mut EntropyChan) {
-    c.median[2] = c.median[2].saturating_sub(((c.median[2] + 30) >> 5) * 2);
+    let delta = (((u64::from(c.median[2]) + 30) >> 5) * 2).min(u64::from(u32::MAX)) as u32;
+    c.median[2] = c.median[2].saturating_sub(delta);
 }
 
 #[inline]
@@ -1362,14 +1397,14 @@ fn decode_hybrid_word(
     let mid = if c.error_limit == 0 {
         low.wrapping_add(read_code(wv_bs, high.saturating_sub(low)))
     } else {
-        let mut m = (high.saturating_add(low).saturating_add(1)) >> 1;
+        let mut m = ((u64::from(low) + u64::from(high) + 1) >> 1) as u32;
         while high.saturating_sub(low) > c.error_limit {
             if wv_bs.get_bit() != 0 {
                 low = m;
             } else {
                 high = m - 1;
             }
-            m = (high.saturating_add(low).saturating_add(1)) >> 1;
+            m = ((u64::from(low) + u64::from(high) + 1) >> 1) as u32;
         }
         c.slow_level -= (c.slow_level + SLO) >> SLS;
         c.slow_level += wp_log2(m);
@@ -1387,7 +1422,7 @@ fn decode_hybrid_word(
     };
 
     if mid != 0 && wv_bs.get_bit() != 0 {
-        Ok(-(code as i32))
+        Ok(code.wrapping_neg() as i32)
     } else {
         Ok(code as i32)
     }
@@ -2457,6 +2492,11 @@ where
             ch_cursor = 0;
             group_frames = hdr.block_samples as usize;
             group_index = hdr.block_index;
+            if total_ch.saturating_mul(group_frames) > MAX_GROUP_SAMPLES_TOTAL {
+                return Err(FlacIoError::Decode(format!(
+                    "WavPackDecodeError: multichannel block allocation exceeds limit ({total_ch} channels x {group_frames} frames)"
+                )));
+            }
         } else if hdr.block_samples as usize != group_frames || hdr.block_index != group_index {
             return Err(FlacIoError::Decode(
                 "WavPackDecodeError: multichannel block sequence mismatch".to_string(),
@@ -2608,5 +2648,40 @@ impl WavpackBlockHeader {
     #[inline]
     fn wavpack_hybrid_mismatch(&self, expected_hybrid: bool) -> bool {
         ((self.flags & FLAG_HYBRID) != 0) != expected_hybrid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wp_exp2s_handles_negative_and_i32_min_without_overflow_panic() {
+        assert_eq!(wp_exp2s(i32::MIN), 0);
+        for &log in &[-8192, -16384, -24576, -32768, -1, 0, 256, 8192] {
+            let _ = wp_exp2s(log);
+        }
+        assert_eq!(wp_exp2s(-256), wp_exp2s(256).wrapping_neg());
+    }
+
+    #[test]
+    fn entropy_median_inc_dec_saturate_without_u32_overflow_panic() {
+        for &init in &[0x7FC0_0000u32, 0xFFFF_FF80u32, u32::MAX] {
+            let mut ch = EntropyChan {
+                median: [init, init, init],
+                slow_level: 0,
+                error_limit: 0,
+            };
+            for _ in 0..64 {
+                inc_med0(&mut ch);
+                inc_med1(&mut ch);
+                inc_med2(&mut ch);
+            }
+            for _ in 0..64 {
+                dec_med0(&mut ch);
+                dec_med1(&mut ch);
+                dec_med2(&mut ch);
+            }
+        }
     }
 }

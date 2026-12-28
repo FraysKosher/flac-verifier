@@ -696,7 +696,12 @@ pub(crate) fn parse_id3v2_metadata(
         let ext_len = if major == 4 {
             decode_syncsafe_u32([body[0], body[1], body[2], body[3]]).unwrap_or(0) as usize
         } else {
-            u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize + 4
+            let raw_ext = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+            let ext_len = raw_ext.checked_add(4)?;
+            if ext_len > body.len() {
+                return None;
+            }
+            ext_len
         };
         if ext_len <= body.len() {
             pos = ext_len;
@@ -850,4 +855,28 @@ pub(crate) fn parse_id3v2_metadata(
     out.pictures
         .sort_by_key(|p| if p.picture_type == 3 { 0u8 } else { 1u8 });
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id3v23_extended_header_overflow_returns_none_without_panic() {
+        for ext_size in [0xFFFF_FFFCu32, 0xFFFF_FFFFu32] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"ID3");
+            buf.push(3); // v2.3
+            buf.push(0);
+            buf.push(0x40); // extended header flag
+            // syncsafe tag size = 16 bytes
+            buf.extend_from_slice(&[0, 0, 0, 16]);
+            buf.extend_from_slice(&ext_size.to_be_bytes());
+            buf.extend_from_slice(&[0u8; 12]);
+            assert!(
+                parse_id3v2_metadata(&buf, true, MAX_FLAC_IMAGE_BYTES).is_none(),
+                "ID3v2.3 extended header size {ext_size:#x} must cleanly return None"
+            );
+        }
+    }
 }

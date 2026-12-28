@@ -241,6 +241,8 @@ fn sanitize_meta(meta: &Map<String, Value>, include_folder_names: bool) -> Value
         "total_samples",
         "codec",
         "encoder",
+        "format",
+        "is_float_pcm",
     ] {
         if let Some(v) = meta.get(key) {
             if !v.is_null() {
@@ -852,5 +854,22 @@ mod tests {
         // Strict allowlist rejects untrusted hosts/paths
         assert!(validate_verdict_issue_url("https://evil.example/issues/new?x=1").is_err());
         assert!(validate_verdict_issue_url("https://github.com/Other/repo/issues/new").is_err());
+    }
+
+    #[test]
+    fn sanitize_meta_preserves_format_and_is_float_pcm_fields() {
+        let mut track = sample_track_with_sensitive_paths(
+            "01 - Float Master.wav",
+            "C:\\Users\\Alice\\Music\\01 - Float Master.wav",
+            "GENUINE LOSSLESS",
+        );
+        track["meta"]["format"] = json!("WAV");
+        track["meta"]["is_float_pcm"] = json!(true);
+        track["meta"]["bits_per_sample"] = json!(32);
+        let ctx = DiagnosticContext::new("4.4.0", "Windows");
+        let diag = build_track_diagnostic(&track, Some(std::slice::from_ref(&track)), &ctx);
+        assert_eq!(diag["track"]["meta"]["format"], json!("WAV"));
+        assert_eq!(diag["track"]["meta"]["is_float_pcm"], json!(true));
+        assert_eq!(diag["track"]["meta"]["bits_per_sample"], json!(32));
     }
 }

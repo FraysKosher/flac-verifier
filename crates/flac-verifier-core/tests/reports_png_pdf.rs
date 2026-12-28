@@ -811,3 +811,76 @@ fn pdf_report_polish_audit_conclusion_headers_and_zero_em_dash() {
         );
     }
 }
+
+#[test]
+fn pdf_report_uses_accurate_container_labels_for_non_flac_and_preserves_flac_labels() {
+    let dir = TempTestDir::new("pdf_multifmt_labels");
+    let make_res = |file: &str, fmt: Option<&str>, md5_state: &str| -> serde_json::Value {
+        let mut meta = json!({
+            "sample_rate": 44100,
+            "bits_per_sample": 16,
+            "canales": 2,
+            "duracion": 12.0,
+            "tamano_bytes": 100_000
+        });
+        if let Some(f) = fmt {
+            meta["format"] = json!(f);
+        }
+        json!({
+            "archivo": file,
+            "ruta": dir.path().join(file).to_string_lossy().to_string(),
+            "veredicto": "GENUINE LOSSLESS",
+            "score": 0.98,
+            "meta": meta,
+            "md5": { "estado": md5_state },
+            "dr": { "dr": 10.0, "rms_db": -14.0, "peak_db": -1.0 },
+            "bdi": { "aplica": false },
+            "esp": { "techo_hz": 22050.0, "techo_rel_nyquist": 1.0, "clase_corte": "no_cutoff" },
+            "problemas": [],
+            "notes": [],
+            "evidencias_forenses": []
+        })
+    };
+
+    let flac_out = dir.path().join("flac_only");
+    let wav_out = dir.path().join("wav_only");
+    let wv_out = dir.path().join("wv_only");
+    fs::create_dir_all(&flac_out).unwrap();
+    fs::create_dir_all(&wav_out).unwrap();
+    fs::create_dir_all(&wv_out).unwrap();
+
+    let r_flac = generate_pdf_report(
+        dir.path(),
+        &[make_res("01.flac", None, "match")],
+        Some(&flac_out),
+        |_| None,
+    );
+    assert!(r_flac.ok, "{r_flac:?}");
+    let flac_bytes = fs::read(r_flac.ruta.unwrap()).unwrap();
+    assert!(pdf_contains_text(&flac_bytes, "1 FLAC Track"));
+    assert!(pdf_contains_text(&flac_bytes, "FLAC Authenticity Verification"));
+    assert!(pdf_contains_text(&flac_bytes, "STREAMINFO MD5"));
+
+    let r_wav = generate_pdf_report(
+        dir.path(),
+        &[make_res("01.wav", Some("WAV"), "not_supported")],
+        Some(&wav_out),
+        |_| None,
+    );
+    assert!(r_wav.ok, "{r_wav:?}");
+    let wav_bytes = fs::read(r_wav.ruta.unwrap()).unwrap();
+    assert!(pdf_contains_text(&wav_bytes, "1 Audio Track"));
+    assert!(pdf_contains_text(&wav_bytes, "Lossless Audio Authenticity Verification"));
+    assert!(pdf_contains_text(&wav_bytes, "CONTAINER INTEGRITY (MD5)"));
+
+    let r_wv = generate_pdf_report(
+        dir.path(),
+        &[make_res("01.wv", Some("WavPack"), "match")],
+        Some(&wv_out),
+        |_| None,
+    );
+    assert!(r_wv.ok, "{r_wv:?}");
+    let wv_bytes = fs::read(r_wv.ruta.unwrap()).unwrap();
+    assert!(pdf_contains_text(&wv_bytes, "1 Audio Track"));
+    assert!(pdf_contains_text(&wv_bytes, "WAVPACK MD5"));
+}

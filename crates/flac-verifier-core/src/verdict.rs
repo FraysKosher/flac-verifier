@@ -756,13 +756,14 @@ fn allows_dark_sparse_iqr_rescue(
 fn allows_24b_dark_vhs_rescue(
     sr: i64,
     bits: i64,
+    is_float_pcm: bool,
     bdi: Option<&Map<String, Value>>,
     spectrum: &Map<String, Value>,
 ) -> bool {
     let centroid = get_f64_or(spectrum, "centroide_hz", 0.0);
     sr <= 48000
         && bits > 16
-        && bdi.and_then(|b| get_str(b, "lsbs")) == Some("active")
+        && (is_float_pcm || bdi.and_then(|b| get_str(b, "lsbs")) == Some("active"))
         && centroid > 0.0
         && centroid < 1800.0
 }
@@ -1541,7 +1542,8 @@ pub fn calculate_score(
                     Some(FindingCode::ContainerNotBacked),
                 );
             } else if (0.88..0.95).contains(&rel_ceiling) {
-                let bits_clean = has_clean_active_24bit_lattice(Some(bdi));
+                let is_float_pcm = get_bool(meta, "is_float_pcm");
+                let bits_clean = is_float_pcm || has_clean_active_24bit_lattice(Some(bdi));
                 let without_codec_nor_brickwall = codec_clean_core
                     && (get_f64_or(spectrum, "gradiente_borde_db_khz", 0.0) < 35.0
                         || (rel_ceiling >= 0.94
@@ -1561,6 +1563,12 @@ pub fn calculate_score(
                         Some(EvidenceTier::SoftBlocking),
                         Some(FindingCode::ContainerNotBacked),
                     );
+                } else if is_float_pcm {
+                    ledger.note(format!(
+                        "Genuine 32-bit float master with studio anti-aliasing filter: \
+                         smooth transition band ({:.0}% of Nyquist, no lossy signature)",
+                        rel_ceiling * 100.0
+                    ));
                 } else {
                     ledger.note(format!(
                         "Genuine {bits}-bit master with studio anti-aliasing filter: \
@@ -1905,7 +1913,11 @@ pub fn deserves_album_coherence(result: &Map<String, Value>) -> bool {
     if get_f64_or(spectrum, "ratio_huecos_mdct", 0.0) > 0.10 {
         return false;
     }
-    if sr >= 88200 && (bits > 16 || get_bool(bdi, "aplica")) && get_str(bdi, "lsbs") != Some("active")
+    let is_float_pcm = get_bool(meta, "is_float_pcm");
+    if sr >= 88200
+        && !is_float_pcm
+        && (bits > 16 || get_bool(bdi, "aplica"))
+        && get_str(bdi, "lsbs") != Some("active")
     {
         return false;
     }
@@ -1918,7 +1930,8 @@ pub fn deserves_album_coherence(result: &Map<String, Value>) -> bool {
         return false;
     }
 
-    let allow_24b_dark_vhs = allows_24b_dark_vhs_rescue(sr, bits, Some(bdi), spectrum);
+    let allow_24b_dark_vhs =
+        allows_24b_dark_vhs_rescue(sr, bits, is_float_pcm, Some(bdi), spectrum);
     let problems_arr = result.get("problemas").and_then(|v| v.as_array());
     let problems_str_count = problems_arr
         .map(|arr| arr.iter().filter(|item| item.as_str().is_some()).count())

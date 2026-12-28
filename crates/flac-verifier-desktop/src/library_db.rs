@@ -1587,7 +1587,19 @@ impl LibraryDb {
                         t.evidence_json, t.spec_cache_path, t.reviewed,
                         t.reviewed_note, t.reviewed_at, t.updated_at,
                         a.title, a.artist, a.year, a.cover_hash, a.coherence_summary,
-                        NULL
+                        NULL,
+                        CASE
+                            WHEN LOWER(t.filename) LIKE '%.flac' THEN 'FLAC'
+                            WHEN LOWER(t.filename) LIKE '%.wav' THEN 'WAV'
+                            WHEN LOWER(t.filename) LIKE '%.aiff' OR LOWER(t.filename) LIKE '%.aif' THEN 'AIFF'
+                            WHEN LOWER(t.filename) LIKE '%.wv' THEN 'WavPack'
+                            ELSE COALESCE(json_extract(t.raw_result_json, '$.meta.format'), '')
+                        END,
+                        CASE
+                            WHEN t.bit_depth = 32 AND LOWER(t.filename) NOT LIKE '%.flac'
+                            THEN COALESCE(json_extract(t.raw_result_json, '$.meta.is_float_pcm'), 0)
+                            ELSE 0
+                        END
                      FROM tracks t
                      JOIN albums a ON a.id = t.album_id
                      WHERE t.id = ?1",
@@ -1687,7 +1699,19 @@ impl LibraryDb {
                         t.evidence_json, t.spec_cache_path, t.reviewed,
                         t.reviewed_note, t.reviewed_at, t.updated_at,
                         a.title, a.artist, a.year, a.cover_hash, a.coherence_summary,
-                        NULL
+                        NULL,
+                        CASE
+                            WHEN LOWER(t.filename) LIKE '%.flac' THEN 'FLAC'
+                            WHEN LOWER(t.filename) LIKE '%.wav' THEN 'WAV'
+                            WHEN LOWER(t.filename) LIKE '%.aiff' OR LOWER(t.filename) LIKE '%.aif' THEN 'AIFF'
+                            WHEN LOWER(t.filename) LIKE '%.wv' THEN 'WavPack'
+                            ELSE COALESCE(json_extract(t.raw_result_json, '$.meta.format'), '')
+                        END,
+                        CASE
+                            WHEN t.bit_depth = 32 AND LOWER(t.filename) NOT LIKE '%.flac'
+                            THEN COALESCE(json_extract(t.raw_result_json, '$.meta.is_float_pcm'), 0)
+                            ELSE 0
+                        END
                      FROM tracks t
                      JOIN albums a ON a.id = t.album_id
                      WHERE t.id = ?1",
@@ -2018,7 +2042,19 @@ impl LibraryDb {
                 t.evidence_json, t.spec_cache_path, t.reviewed,
                 t.reviewed_note, t.reviewed_at, t.updated_at,
                 a.title, a.artist, a.year, a.cover_hash, a.coherence_summary,
-                t.raw_result_json
+                t.raw_result_json,
+                CASE
+                    WHEN LOWER(t.filename) LIKE '%.flac' THEN 'FLAC'
+                    WHEN LOWER(t.filename) LIKE '%.wav' THEN 'WAV'
+                    WHEN LOWER(t.filename) LIKE '%.aiff' OR LOWER(t.filename) LIKE '%.aif' THEN 'AIFF'
+                    WHEN LOWER(t.filename) LIKE '%.wv' THEN 'WavPack'
+                    ELSE COALESCE(json_extract(t.raw_result_json, '$.meta.format'), '')
+                END,
+                CASE
+                    WHEN t.bit_depth = 32 AND LOWER(t.filename) NOT LIKE '%.flac'
+                    THEN COALESCE(json_extract(t.raw_result_json, '$.meta.is_float_pcm'), 0)
+                    ELSE 0
+                END
              FROM tracks t
              JOIN albums a ON a.id = t.album_id
              WHERE t.id = ?1"
@@ -2033,7 +2069,19 @@ impl LibraryDb {
                 t.evidence_json, t.spec_cache_path, t.reviewed,
                 t.reviewed_note, t.reviewed_at, t.updated_at,
                 a.title, a.artist, a.year, a.cover_hash, a.coherence_summary,
-                NULL
+                NULL,
+                CASE
+                    WHEN LOWER(t.filename) LIKE '%.flac' THEN 'FLAC'
+                    WHEN LOWER(t.filename) LIKE '%.wav' THEN 'WAV'
+                    WHEN LOWER(t.filename) LIKE '%.aiff' OR LOWER(t.filename) LIKE '%.aif' THEN 'AIFF'
+                    WHEN LOWER(t.filename) LIKE '%.wv' THEN 'WavPack'
+                    ELSE COALESCE(json_extract(t.raw_result_json, '$.meta.format'), '')
+                END,
+                CASE
+                    WHEN t.bit_depth = 32 AND LOWER(t.filename) NOT LIKE '%.flac'
+                    THEN COALESCE(json_extract(t.raw_result_json, '$.meta.is_float_pcm'), 0)
+                    ELSE 0
+                END
              FROM tracks t
              JOIN albums a ON a.id = t.album_id
              WHERE t.id = ?1"
@@ -2163,7 +2211,19 @@ impl LibraryDb {
                 t.evidence_json, t.spec_cache_path, t.reviewed,
                 t.reviewed_note, t.reviewed_at, t.updated_at,
                 a.title, a.artist, a.year, a.cover_hash, a.coherence_summary,
-                NULL
+                NULL,
+                CASE
+                    WHEN LOWER(t.filename) LIKE '%.flac' THEN 'FLAC'
+                    WHEN LOWER(t.filename) LIKE '%.wav' THEN 'WAV'
+                    WHEN LOWER(t.filename) LIKE '%.aiff' OR LOWER(t.filename) LIKE '%.aif' THEN 'AIFF'
+                    WHEN LOWER(t.filename) LIKE '%.wv' THEN 'WavPack'
+                    ELSE COALESCE(json_extract(t.raw_result_json, '$.meta.format'), '')
+                END,
+                CASE
+                    WHEN t.bit_depth = 32 AND LOWER(t.filename) NOT LIKE '%.flac'
+                    THEN COALESCE(json_extract(t.raw_result_json, '$.meta.is_float_pcm'), 0)
+                    ELSE 0
+                END
              FROM tracks t
              JOIN albums a ON a.id = t.album_id
              {where_sql}
@@ -2847,6 +2907,13 @@ fn row_to_track_json(r: &Row<'_>, include_raw: bool) -> Result<Value, rusqlite::
             .unwrap_or_else(|| json!({}));
         obj.insert("raw_result".into(), raw_val);
     }
+
+    let format_str: String = r.get(36)?;
+    let is_float_i: i64 = r.get(37)?;
+    if !format_str.is_empty() {
+        obj.insert("format".into(), Value::String(format_str));
+    }
+    obj.insert("is_float_pcm".into(), Value::Bool(is_float_i != 0));
 
     Ok(Value::Object(obj))
 }

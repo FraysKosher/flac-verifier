@@ -18,16 +18,20 @@ use flac_verifier_core::audio_io::{
 use flac_verifier_core::diagnostic::{
     build_track_diagnostic, build_verdict_issue_url, DiagnosticContext,
 };
+use flac_verifier_core::flac_io::FlacIoError;
 use flac_verifier_core::model::Md5Status;
 use flac_verifier_core::report_pdf::generate_pdf_report;
 use flac_verifier_core::spectral::SpectralMode;
 use flac_verifier_core::spectrogram::compute_spectrogram_grid_bytes;
-use flac_verifier_core::verdict::{apply_album_coherence, forensic_evidence};
+use flac_verifier_core::verdict::{
+    apply_album_coherence, calculate_score, deserves_album_coherence, forensic_evidence, FindingCode,
+};
+use flac_verifier_core::wav_io::{parse_wav_header_reader, stream_wav_planar_cancellable};
 use flac_verifier_core::{
     analyze_file_phase1, analyze_flac_bytes, analyze_flac_bytes_with_spectrogram, ENGINE_VERSION,
 };
 use md5::{Digest, Md5};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 // ─── SYNTHETIC IN-MEMORY ENCODERS (ZERO EXTERNAL FILES / ZERO FFMPEG) ────────
 
@@ -1531,4 +1535,214 @@ fn m3a_verdict_diagnostic_pdf_and_wavpack_inline_md5_integration() {
     assert_eq!(p1.md5.unwrap().status, Md5Status::Match);
     assert!(!p1.bdi.unwrap().applies);
     let _ = std::fs::remove_dir_all(&p1_dir);
+}
+
+#[test]
+fn float32_pcm_avoids_container_not_backed_and_passes_hires_album_coherence() {
+    let make_clean_esp = |sr: i64, rel: f64| -> Map<String, Value> {
+        let nyq = (sr as f64) / 2.0;
+        let ceiling = nyq * rel;
+        json!({
+            "techo_hz": ceiling,
+            "techo_rel_nyquist": rel,
+            "clase_corte": "no_cutoff",
+            "corte_artificial": false,
+            "gradiente_borde_db_khz": 12.0,
+            "iqr_corte_hz": 120.0,
+            "ratio_huecos_mdct": 0.0,
+            "mdct_lattice_snr": 0.0,
+            "centroide_hz": 1200.0,
+            "energia_sobre_24khz_db": -95.0,
+            "energia_sobre_22khz_db": -90.0
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    };
+
+    // 1. Clean 32-bit float 44.1 kHz at 90% Nyquist (bdi.aplica = false) must NOT trigger
+    //    ContainerNotBacked or SUSPICIOUS.
+    let meta_f32_44k = json!({
+        "sample_rate": 44100,
+        "bits_per_sample": 32,
+        "canales": 2,
+        "format": "WAV",
+        "is_float_pcm": true
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let bdi_float = json!({ "aplica": false }).as_object().unwrap().clone();
+    let mut esp_f32 = make_clean_esp(44100, 0.90);
+    let eval_f32 = calculate_score(&meta_f32_44k, &mut esp_f32, &bdi_float);
+    assert!(
+        !eval_f32
+            .finding_codes
+            .iter()
+            .any(|c| c == FindingCode::ContainerNotBacked.as_str()),
+        "32-bit float master must not trigger ContainerNotBacked: {:?}",
+        eval_f32.finding_codes
+    );
+    assert!(
+        matches!(
+            eval_f32.verdict.as_str(),
+            "GENUINE LOSSLESS" | "PROBABLY LOSSLESS"
+        ),
+        "expected GENUINE/PROBABLY LOSSLESS for clean 32-bit float, got {}",
+        eval_f32.verdict.as_str()
+    );
+    assert!(
+        eval_f32
+            .notes
+            .iter()
+            .any(|n| n.contains("Genuine 32-bit float master") && !n.contains("active LSB lattice")),
+        "expected 32-bit float note without LSB lattice claim: {:?}",
+        eval_f32.notes
+    );
+
+    // 2. Integer 24-bit FLAC without active LSBs MUST keep exact prior ContainerNotBacked behavior.
+    let meta_int24_44k = json!({
+        "sample_rate": 44100,
+        "bits_per_sample": 24,
+        "canales": 2
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let bdi_int_inactive = json!({ "aplica": true, "lsbs": "inactive" })
+        .as_object()
+        .unwrap()
+        .clone();
+    let mut esp_int24 = make_clean_esp(44100, 0.90);
+    let eval_int24 = calculate_score(&meta_int24_44k, &mut esp_int24, &bdi_int_inactive);
+    assert!(
+        eval_int24
+            .finding_codes
+            .iter()
+            .any(|c| c == FindingCode::ContainerNotBacked.as_str()),
+        "integer 24-bit FLAC without active LSBs must keep ContainerNotBacked: {:?}",
+        eval_int24.finding_codes
+    );
+    assert_eq!(eval_int24.verdict.as_str(), "SUSPICIOUS");
+
+    // 3. Hi-Res 96 kHz / 32-bit float album (bdi.aplica = false) passes deserves_album_coherence
+    //    and allows album coherence rescue, whereas integer 96 kHz / 24-bit without active LSBs
+    //    remains blocked (`deserves_album_coherence == false`).
+    let build_track = |name: &str, is_float: bool, bits: i64, rel: f64, verdict: &str, score: f64, codes: Value, problems: Value| -> Value {
+        let mut meta = json!({
+            "sample_rate": 96000,
+            "bits_per_sample": bits,
+            "canales": 2,
+            "duracion": 120.0
+        });
+        if is_float {
+            meta["format"] = json!("WAV");
+            meta["is_float_pcm"] = json!(true);
+        }
+        let bdi = if is_float {
+            json!({ "aplica": false })
+        } else {
+            json!({ "aplica": true, "lsbs": "inactive" })
+        };
+        let mut esp = make_clean_esp(96000, rel);
+        esp.insert("finding_codes".into(), codes);
+        json!({
+            "archivo": name,
+            "ruta": format!("/albums/hires_float/{name}"),
+            "meta": meta,
+            "md5": { "estado": if is_float { "not_supported" } else { "match" } },
+            "bdi": bdi,
+            "esp": Value::Object(esp),
+            "veredicto": verdict,
+            "score": score,
+            "problemas": problems,
+            "notes": []
+        })
+    };
+
+    let low_float = build_track(
+        "01_quiet.wav",
+        true,
+        32,
+        0.38,
+        "SUSPICIOUS",
+        0.55,
+        json!([FindingCode::HiresNoUltrasonic.as_str()]),
+        json!(["96 kHz without ultrasonic energy"]),
+    );
+    assert!(
+        deserves_album_coherence(low_float.as_object().unwrap()),
+        "96 kHz / 32-bit float track must pass deserves_album_coherence"
+    );
+
+    let low_int24 = build_track(
+        "01_quiet.flac",
+        false,
+        24,
+        0.38,
+        "SUSPICIOUS",
+        0.55,
+        json!([FindingCode::HiresNoUltrasonic.as_str()]),
+        json!(["96 kHz without ultrasonic energy"]),
+    );
+    assert!(
+        !deserves_album_coherence(low_int24.as_object().unwrap()),
+        "integer 96 kHz / 24-bit FLAC without active LSBs must stay blocked from coherence"
+    );
+
+    let mut album = vec![
+        low_float,
+        build_track("02_full.wav", true, 32, 0.92, "GENUINE LOSSLESS", 0.98, json!([]), json!([])),
+        build_track("03_full.wav", true, 32, 0.91, "GENUINE LOSSLESS", 0.97, json!([]), json!([])),
+        build_track("04_full.wav", true, 32, 0.93, "GENUINE LOSSLESS", 0.99, json!([]), json!([])),
+    ];
+    let rescued = apply_album_coherence(&mut album);
+    assert!(rescued >= 1, "expected Hi-Res 32-bit float album coherence rescue");
+    assert_eq!(album[0]["veredicto"].as_str(), Some("PROBABLY LOSSLESS"));
+}
+
+#[test]
+fn rf64_with_over_4g_declared_frames_returns_truncated_immediately() {
+    // Crafted 92-byte RF64 WAV declaring ds64.data_size = 0x4_0000_0000 (16 GiB)
+    // and sample_count = 0x1_0000_0000 (2^32 frames, which wraps to 0 when cast
+    // directly to 32-bit usize on wasm32). Must return TruncatedStream immediately.
+    let mut rf64 = Vec::with_capacity(92);
+    rf64.extend_from_slice(b"RF64");
+    rf64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    rf64.extend_from_slice(b"WAVE");
+    // ds64 chunk (28 bytes payload)
+    rf64.extend_from_slice(b"ds64");
+    rf64.extend_from_slice(&28u32.to_le_bytes());
+    rf64.extend_from_slice(&0x4_0000_005Cu64.to_le_bytes()); // riff_size
+    rf64.extend_from_slice(&0x4_0000_0000u64.to_le_bytes()); // data_size
+    rf64.extend_from_slice(&0x1_0000_0000u64.to_le_bytes()); // sample_count (2^32)
+    rf64.extend_from_slice(&0u32.to_le_bytes()); // table_length
+    // fmt chunk (16 bytes payload: 16-bit stereo 44.1 kHz PCM)
+    rf64.extend_from_slice(b"fmt ");
+    rf64.extend_from_slice(&16u32.to_le_bytes());
+    rf64.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    rf64.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    rf64.extend_from_slice(&44_100u32.to_le_bytes());
+    rf64.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+    rf64.extend_from_slice(&4u16.to_le_bytes());
+    rf64.extend_from_slice(&16u16.to_le_bytes());
+    // empty data chunk with RF64 0xFFFFFFFF sentinel size
+    rf64.extend_from_slice(b"data");
+    rf64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    assert_eq!(rf64.len(), 80);
+
+    let hdr = parse_wav_header_reader(&mut Cursor::new(&rf64)).expect("parse RF64 header");
+    assert_eq!(hdr.total_samples, 0x1_0000_0000u64);
+    let err = stream_wav_planar_cancellable(Cursor::new(&rf64), &hdr, None, |_, _, _| {})
+        .expect_err("must immediately detect truncated RF64 stream");
+    assert!(
+        matches!(
+            err,
+            FlacIoError::TruncatedStream {
+                decoded: 0,
+                declared: 0x1_0000_0000
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
 }

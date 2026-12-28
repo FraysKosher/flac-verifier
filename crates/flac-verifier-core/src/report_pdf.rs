@@ -256,9 +256,14 @@ pub fn format_pdf_target_labels(
         if let Some(title) = tag_album {
             return (title.clone(), title);
         }
+        let (all_flac, _) = batch_format_profile(results);
         return (
             "Omitted (folder names hidden)".to_string(),
-            "FLAC verification report".to_string(),
+            if all_flac {
+                "FLAC verification report".to_string()
+            } else {
+                "Lossless audio verification report".to_string()
+            },
         );
     }
 
@@ -1389,7 +1394,30 @@ fn fmt_track_format_compact(meta: Option<&Value>) -> String {
     format!("{bits} / {sr}")
 }
 
+fn batch_format_profile(results: &[Value]) -> (bool, bool) {
+    if results.is_empty() {
+        return (true, false);
+    }
+    let mut all_flac = true;
+    let mut all_wavpack = true;
+    for r in results {
+        let fmt = r
+            .get("meta")
+            .and_then(|m| m.get("format"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("FLAC");
+        if !fmt.eq_ignore_ascii_case("FLAC") {
+            all_flac = false;
+        }
+        if !fmt.eq_ignore_ascii_case("WavPack") {
+            all_wavpack = false;
+        }
+    }
+    (all_flac, all_wavpack)
+}
+
 fn modal_album_format_line(results: &[Value]) -> String {
+    let (all_flac, _) = batch_format_profile(results);
     let mut freq: HashMap<String, usize> = HashMap::new();
     for r in results {
         let Some(m) = r.get("meta").filter(|v| v.is_object()) else {
@@ -1405,9 +1433,15 @@ fn modal_album_format_line(results: &[Value]) -> String {
         *freq.entry(key).or_insert(0) += 1;
     }
     if let Some((best, _)) = freq.into_iter().max_by_key(|(_, n)| *n) {
-        format!("{best}  ·  FLAC Authenticity Verification")
-    } else {
+        if all_flac {
+            format!("{best}  ·  FLAC Authenticity Verification")
+        } else {
+            format!("{best}  ·  Lossless Audio Authenticity Verification")
+        }
+    } else if all_flac {
         "FLAC Authenticity & Lossless Verification".to_string()
+    } else {
+        "Lossless Audio Authenticity Verification".to_string()
     }
 }
 
@@ -1494,17 +1528,19 @@ fn build_cover_page(
 
     // 3. 4-Column Open Metadata Ledger (pure white, crisp black rule below).
     let total = results.len();
+    let (all_flac, all_wavpack) = batch_format_profile(results);
     let target_key = if is_single_track {
         "Track analyzed:"
     } else {
         "Album analyzed:"
     };
+    let track_kind = if all_flac { "FLAC" } else { "Audio" };
     let meta_cols = [
         ("ANALYSIS DATE", date_utc.as_str()),
         ("ENGINE BUILD", &format!("{ENGINE_VERSION} (Pure Rust)")),
         (
             "FILES ANALYZED",
-            &format!("{total} FLAC {}", if total == 1 { "Track" } else { "Tracks" }),
+            &format!("{total} {track_kind} {}", if total == 1 { "Track" } else { "Tracks" }),
         ),
         ("EXECUTION MODE", "Offline Local Audit"),
     ];
@@ -1613,14 +1649,25 @@ fn build_cover_page(
         ry += 14.2;
     }
     ry += 6.0;
+    let md5_label = if all_flac {
+        "STREAMINFO MD5"
+    } else if all_wavpack {
+        "WAVPACK MD5"
+    } else {
+        "Container MD5"
+    };
     let detail_para = if md5_mismatches > 0 {
         format!(
-            "STREAMINFO MD5 verification detected {md5_mismatches} stream corruption mismatch(es). Re-acquisition from verified archival source media is strongly recommended."
+            "{md5_label} verification detected {md5_mismatches} stream corruption mismatch(es). Re-acquisition from verified archival source media is strongly recommended."
         )
     } else if md5_matches == total && total > 0 {
-        "All embedded STREAMINFO MD5 signatures match decoded PCM streams with zero frame corruption. Detailed per-track telemetry and Magma spectrograms follow.".to_string()
-    } else {
+        format!(
+            "All embedded {md5_label} signatures match decoded PCM streams with zero frame corruption. Detailed per-track telemetry and Magma spectrograms follow."
+        )
+    } else if all_flac {
         "Each track was audited deterministically across STREAMINFO MD5 integrity, codec transform lattices, ultrasonic morphology, and bit-depth LSB utilization.".to_string()
+    } else {
+        "Each track was audited deterministically across container MD5 integrity (where supported), codec transform lattices, ultrasonic morphology, and bit-depth LSB utilization.".to_string()
     };
     for line in wrap_text(&detail_para, Font::Regular, 8.6, right_col_w) {
         page.text(right_col_x, ry, Font::Regular, 8.6, INK_MUTED_1, &line);
@@ -1637,12 +1684,24 @@ fn build_cover_page(
 
     let m_gap = 18.0;
     let m_w = (CONTENT_W - m_gap * 2.0) / 3.0;
-    let method_cols = [
+    let (md5_col_title, md5_col_desc) = if all_flac {
         (
-            true,
             "STREAMINFO MD5",
             "Full RFC 9639 PCM decoding verifies every uncompressed audio stream against its embedded 128-bit STREAMINFO MD5 digest and 24/32-bit algebraic LSB audits.",
-        ),
+        )
+    } else if all_wavpack {
+        (
+            "WAVPACK MD5",
+            "Full lossless WavPack PCM decoding verifies every uncompressed audio stream against its embedded 128-bit WavPack MD5 digest (when recorded) and 24/32-bit algebraic LSB audits.",
+        )
+    } else {
+        (
+            "CONTAINER INTEGRITY (MD5)",
+            "Full lossless PCM decoding verifies every uncompressed audio stream against embedded 128-bit container MD5 digests (where supported by FLAC/WavPack) and 24/32-bit algebraic LSB audits.",
+        )
+    };
+    let method_cols = [
+        (true, md5_col_title, md5_col_desc),
         (
             false,
             "Codec Lattice Inversion",
@@ -1677,7 +1736,11 @@ fn build_cover_page(
     }
 
     y = m_bottom + 8.0;
-    let axes_note = "Two verification axes: Stream Integrity (MD5) proves uncorrupted FLAC storage rather than lossless provenance; Origin Analysis checks spectral/codec evidence (no detected artifacts does not rule out every transparent lossy master).";
+    let axes_note = if all_flac {
+        "Two verification axes: Stream Integrity (MD5) proves uncorrupted FLAC storage rather than lossless provenance; Origin Analysis checks spectral/codec evidence (no detected artifacts does not rule out every transparent lossy master)."
+    } else {
+        "Two verification axes: Stream Integrity (MD5, where supported) proves uncorrupted container storage rather than lossless provenance; Origin Analysis checks spectral/codec evidence (no detected artifacts does not rule out every transparent lossy master)."
+    };
     for line in wrap_text(axes_note, Font::Regular, 7.6, CONTENT_W) {
         if y + 10.4 > footer_limit {
             break;
@@ -2570,9 +2633,15 @@ where
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
             .to_vec(),
     );
+    let (all_flac_pdf, _) = batch_format_profile(&ordered);
+    let pdf_doc_title = if all_flac_pdf {
+        "FLAC verification report"
+    } else {
+        "Lossless audio verification report"
+    };
     let info_id = doc.add_object(
         format!(
-            "<< /Title (FLAC verification report) /Author (FLAC VERIFIER) \
+            "<< /Title ({pdf_doc_title}) /Author (FLAC VERIFIER) \
              /Creator (FLAC VERIFIER Pure-Rust PDF 1.4 Engine {ENGINE_VERSION}) \
              /Subject (Verification of {} file(s)) >>",
             ordered.len()

@@ -409,8 +409,8 @@ where
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(FlacIoError::Cancelled);
         }
-        let rem_frames = (declared_frames - total_decoded) as usize;
-        let want_frames = rem_frames.min(STREAM_CHUNK_FRAMES);
+        let want_frames =
+            (declared_frames - total_decoded).min(STREAM_CHUNK_FRAMES as u64) as usize;
         let want_bytes = want_frames * bytes_per_frame;
         let rem_ssnd_bytes = max_chunk_bytes.saturating_sub(bytes_consumed);
         let capped_bytes = (want_bytes as u64).min(rem_ssnd_bytes) as usize;

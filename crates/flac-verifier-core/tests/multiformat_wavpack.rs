@@ -1680,3 +1680,48 @@ fn ffmpeg_real_audio_samples_parity_across_modes_and_24bit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn wavpack_rejects_excessive_sample_rate_and_oversized_multichannel_allocations() {
+    // 1. Custom ID_SAMPLE_RATE = 2_000_000 Hz (> MAX_SAMPLE_RATE = 1_536_000) must fail cleanly.
+    let pcm = vec![0i32; 64];
+    let wv_bad_sr =
+        encode_synthetic_wavpack_lossless(2_000_000, 1, 16, &pcm, 64, false, false, None);
+    let err = parse_wavpack_header_reader(&mut Cursor::new(&wv_bad_sr))
+        .expect_err("WavPack sample_rate > 1_536_000 must be rejected");
+    assert!(
+        err.contains("unsupported sample rate 2000000"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Multichannel stream declaring > 32 channels (64ch) falls back / fails safely without
+    //    allowing > MAX_CHANNELS allocations; and a 32-channel block declaring 524,288 frames
+    //    (32 * 524,288 = 16,777,216 > MAX_GROUP_SAMPLES_TOTAL = 8,388,608) is rejected cleanly.
+    let mut payload = Vec::new();
+    // ID_CHANNEL_INFO = 0x0D, 32 channels
+    payload.extend_from_slice(&[0x0D, 1, 32, 0]);
+    let flags: u32 = 1 | 0x0000_0004 | 0x0000_0800 | (9 << 23); // 16-bit, mono blk, initial, 44.1 kHz
+    let block_samples = 524_288u32;
+    let ck_size = (24 + payload.len()) as u32;
+    let mut hdr_blk = Vec::with_capacity(32 + payload.len());
+    hdr_blk.extend_from_slice(b"wvpk");
+    hdr_blk.extend_from_slice(&ck_size.to_le_bytes());
+    hdr_blk.extend_from_slice(&0x0410u16.to_le_bytes());
+    hdr_blk.extend_from_slice(&[0u8; 2]);
+    hdr_blk.extend_from_slice(&block_samples.to_le_bytes());
+    hdr_blk.extend_from_slice(&0u32.to_le_bytes());
+    hdr_blk.extend_from_slice(&block_samples.to_le_bytes());
+    hdr_blk.extend_from_slice(&flags.to_le_bytes());
+    hdr_blk.extend_from_slice(&0u32.to_le_bytes());
+    hdr_blk.extend_from_slice(&payload);
+
+    let parsed = parse_wavpack_header_reader(&mut Cursor::new(&hdr_blk)).unwrap();
+    assert_eq!(parsed.channels, 32);
+    let stream_err =
+        stream_wavpack_planar_with_md5(Cursor::new(&hdr_blk), &parsed, None, None, |_, _, _| {})
+            .expect_err("32ch x 524,288 frames must exceed MAX_GROUP_SAMPLES_TOTAL");
+    assert!(
+        stream_err.to_string().contains("exceeds limit"),
+        "unexpected error: {stream_err:?}"
+    );
+}

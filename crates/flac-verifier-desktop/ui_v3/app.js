@@ -2797,7 +2797,7 @@ function renderVirtualizedTrackTable(rows, showAlbum, prefixHTML = "", opts = {}
           <th data-sort="title">${esc(t(state.lang, showAlbum ? "tracks.colTitleAlbum" : "tracks.colTitle"))}</th>
           <th style="width:136px" data-sort="verdict">${esc(t(state.lang, "tracks.colVerdict"))}</th>
           <th style="width:62px" class="right" data-sort="score">${esc(t(state.lang, "tracks.colScore"))}</th>
-          <th class="col-format" style="width:104px" data-sort="sr">${esc(t(state.lang, "tracks.colFormat"))}</th>
+          <th class="col-format" style="width:136px" data-sort="sr">${esc(t(state.lang, "tracks.colFormat"))}</th>
           <th class="col-ceiling" style="width:104px" data-sort="ceiling">${esc(t(state.lang, "tracks.colCeiling"))}</th>
           <th class="col-evidence" style="width:146px" data-sort="finding">${esc(t(state.lang, "tracks.colEvidence"))}</th>
           <th class="col-md5 right" style="width:54px">${esc(t(state.lang, "tracks.colMd5"))}</th>
@@ -3156,7 +3156,7 @@ function renderQuickDrop(opts = {}) {
     state.dropPdf = e.target.checked;
     state.settings.quick_drop_pdf = state.dropPdf;
     if (api()) api().save_preferences({ quick_drop_pdf: state.dropPdf });
-    renderQuickDrop();
+    renderQuickDrop({ preserveScroll: true });
   };
   $("#chk-drop-nocache").onchange = (e) => {
     state.dropIgnoreCache = e.target.checked;
@@ -3172,7 +3172,7 @@ function renderQuickDrop(opts = {}) {
       state.dropPdfDest = e.target.value;
       state.settings.pdf_dest_mode = state.dropPdfDest;
       if (api()) api().save_preferences({ pdf_dest_mode: state.dropPdfDest });
-      renderQuickDrop();
+      renderQuickDrop({ preserveScroll: true });
     };
   });
   const inpDir = $("#inp-pdf-dir");
@@ -3192,7 +3192,7 @@ function renderQuickDrop(opts = {}) {
         state.dropCustomPdfDir = picked.path;
         state.settings.custom_pdf_dir = picked.path;
         await api().save_preferences({ custom_pdf_dir: picked.path });
-        renderQuickDrop();
+        renderQuickDrop({ preserveScroll: true });
       }
     };
   }
@@ -3221,7 +3221,7 @@ function renderQuickDrop(opts = {}) {
       if (res.ok) {
         state.counts = res.counts || state.counts;
         renderSidebarChrome();
-        renderQuickDrop();
+        renderQuickDrop({ preserveScroll: true });
         showToast(t(state.lang, "toast.promotedAlbums", {
           n: res.added_albums,
           albumWord: t(state.lang, res.added_albums === 1 ? "nav.folderAlbumOne" : "nav.folderAlbumMany", { n: res.added_albums }).replace(/^\d+\s*/, ""),
@@ -3297,7 +3297,7 @@ function renderQuickDrop(opts = {}) {
       const res = await api().clear_recent_quick_drops();
       if (res && res.ok) {
         state.recentQuickDrops = [];
-        renderQuickDrop();
+        renderQuickDrop({ preserveScroll: true });
         showToast(t(state.lang, "toast.clearedRecent"));
       } else {
         showToast((res && res.error) || t(state.lang, "toast.couldNotClearRecent"));
@@ -3309,14 +3309,14 @@ function renderQuickDrop(opts = {}) {
 async function generateQuickDropPdf() {
   if (!api() || state.dropPdfGenerating || state.dropRunning || !state.dropResults.length) return;
   state.dropPdfGenerating = true;
-  if (state.view === "drop") renderQuickDrop();
+  if (state.view === "drop") renderQuickDrop({ preserveScroll: true });
   showToast(t(state.lang, "toast.generatingDropPdf"));
   const destMode = state.dropPdfDest === "custom" ? "custom" : "album";
   const customDir = state.dropCustomPdfDir || state.settings.custom_pdf_dir || "";
   const res = await api().generate_quick_drop_pdf(destMode, customDir);
   if (!res || res.cancelled || !res.ok) {
     state.dropPdfGenerating = false;
-    if (state.view === "drop") renderQuickDrop();
+    if (state.view === "drop") renderQuickDrop({ preserveScroll: true });
     if (res && !res.cancelled && res.error) showToast(res.error);
   } else if (res.settings) {
     state.settings = { ...state.settings, ...res.settings };
@@ -5268,7 +5268,7 @@ function applyLanguage(lang, { persist = true, render = true } = {}) {
   updateViewHeaderFromState();
 
   if (state.view === "drop") {
-    renderQuickDrop();
+    renderQuickDrop({ preserveScroll: true });
   } else if (isEmptyWelcomeState()) {
     renderWelcomeEmptyState();
   } else if (state.view === "albums") {

@@ -1244,3 +1244,91 @@ fn desktop_stage2_alac_wavpack_discovery_covers_db_cache_hit_and_spectrogram_par
     mgr.shutdown();
     let _ = fs::remove_file(cache_path(&p_hyb_wv, SpectralMode::Full, None));
 }
+
+#[test]
+fn desktop_query_tracks_projects_format_and_is_float_pcm_without_loading_raw_json() {
+    let dir = TempTestDir::new("desktop_float32_projection");
+    let sig = gen_clean_stereo_program(44_100, 1.0, 9911);
+
+    // Encode a 32-bit IEEE float WAV (format tag 3, 2ch, 44.1 kHz)
+    let mut fmt = Vec::new();
+    fmt.extend_from_slice(&3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+    fmt.extend_from_slice(&2u16.to_le_bytes());
+    fmt.extend_from_slice(&44_100u32.to_le_bytes());
+    fmt.extend_from_slice(&(44_100u32 * 8).to_le_bytes());
+    fmt.extend_from_slice(&8u16.to_le_bytes());
+    fmt.extend_from_slice(&32u16.to_le_bytes());
+
+    let mut data = Vec::with_capacity(sig.len() * 4);
+    for &s in &sig {
+        data.extend_from_slice(&(s as f32).to_le_bytes());
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WAVE");
+    push_riff_chunk(&mut body, b"fmt ", &fmt);
+    push_riff_chunk(&mut body, b"data", &data);
+    let mut wav_f32 = Vec::with_capacity(8 + body.len());
+    wav_f32.extend_from_slice(b"RIFF");
+    wav_f32.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    wav_f32.extend_from_slice(&body);
+
+    let pcm16 = f64_interleaved_to_i16(&sig);
+    let pcm_i32: Vec<i32> = pcm16.iter().map(|&s| s as i32).collect();
+    let flac_bytes = encode_flac_i32(&pcm_i32, &FlacEncodeOptions::new(44_100, 2, 16));
+
+    let alb_dir = dir.path().join("FloatProjection");
+    fs::create_dir_all(&alb_dir).unwrap();
+    let p_wav_f32 = dir.write_file("FloatProjection/01_master.wav", &wav_f32);
+    let p_flac = dir.write_file("FloatProjection/02_cd.flac", &flac_bytes);
+
+    let r_wav = analyze_file_full(&p_wav_f32, SpectralMode::Full, None);
+    let r_flac = analyze_file_full(&p_flac, SpectralMode::Full, None);
+    assert_eq!(r_wav["meta"]["format"].as_str(), Some("WAV"));
+    assert_eq!(r_wav["meta"]["is_float_pcm"].as_bool(), Some(true));
+
+    let db_path = dir.path().join("proj.db");
+    let db = LibraryDb::open(Some(&db_path.to_string_lossy())).expect("open db");
+    let alb = db
+        .upsert_album_results(
+            &alb_dir.to_string_lossy(),
+            &[r_wav, r_flac],
+            "18.0",
+            None,
+            None,
+            false,
+            false,
+        )
+        .expect("upsert album");
+    let album_id = alb["id"].as_i64().unwrap();
+
+    // query_tracks always uses include_raw = false
+    let tracks = db.query_tracks(&TrackQuery {
+        album_id: Some(album_id),
+        ..Default::default()
+    });
+    assert_eq!(tracks.len(), 2);
+
+    let wav_row = tracks
+        .iter()
+        .find(|t| t["filename"] == "01_master.wav")
+        .expect("wav row");
+    assert!(wav_row.get("raw_result").is_none());
+    assert_eq!(wav_row["format"].as_str(), Some("WAV"));
+    assert_eq!(wav_row["is_float_pcm"].as_bool(), Some(true));
+    assert_eq!(wav_row["bit_depth"].as_i64(), Some(32));
+
+    let flac_row = tracks
+        .iter()
+        .find(|t| t["filename"] == "02_cd.flac")
+        .expect("flac row");
+    assert!(flac_row.get("raw_result").is_none());
+    assert_eq!(flac_row["format"].as_str(), Some("FLAC"));
+    assert_eq!(flac_row["is_float_pcm"].as_bool(), Some(false));
+
+    // Also verify get_track(id, false) projects both fields cleanly.
+    let wav_id = wav_row["id"].as_i64().unwrap();
+    let light = db.get_track(wav_id, false).expect("get_track light");
+    assert!(light.get("raw_result").is_none());
+    assert_eq!(light["format"].as_str(), Some("WAV"));
+    assert_eq!(light["is_float_pcm"].as_bool(), Some(true));
+}

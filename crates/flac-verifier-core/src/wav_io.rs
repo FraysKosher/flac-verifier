@@ -516,8 +516,8 @@ where
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(FlacIoError::Cancelled);
         }
-        let rem_frames = (declared_frames - total_decoded) as usize;
-        let want_frames = rem_frames.min(STREAM_CHUNK_FRAMES);
+        let want_frames =
+            (declared_frames - total_decoded).min(STREAM_CHUNK_FRAMES as u64) as usize;
         let want_bytes = want_frames * bytes_per_frame;
         let got_bytes = read_up_to(&mut reader, &mut raw_buf[..want_bytes])?;
         let got_frames = got_bytes / bytes_per_frame;

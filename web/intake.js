@@ -12,8 +12,15 @@ const IGNORED_SCAN_DIRS = new Set([
 
 const SUPPORTED_AUDIO_RE = /\.(flac|wav|aiff?|m4a|wv)$/i;
 
+function isAppleDoubleName(name) {
+  const base = String(name || "").split("/").pop();
+  return base.startsWith("._");
+}
+
 export function isSupportedAudioName(name) {
-  return SUPPORTED_AUDIO_RE.test(String(name || ""));
+  const s = String(name || "");
+  if (isAppleDoubleName(s)) return false;
+  return SUPPORTED_AUDIO_RE.test(s);
 }
 
 export function isSkippedFolder(name) {

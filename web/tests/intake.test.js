@@ -96,3 +96,23 @@ test("accepts .flac, .wav, .aif, .aiff, .m4a, and .wv case-insensitively while s
     ],
   );
 });
+
+test("ignores macOS AppleDouble ._ stubs across all supported formats", () => {
+  const albums = buildAlbums(
+    [
+      entry("Artist/Album/01 Track.flac"),
+      entry("Artist/Album/._01 Track.flac"),
+      entry("Artist/Album/02 Track.wav"),
+      entry("Artist/Album/._02 Track.wav"),
+      entry("Artist/Album/._03 Track.aiff"),
+      entry("Artist/Album/._04 Track.m4a"),
+      entry("Artist/Album/._05 Track.wv"),
+    ],
+    "Dropped files",
+  );
+  assert.equal(albums.length, 1);
+  assert.deepEqual(
+    albums[0].tracks.map((t) => t.relPath),
+    ["Artist/Album/01 Track.flac", "Artist/Album/02 Track.wav"],
+  );
+});

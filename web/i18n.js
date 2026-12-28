@@ -41,8 +41,8 @@ const EN = {
   'rail.source': 'GitHub Source',
 
   'drop.heading': 'Quick Drop',
-  'drop.subheading': 'Drop a FLAC album folder or individual tracks to audit authenticity locally in your browser.',
-  'drop.zoneAria': 'Drop a FLAC folder or click to choose files',
+  'drop.subheading': 'Drop a lossless album folder or individual audio tracks to audit authenticity locally in your browser.',
+  'drop.zoneAria': 'Drop a lossless audio folder or click to choose files',
   'drop.title': 'Drop a lossless folder or audio files here',
   'drop.sub': 'Runs v4.4.0 · Engine 18.0 locally via Rust/WASM SIMD128 · Supports FLAC, WAV, AIFF, ALAC (.m4a), WavPack (.wv)',
   'drop.chooseFolder': 'Choose folder',
@@ -52,7 +52,7 @@ const EN = {
   'drop.demoSub': '1-click Lossless vs MP3 320k comparison · 12s CC0 audio · runs locally in WASM',
 
   'seo.title': 'Free Online Fake FLAC Detector & Lossless Audio Verifier',
-  'seo.lead': 'Check whether your FLAC files are <strong>genuinely lossless</strong> or lossy transcodes (MP3 128-320k fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural upscales, upsampled 96/192&nbsp;kHz Hi-Res, or fake 16-in-24/32-bit containers. Runs <strong>Engine 18.0</strong> 100% locally in your browser via WebAssembly - nothing is uploaded.',
+  'seo.lead': 'Check whether your FLAC, WAV, AIFF, ALAC, or WavPack files are <strong>genuinely lossless</strong> or lossy transcodes (MP3 128-320k fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), AI/neural upscales, upsampled 96/192&nbsp;kHz Hi-Res, or fake 16-in-24/32-bit containers. Runs <strong>Engine 18.0</strong> 100% locally in your browser via WebAssembly - nothing is uploaded.',
   'seo.faq1Q': 'How does it catch fullband MP3 320, Opus, AAC, or AI upscales?',
   'seo.faq1A': 'Beyond frequency cut-offs, FLAC Verifier runs orthogonal lapped-transform lattice inversion (<code>PQMF-576</code>, <code>MDCT-1024</code>, <code>MDCT-2048</code>, <code>CELT-960</code>, <code>MDCT-512</code>, <code>PQMF-32</code>), seamless QMF SBR, 24-bit algebraic LSB/dither checks, and neural vocoder / 2D spectral-folding detectors - plus album-level coherence and <code>STREAMINFO MD5</code> integrity.',
   'seo.faq2Q': 'How does it handle acoustic recordings, vinyl rips, and Hi-Res 96/192 kHz?',
@@ -211,7 +211,7 @@ const ES = {
   'topbar.chooseFiles': 'Elegir archivos',
   'topbar.analyze': 'Analizar',
   'topbar.stop': 'Detener',
-  'topbar.desktopLink': 'Desktop v4.3.0',
+  'topbar.desktopLink': 'Desktop v4.4.0',
   'topbar.desktopLinkTitle': 'Descargar la app Desktop FLAC Verifier v4.4.0 (Windows, macOS, Linux)',
   'topbar.langAria': 'Idioma',
   'topbar.themeAria': 'Cambiar tema',
@@ -237,8 +237,8 @@ const ES = {
   'rail.source': 'Código en GitHub',
 
   'drop.heading': 'Análisis rápido',
-  'drop.subheading': 'Suelta una carpeta de álbum FLAC o pistas sueltas para auditar su autenticidad en local desde tu navegador.',
-  'drop.zoneAria': 'Suelta una carpeta FLAC o haz clic para elegir archivos',
+  'drop.subheading': 'Suelta una carpeta de álbum lossless o pistas de audio sueltas para auditar su autenticidad en local desde tu navegador.',
+  'drop.zoneAria': 'Suelta una carpeta de audio lossless o haz clic para elegir archivos',
   'drop.title': 'Suelta aquí una carpeta o archivos lossless',
   'drop.sub': 'Ejecuta v4.4.0 · Engine 18.0 en local vía Rust/WASM SIMD128 · Admite FLAC, WAV, AIFF, ALAC (.m4a) y WavPack (.wv)',
   'drop.chooseFolder': 'Elegir carpeta',
@@ -248,7 +248,7 @@ const ES = {
   'drop.demoSub': 'Comparación en 1 clic: Lossless vs MP3 320k · audio CC0 de 12 s · ejecución local en WASM',
 
   'seo.title': 'Detector Online Gratuito de FLAC Falsos y Verificador Lossless',
-  'seo.lead': 'Comprueba si tus archivos FLAC son <strong>lossless auténticos</strong> o transcodificaciones con pérdida (MP3 128-320k fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), escalados con IA/vocoder neuronal, Hi-Res 96/192&nbsp;kHz reescalados o falsos contenedores 16-en-24/32 bits. Ejecuta <strong>Engine 18.0</strong> 100% en local mediante WebAssembly sin subir nada.',
+  'seo.lead': 'Comprueba si tus archivos FLAC, WAV, AIFF, ALAC o WavPack son <strong>lossless auténticos</strong> o transcodificaciones con pérdida (MP3 128-320k fullband, AAC, Vorbis, Opus, WMA, AC-3, Musepack, HE-AAC SBR), escalados con IA/vocoder neuronal, Hi-Res 96/192&nbsp;kHz reescalados o falsos contenedores 16-en-24/32 bits. Ejecuta <strong>Engine 18.0</strong> 100% en local mediante WebAssembly sin subir nada.',
   'seo.faq1Q': '¿Cómo detecta MP3 320 fullband, Opus, AAC o escalados con IA?',
   'seo.faq1A': 'Más allá de los cortes de frecuencia, FLAC Verifier aplica inversión ortogonal de rejillas de transformada solapada (<code>PQMF-576</code>, <code>MDCT-1024</code>, <code>MDCT-2048</code>, <code>CELT-960</code>, <code>MDCT-512</code>, <code>PQMF-32</code>), detección de costuras QMF SBR, auditoría algebraica LSB/dither de 24 bits y detectores de vocoder neuronal / plegado espectral 2D, además de coherencia por álbum e integridad <code>STREAMINFO MD5</code>.',
   'seo.faq2Q': '¿Cómo trata grabaciones acústicas, vinilos y Hi-Res 96/192 kHz?',

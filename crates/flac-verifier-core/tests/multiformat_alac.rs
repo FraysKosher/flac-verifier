@@ -1158,3 +1158,15 @@ fn multitrack_vide_sbtl_tmcd_mp4a_and_alac_deterministic_binding_and_size_zero_b
     assert_eq!(n, 4096);
     assert_eq!(decoded, pcm);
 }
+
+#[test]
+fn alac_rejects_excessive_sample_rate_above_max_limit() {
+    let pcm = gen_planar_test_pcm(44_100, 2, 16, 1024);
+    let m4a = build_alac_m4a(2_000_000, 16, &pcm, 1024, &M4aBuildOpts::default());
+    let err = parse_alac_header_reader(&mut Cursor::new(&m4a))
+        .expect_err("ALAC sample_rate > 1_536_000 must be rejected");
+    assert!(
+        err.contains("Invalid ALAC sample_rate 2000000"),
+        "unexpected error: {err}"
+    );
+}

@@ -49,6 +49,7 @@ const MAX_STTS_ENTRIES: usize = 1_000_000;
 const MAX_SAMPLE_PACKET_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BOXES_PER_LEVEL: usize = 4096;
 const MAX_ALAC_FRAME_LENGTH: u32 = 65_536;
+const MAX_SAMPLE_RATE: u32 = 1_536_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum M4aCodec {
@@ -1250,8 +1251,8 @@ fn parse_alac_tables_inner<R: Read + Seek>(
     } else {
         track.mdhd_timescale
     };
-    if sample_rate == 0 {
-        return Err("Invalid ALAC sample_rate 0".to_string());
+    if sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE {
+        return Err(format!("Invalid ALAC sample_rate {sample_rate}"));
     }
     if cookie.sample_rate == 0 {
         cookie.raw_cookie[20..24].copy_from_slice(&sample_rate.to_be_bytes());
