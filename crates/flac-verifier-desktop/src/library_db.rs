@@ -435,6 +435,7 @@ impl LibraryDb {
                  ON albums(is_missing);",
         )
         .map_err(|e| format!("create covering indexes: {e}"))?;
+        backfill_v441_smart_tags_locked(&conn)?;
         Ok(())
     }
 
@@ -595,6 +596,68 @@ impl LibraryDb {
                         restored += 1;
                     }
                 } else if is_missing == 0 {
+                    mark_stmt.execute(params![now, aid])?;
+                    newly_marked += 1;
+                }
+            }
+            Ok((newly_marked, restored))
+        })();
+        match res {
+            Ok(counts) => {
+                if let Err(e) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e.to_string());
+                }
+                Ok(counts)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn reconcile_standalone_missing_albums(
+        &self,
+        missing_folder_keys: &HashSet<String>,
+        present_folder_keys: &HashSet<String>,
+    ) -> Result<(usize, usize), String> {
+        if missing_folder_keys.is_empty() && present_folder_keys.is_empty() {
+            return Ok((0, 0));
+        }
+        let now = utc_now_iso();
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| e.to_string())?;
+        let res = (|| -> Result<(usize, usize), rusqlite::Error> {
+            let rows: Vec<(i64, String, i64)> = {
+                let mut st = conn.prepare_cached(
+                    "SELECT id, folder_key, is_missing FROM albums WHERE root_id IS NULL",
+                )?;
+                let it = st.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                })?;
+                it.flatten().collect()
+            };
+
+            let mut newly_marked = 0usize;
+            let mut restored = 0usize;
+            let mut mark_stmt = conn.prepare_cached(
+                "UPDATE albums
+                 SET is_missing = 1, missing_since = COALESCE(missing_since, ?1)
+                 WHERE id = ?2",
+            )?;
+            let mut restore_stmt = conn.prepare_cached(
+                "UPDATE albums SET is_missing = 0, missing_since = NULL WHERE id = ?1",
+            )?;
+
+            for (aid, fkey, is_missing) in rows {
+                if present_folder_keys.contains(&fkey) {
+                    if is_missing != 0 {
+                        restore_stmt.execute(params![aid])?;
+                        restored += 1;
+                    }
+                } else if missing_folder_keys.contains(&fkey) && is_missing == 0 {
                     mark_stmt.execute(params![now, aid])?;
                     newly_marked += 1;
                 }
@@ -1599,7 +1662,8 @@ impl LibraryDb {
                             WHEN t.bit_depth = 32 AND LOWER(t.filename) NOT LIKE '%.flac'
                             THEN COALESCE(json_extract(t.raw_result_json, '$.meta.is_float_pcm'), 0)
                             ELSE 0
-                        END
+                        END,
+                        ''
                      FROM tracks t
                      JOIN albums a ON a.id = t.album_id
                      WHERE t.id = ?1",
@@ -1711,7 +1775,8 @@ impl LibraryDb {
                             WHEN t.bit_depth = 32 AND LOWER(t.filename) NOT LIKE '%.flac'
                             THEN COALESCE(json_extract(t.raw_result_json, '$.meta.is_float_pcm'), 0)
                             ELSE 0
-                        END
+                        END,
+                        ''
                      FROM tracks t
                      JOIN albums a ON a.id = t.album_id
                      WHERE t.id = ?1",
@@ -1849,11 +1914,12 @@ impl LibraryDb {
                     COALESCE(SUM(CASE WHEN verdict_class = 'bad' AND reviewed = 0 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN verdict_class IN ('bad', 'warn') AND reviewed = 0 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN reviewed = 1 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN md5_status = 'mismatch' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"corrupt_md5\"%' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"lossy\"%' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"hires_upscaled\"%' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"fake_24bit\"%' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"ai_neural\"%' THEN 1 ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"ai_neural\"%' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN smart_tags_json LIKE '%\"nonstandard_wrapper\"%' THEN 1 ELSE 0 END), 0)
                  FROM tracks",
             )
             .and_then(|mut st| {
@@ -1872,6 +1938,7 @@ impl LibraryDb {
                         "hires_upscaled": r.get::<_, i64>(8)?,
                         "fake_24bit": r.get::<_, i64>(9)?,
                         "ai_neural": r.get::<_, i64>(10)?,
+                        "nonstandard_wrapper": r.get::<_, i64>(11)?,
                     }))
                 })
             });
@@ -1880,7 +1947,8 @@ impl LibraryDb {
                 "albums": album_count, "missing_albums": missing_albums,
                 "tracks": 0, "genuine": 0, "suspicious": 0,
                 "flagged": 0, "needs_review": 0, "reviewed": 0, "corrupt_md5": 0,
-                "lossy": 0, "hires_upscaled": 0, "fake_24bit": 0, "ai_neural": 0
+                "lossy": 0, "hires_upscaled": 0, "fake_24bit": 0, "ai_neural": 0,
+                "nonstandard_wrapper": 0
             })
         })
     }
@@ -2054,7 +2122,8 @@ impl LibraryDb {
                     WHEN t.bit_depth = 32 AND LOWER(t.filename) NOT LIKE '%.flac'
                     THEN COALESCE(json_extract(t.raw_result_json, '$.meta.is_float_pcm'), 0)
                     ELSE 0
-                END
+                END,
+                COALESCE(json_extract(t.raw_result_json, '$.meta.vendor'), '')
              FROM tracks t
              JOIN albums a ON a.id = t.album_id
              WHERE t.id = ?1"
@@ -2081,7 +2150,8 @@ impl LibraryDb {
                     WHEN t.bit_depth = 32 AND LOWER(t.filename) NOT LIKE '%.flac'
                     THEN COALESCE(json_extract(t.raw_result_json, '$.meta.is_float_pcm'), 0)
                     ELSE 0
-                END
+                END,
+                COALESCE(json_extract(t.raw_result_json, '$.meta.vendor'), '')
              FROM tracks t
              JOIN albums a ON a.id = t.album_id
              WHERE t.id = ?1"
@@ -2108,8 +2178,12 @@ impl LibraryDb {
                 clauses.push("t.verdict_class IN ('bad', 'warn') AND t.reviewed = 0".into())
             }
             "reviewed" => clauses.push("t.reviewed = 1".into()),
-            "corrupt_md5" => clauses.push("t.md5_status = 'mismatch'".into()),
-            "lossy" | "hires_upscaled" | "fake_24bit" | "ai_neural" => {
+            "corrupt_md5"
+            | "nonstandard_wrapper"
+            | "lossy"
+            | "hires_upscaled"
+            | "fake_24bit"
+            | "ai_neural" => {
                 clauses.push("t.smart_tags_json LIKE ?".into());
                 sql_params.push(SqlValue::Text(format!("%\"{}\"%", q.view)));
             }
@@ -2223,7 +2297,8 @@ impl LibraryDb {
                     WHEN t.bit_depth = 32 AND LOWER(t.filename) NOT LIKE '%.flac'
                     THEN COALESCE(json_extract(t.raw_result_json, '$.meta.is_float_pcm'), 0)
                     ELSE 0
-                END
+                END,
+                ''
              FROM tracks t
              JOIN albums a ON a.id = t.album_id
              {where_sql}
@@ -2910,10 +2985,15 @@ fn row_to_track_json(r: &Row<'_>, include_raw: bool) -> Result<Value, rusqlite::
 
     let format_str: String = r.get(36)?;
     let is_float_i: i64 = r.get(37)?;
+    let vendor_str: String = r.get(38)?;
     if !format_str.is_empty() {
         obj.insert("format".into(), Value::String(format_str));
     }
     obj.insert("is_float_pcm".into(), Value::Bool(is_float_i != 0));
+    let vendor_trimmed = vendor_str.trim();
+    if !vendor_trimmed.is_empty() {
+        obj.insert("vendor".into(), Value::String(vendor_trimmed.to_string()));
+    }
 
     Ok(Value::Object(obj))
 }
@@ -3378,6 +3458,129 @@ pub fn extract_finding_codes(result: &Value) -> Vec<String> {
     codes
 }
 
+fn is_non_corrupt_container_rejection(err: &str) -> bool {
+    err == flac_verifier_core::alac_io::ERR_AAC_IN_M4A
+        || err == flac_verifier_core::wavpack_io::ERR_WAVPACK_HYBRID_NO_WVC
+        || err.starts_with("Unsupported non-ALAC codec inside .m4a container")
+        || err == "WavPack DSD streams are not supported (PCM only)"
+}
+
+pub fn is_corrupt_or_decode_error(result: &Value) -> bool {
+    if result
+        .get("md5")
+        .and_then(|m| m.get("estado"))
+        .and_then(|v| v.as_str())
+        == Some("mismatch")
+    {
+        return true;
+    }
+    if bool_field(Some(result), "cancelled") {
+        return false;
+    }
+    if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
+        let trimmed = err.trim();
+        if !trimmed.is_empty()
+            && !trimmed.to_ascii_lowercase().contains("silence")
+            && !is_non_corrupt_container_rejection(trimmed)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn has_nonstandard_flac_wrapper(result: &Value) -> bool {
+    result
+        .get("notes")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|n| {
+                n.as_str()
+                    .is_some_and(|s| s.contains("Non-standard FLAC wrapper detected"))
+            })
+        })
+}
+
+fn backfill_v441_smart_tags_locked(conn: &Connection) -> Result<(), String> {
+    let already_done: bool = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'smart_tags_v441_backfill'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if already_done {
+        return Ok(());
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("v441 smart_tags backfill begin: {e}"))?;
+    let res = (|| -> Result<(), rusqlite::Error> {
+        let candidates: Vec<(i64, String, String)> = {
+            let mut st = conn.prepare(
+                "SELECT id, smart_tags_json, raw_result_json
+                 FROM tracks
+                 WHERE verdict = 'ERROR'
+                    OR md5_status = 'mismatch'
+                    OR (LOWER(filename) LIKE '%.flac'
+                        AND raw_result_json LIKE '%Non-standard FLAC wrapper detected%')",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.flatten().collect()
+        };
+
+        let mut upd = conn.prepare("UPDATE tracks SET smart_tags_json = ?1 WHERE id = ?2")?;
+        for (tid, st_json, raw_json) in candidates {
+            let Ok(raw_val) = serde_json::from_str::<Value>(&raw_json) else {
+                continue;
+            };
+            let mut tags: Vec<String> = serde_json::from_str(&st_json).unwrap_or_default();
+            let mut changed = false;
+            if is_corrupt_or_decode_error(&raw_val) && !tags.iter().any(|t| t == "corrupt_md5") {
+                tags.push("corrupt_md5".to_string());
+                changed = true;
+            }
+            if has_nonstandard_flac_wrapper(&raw_val)
+                && !tags.iter().any(|t| t == "nonstandard_wrapper")
+            {
+                tags.push("nonstandard_wrapper".to_string());
+                changed = true;
+            }
+            if changed {
+                let updated_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
+                upd.execute(params![updated_json, tid])?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO schema_meta(key, value) VALUES('smart_tags_v441_backfill', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+        Ok(())
+    })();
+
+    match res {
+        Ok(()) => {
+            if let Err(e) = conn.execute_batch("COMMIT") {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(format!("v441 smart_tags backfill commit: {e}"));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(format!("v441 smart_tags backfill failed: {e}"))
+        }
+    }
+}
+
 pub fn derive_smart_tags(
     result: &Value,
     finding_codes: &[String],
@@ -3386,7 +3589,6 @@ pub fn derive_smart_tags(
     let has_any = |list: &[&str]| finding_codes.iter().any(|c| list.contains(&c.as_str()));
     let meta = result.get("meta");
     let spectrum = result.get("esp");
-    let md5 = result.get("md5");
     let sr = meta
         .and_then(|m| m.get("sample_rate"))
         .and_then(|v| v.as_i64())
@@ -3414,10 +3616,11 @@ pub fn derive_smart_tags(
     if has_any(AI_NEURAL_CODES) {
         tags.push("ai_neural".to_string());
     }
-    if md5.and_then(|m| m.get("estado")).and_then(|v| v.as_str()) == Some("mismatch")
-        || finding_codes.iter().any(|c| c == "corrupt_md5")
-    {
+    if is_corrupt_or_decode_error(result) || finding_codes.iter().any(|c| c == "corrupt_md5") {
         tags.push("corrupt_md5".to_string());
+    }
+    if has_nonstandard_flac_wrapper(result) {
+        tags.push("nonstandard_wrapper".to_string());
     }
     tags
 }

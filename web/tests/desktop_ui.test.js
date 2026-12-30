@@ -2033,3 +2033,26 @@ test('Desktop empty-library welcome state renders .welcome-card via refreshCurre
     globalThis.cancelAnimationFrame = prevGlobals.cancelAnimationFrame;
   }
 });
+
+test('v4.4.1 Desktop UI: Corrupt / Decode Errors, ID3 Wrapper view, DR (peak/RMS), and Encoder telemetry', () => {
+  const html = readUiText('index.html');
+  assert.ok(html.includes('data-smart="corrupt_md5"'));
+  assert.ok(html.includes('data-smart="nonstandard_wrapper"'));
+  assert.ok(html.includes('id="cnt-wrapper"'));
+  assert.ok(html.includes('Corrupt / Decode Errors'));
+  assert.ok(html.includes('ID3 Wrapper (FLAC)'));
+
+  const i18nSrc = readUiText('i18n.js');
+  assert.ok(i18nSrc.includes('"nav.corruptMd5": "Corrupt / Decode Errors"'));
+  assert.ok(i18nSrc.includes('"nav.corruptMd5": "Corruptos / Errores"'));
+  assert.ok(i18nSrc.includes('"nav.nonstandardWrapper": "ID3 Wrapper (FLAC)"'));
+  assert.ok(i18nSrc.includes('"nav.nonstandardWrapper": "Etiquetas ID3 (FLAC)"'));
+  assert.ok(i18nSrc.includes('"insp.dr": "DR (peak/RMS)"'));
+  assert.ok(i18nSrc.includes('"insp.dr": "DR (pico/RMS)"'));
+  assert.ok(i18nSrc.includes('"insp.encoder": "Encoder"'));
+  assert.ok(i18nSrc.includes('"insp.encoder": "Codificador"'));
+
+  const appSrc = readUiText('app.js');
+  assert.ok(appSrc.includes('nonstandard_wrapper: "view.nonstandard_wrapper"'));
+  assert.ok(appSrc.includes('insp.encoder'));
+});

@@ -638,6 +638,8 @@ impl ScanManager {
         let mut standalone_tasks: Vec<LibraryAlbumTask> = Vec::new();
         let mut standalone_skipped = 0usize;
         let mut seen_standalone: HashSet<String> = HashSet::new();
+        let mut standalone_missing_keys: HashSet<String> = HashSet::new();
+        let mut standalone_present_keys: HashSet<String> = HashSet::new();
 
         for folder in self.db.list_standalone_album_folders() {
             let fkey = path_key(&folder);
@@ -650,15 +652,22 @@ impl ScanManager {
             {
                 continue;
             }
-            if !Path::new(&folder).is_dir() {
+            let fs_folder = normalize_path_fs(Path::new(&folder));
+            if !fs_folder.is_dir() {
+                if standalone_parent_mount_online(&folder) {
+                    standalone_missing_keys.insert(fkey);
+                }
                 continue;
             }
-            // Only collect `.flac` files directly in this standalone folder (non-recursive)
+            // Only collect audio files directly in this standalone folder (non-recursive)
             // so rescanning a single Quick-Drop folder does not walk unrelated sibling subdirs.
+            let mut found_here = false;
             for item in discover_albums(&folder) {
                 if path_key(&item.folder_path) != fkey {
                     continue;
                 }
+                found_here = true;
+                standalone_present_keys.insert(fkey.clone());
                 total_discovered += 1;
                 let plan = self.db.plan_incremental_scan(
                     &item.folder_path,
@@ -681,6 +690,18 @@ impl ScanManager {
                     pdf_dest_mode: clean_mode.clone(),
                     custom_pdf_dir: norm_pdf_dir.clone(),
                 });
+            }
+            if !found_here {
+                standalone_missing_keys.insert(fkey);
+            }
+        }
+        if !standalone_missing_keys.is_empty() || !standalone_present_keys.is_empty() {
+            if let Ok((marked, restored)) = self.db.reconcile_standalone_missing_albums(
+                &standalone_missing_keys,
+                &standalone_present_keys,
+            ) {
+                total_missing_marked += marked as u64;
+                total_restored += restored as u64;
             }
         }
         if !standalone_tasks.is_empty() {
@@ -2651,6 +2672,86 @@ fn quick_drop_worker_loop(
             "errors": all_errors,
         }),
     );
+}
+
+/// Checks whether the drive or mount point hosting a missing standalone album
+/// folder (`root_id IS NULL`) is currently online and readable. Returning `false`
+/// prevents marking Quick-Drop albums on unplugged USB drives or offline NAS
+/// shares as `Missing`.
+fn standalone_parent_mount_online(folder: &str) -> bool {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let fs_path = normalize_path_fs(Path::new(trimmed));
+    if fs_path.is_dir() {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let mut mount = PathBuf::new();
+        let mut has_prefix = false;
+        for comp in Path::new(trimmed).components() {
+            match comp {
+                Component::Prefix(p) => {
+                    mount.push(p.as_os_str());
+                    has_prefix = true;
+                }
+                Component::RootDir => {
+                    mount.push(comp.as_os_str());
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if has_prefix {
+            return fs::read_dir(&mount).is_ok();
+        }
+        let mut cur = fs_path.parent();
+        while let Some(p) = cur {
+            if p.exists() {
+                return fs::read_dir(p).is_ok();
+            }
+            cur = p.parent();
+        }
+        false
+    }
+
+    #[cfg(not(windows))]
+    {
+        let p = Path::new(trimmed);
+        let segs: Vec<&str> = p
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(os) => os.to_str(),
+                _ => None,
+            })
+            .collect();
+        if let Some(&first) = segs.first() {
+            if (first == "Volumes" || first == "mnt") && segs.len() >= 2 {
+                let mount = PathBuf::from(format!("/{first}/{}", segs[1]));
+                return fs::read_dir(&mount).is_ok();
+            }
+            if first == "media" && segs.len() >= 3 {
+                let mount = PathBuf::from(format!("/media/{}/{}", segs[1], segs[2]));
+                return fs::read_dir(&mount).is_ok();
+            }
+            if first == "run" && segs.len() >= 4 && segs[1] == "media" {
+                let mount = PathBuf::from(format!("/run/media/{}/{}", segs[2], segs[3]));
+                return fs::read_dir(&mount).is_ok();
+            }
+        }
+        let mut cur = p.parent();
+        while let Some(anc) = cur {
+            if anc.exists() {
+                return fs::read_dir(anc).is_ok();
+            }
+            cur = anc.parent();
+        }
+        false
+    }
 }
 
 #[cfg(test)]

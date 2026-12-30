@@ -730,9 +730,10 @@ export function renderInspector() {
 
   const specsStrip = document.createElement('div');
   specsStrip.className = 'specs-strip';
-  const addSpec = (label, val) => {
+  const addSpec = (label, val, tip = '') => {
     const cell = document.createElement('div');
     cell.className = 'spec-cell';
+    if (tip) cell.title = tip;
     const k = document.createElement('span');
     k.className = 'spec-k';
     k.textContent = label;
@@ -745,7 +746,7 @@ export function renderInspector() {
   addSpec(t(lang, 'inspector.depth'), typeof meta.bits_per_sample === 'number' && meta.bits_per_sample ? fmtDepthMeta(meta, lang) : '-');
   addSpec(t(lang, 'inspector.rate'), typeof meta.sample_rate === 'number' && meta.sample_rate > 0 ? fmtRate(meta.sample_rate, lang) : '-');
   addSpec(t(lang, 'inspector.channels'), typeof meta.canales === 'number' && meta.canales > 0 ? channelsText(meta, lang) : '-');
-  addSpec(t(lang, 'inspector.dr'), typeof e.dr === 'number' ? String(e.dr) : '-');
+  addSpec(t(lang, 'inspector.dr'), typeof e.dr === 'number' ? String(e.dr) : '-', t(lang, 'inspector.drTitle'));
   const fmtBadge = containerLabel(e);
   if (fmtBadge) {
     addSpec(t(lang, 'inspector.container'), fmtBadge);
@@ -849,6 +850,9 @@ export function renderInspector() {
   add(t(lang, 'telemetry.lsb'), lsbText(e, lang));
   add(t(lang, 'telemetry.clipping'), clippingText(e, lang));
   add(t(lang, 'telemetry.coherence'), coherenceText(e, lang));
+  if (typeof meta.vendor === 'string' && meta.vendor.trim()) {
+    add(t(lang, 'telemetry.encoder'), meta.vendor.trim());
+  }
   panel.append(telHead, dl);
 
   // 5. Concise 2-axis caveat note at the bottom

@@ -57,6 +57,7 @@ const VIEW_TITLE_KEYS = {
   fake_24bit: "view.fake_24bit",
   ai_neural: "view.ai_neural",
   corrupt_md5: "view.corrupt_md5",
+  nonstandard_wrapper: "view.nonstandard_wrapper",
   reviewed: "view.reviewed",
 };
 
@@ -86,7 +87,7 @@ const state = {
   },
   counts: {
     albums: 0, missing_albums: 0, tracks: 0, genuine: 0, suspicious: 0, flagged: 0,
-    needs_review: 0, reviewed: 0, corrupt_md5: 0,
+    needs_review: 0, reviewed: 0, corrupt_md5: 0, nonstandard_wrapper: 0,
     lossy: 0, hires_upscaled: 0, fake_24bit: 0, ai_neural: 0,
   },
   roots: [],
@@ -407,6 +408,8 @@ function renderSidebarChrome() {
   $("#cnt-fake24").textContent = c.fake_24bit;
   $("#cnt-ai").textContent = c.ai_neural;
   $("#cnt-corrupt").textContent = c.corrupt_md5;
+  const cntWrap = $("#cnt-wrapper");
+  if (cntWrap) cntWrap.textContent = c.nonstandard_wrapper ?? 0;
   $("#cnt-reviewed").textContent = c.reviewed;
 
   $("#st-ok").textContent = c.genuine;
@@ -3464,6 +3467,7 @@ function renderInspector(tr, opts = {}) {
   const hasTruncatedError = evidence.some((e) => /truncated (?:flac|wav|aiff|alac|wavpack) stream/i.test(String(e?.text || "")))
     || /truncated (?:flac|wav|aiff|alac|wavpack) stream/i.test(String(tr.raw_result?.error || ""));
   const containerLabel = getTrackContainerLabel(tr) || "FLAC";
+  const vendorStr = String(tr.vendor || tr.raw_result?.meta?.vendor || "").trim();
   const floatPcm = isTrackFloatPcm(tr);
   const depthText = tr.bit_depth
     ? (floatPcm ? `${t(state.lang, "insp.bitUnit", { n: tr.bit_depth })} float` : t(state.lang, "insp.bitUnit", { n: tr.bit_depth }))
@@ -3537,6 +3541,7 @@ function renderInspector(tr, opts = {}) {
     <div class="section-head"><span class="section-title">${esc(t(state.lang, "insp.telemetry"))}</span></div>
     <div class="kv-table">
       <div class="kv-row"><span>${esc(t(state.lang, "insp.container"))}</span><span>${esc(containerLabel)}</span></div>
+      ${vendorStr ? `<div class="kv-row"><span>${esc(t(state.lang, "insp.encoder"))}</span><span>${esc(vendorStr)}</span></div>` : ""}
       <div class="kv-row"><span>${esc(t(state.lang, "insp.spectralCeiling"))}</span><span>${tr.ceiling_hz ? (Number(tr.ceiling_hz) / 1000).toFixed(2) + " kHz" : "-"}</span></div>
       <div class="kv-row"><span>${esc(t(state.lang, "insp.primaryFinding"))}</span><span>${esc(findingTxt)}</span></div>
       <div class="kv-row"><span><span class="tech-term" data-tip="${esc(arTip)}">${esc(t(state.lang, "insp.accurateRip"))}</span></span><span>${esc(arLabel)}</span></div>
@@ -4013,6 +4018,7 @@ function normalizeQuickDropResult(ev, albumFolder, albumIndex = 0) {
     bit_depth: meta.bits_per_sample || null,
     sample_rate: meta.sample_rate || null,
     format: meta.format || "",
+    vendor: typeof meta.vendor === "string" ? meta.vendor.trim() : "",
     is_float_pcm: Boolean(meta.is_float_pcm),
     dr: ev.dr ?? null,
     ceiling_hz: esp.techo_hz ?? null,
