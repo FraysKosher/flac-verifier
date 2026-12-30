@@ -230,6 +230,36 @@ pub fn scrub_local_paths_in_text(text: &str) -> String {
     out_tokens.join(" ")
 }
 
+const MAX_VENDOR_CHARS: usize = 128;
+
+fn sanitize_vendor_string(raw: &str) -> Option<String> {
+    let scrubbed = scrub_local_paths_in_text(raw);
+    let mut cleaned = String::with_capacity(scrubbed.len().min(MAX_VENDOR_CHARS));
+    let mut prev_ws = false;
+    let mut count = 0usize;
+    for ch in scrubbed.chars() {
+        if ch.is_whitespace() {
+            if !cleaned.is_empty() && !prev_ws && count < MAX_VENDOR_CHARS {
+                cleaned.push(' ');
+                prev_ws = true;
+                count += 1;
+            }
+        } else if ch.is_control() {
+            continue;
+        } else if count < MAX_VENDOR_CHARS {
+            cleaned.push(ch);
+            prev_ws = false;
+            count += 1;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn sanitize_meta(meta: &Map<String, Value>, include_folder_names: bool) -> Value {
     let mut out = Map::new();
     for key in [
@@ -248,6 +278,11 @@ fn sanitize_meta(meta: &Map<String, Value>, include_folder_names: bool) -> Value
             if !v.is_null() {
                 out.insert(key.to_string(), v.clone());
             }
+        }
+    }
+    if let Some(vendor) = meta.get("vendor").and_then(|v| v.as_str()) {
+        if let Some(clean) = sanitize_vendor_string(vendor) {
+            out.insert("vendor".to_string(), json!(clean));
         }
     }
     if let Some(tag) = meta.get("album_tag").and_then(|v| v.as_str()) {
@@ -871,5 +906,28 @@ mod tests {
         assert_eq!(diag["track"]["meta"]["format"], json!("WAV"));
         assert_eq!(diag["track"]["meta"]["is_float_pcm"], json!(true));
         assert_eq!(diag["track"]["meta"]["bits_per_sample"], json!(32));
+    }
+
+    #[test]
+    fn sanitize_meta_preserves_and_scrubs_vendor_field() {
+        let mut track = sample_track_with_sensitive_paths(
+            "01 - Clean.flac",
+            "C:\\Users\\Alice\\Music\\01 - Clean.flac",
+            "GENUINE LOSSLESS",
+        );
+        track["meta"]["vendor"] = json!("  reference libFLAC 1.4.3\t20230623\n");
+        let ctx = DiagnosticContext::new("4.4.0", "Windows");
+        let diag = build_track_diagnostic(&track, Some(std::slice::from_ref(&track)), &ctx);
+        assert_eq!(
+            diag["track"]["meta"]["vendor"],
+            json!("reference libFLAC 1.4.3 20230623")
+        );
+
+        let mut path_track = track.clone();
+        path_track["meta"]["vendor"] = json!("Built at C:\\Users\\Alice\\bin\\flac.exe");
+        let diag2 = build_track_diagnostic(&path_track, Some(std::slice::from_ref(&path_track)), &ctx);
+        let v2 = diag2["track"]["meta"]["vendor"].as_str().unwrap();
+        assert!(!v2.contains("Alice"));
+        assert!(v2.contains("flac.exe"));
     }
 }
