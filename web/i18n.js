@@ -10,13 +10,13 @@ export const LANG_STORAGE_KEY = 'fv_lang';
 const EN = {
   'doc.title': 'FLAC Verifier - Free Online Fake FLAC Detector & Lossless Audio Checker',
 
-  'topbar.brandVer': 'v4.4.0 · Engine 18.0 · Rust/WASM',
+  'topbar.brandVer': 'v4.4.1 · Engine 18.0 · Rust/WASM',
   'topbar.chooseFolder': 'Choose folder',
   'topbar.chooseFiles': 'Choose files',
   'topbar.analyze': 'Analyze',
   'topbar.stop': 'Stop',
-  'topbar.desktopLink': 'Desktop v4.4.0',
-  'topbar.desktopLinkTitle': 'Download FLAC Verifier v4.4.0 Desktop App (Windows, macOS, Linux)',
+  'topbar.desktopLink': 'Desktop v4.4.1',
+  'topbar.desktopLinkTitle': 'Download FLAC Verifier v4.4.1 Desktop App (Windows, macOS, Linux)',
   'topbar.langAria': 'Language',
   'topbar.themeAria': 'Toggle theme',
 
@@ -36,7 +36,7 @@ const EN = {
   'rail.specAi': 'AI / neural upscale detection',
   'rail.specHires': 'Hi-Res 96/192 kHz & 24/32-bit LSB',
   'rail.specLocal': '100% local Rust/WASM SIMD128',
-  'rail.desktopTitle': 'Desktop Studio v4.4.0',
+  'rail.desktopTitle': 'Desktop Studio v4.4.1',
   'rail.desktopSub': 'Windows, macOS & Linux · SQLite library, PDF reports & interactive Canvas spectrograms.',
   'rail.source': 'GitHub Source',
 
@@ -44,7 +44,7 @@ const EN = {
   'drop.subheading': 'Drop a lossless album folder or individual audio tracks to audit authenticity locally in your browser.',
   'drop.zoneAria': 'Drop a lossless audio folder or click to choose files',
   'drop.title': 'Drop a lossless folder or audio files here',
-  'drop.sub': 'Runs v4.4.0 · Engine 18.0 locally via Rust/WASM SIMD128 · Supports FLAC, WAV, AIFF, ALAC (.m4a), WavPack (.wv)',
+  'drop.sub': 'Runs v4.4.1 · Engine 18.0 locally via Rust/WASM SIMD128 · Supports FLAC, WAV, AIFF, ALAC (.m4a), WavPack (.wv)',
   'drop.chooseFolder': 'Choose folder',
   'drop.chooseFiles': 'Choose audio files',
   'drop.tryDemo': 'Try an example',
@@ -60,7 +60,7 @@ const EN = {
   'seo.faq3Q': 'What is the difference between Stream Integrity (MD5) and Origin Analysis?',
   'seo.faq3A': '<code>STREAMINFO MD5</code> checks whether the decoded audio matches the checksum stored when the FLAC file was encoded: a match proves the FLAC container is uncorrupted, even if the source audio came from an MP3 or lossy transcode. Origin Analysis inspects spectral and transform-lattice evidence to detect lossy or upscaled masters; a valid MD5 proves stream integrity rather than lossless provenance, and no detected artifacts is not absolute proof against every transparent lossy master.',
   'seo.faq4Q': 'Scanning a large library or need PDF reports?',
-  'seo.faq4A': 'Download the free, open-source <a href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">FLAC Verifier v4.4.0 Desktop App</a> for Windows, macOS Universal, and Linux (plus multi-OS CLI) with a persistent SQLite library, offline covers, interactive Lightbox spectrograms, and per-album pure-Rust PDF reports.',
+  'seo.faq4A': 'Download the free, open-source <a href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">FLAC Verifier v4.4.1 Desktop App</a> for Windows, macOS Universal, and Linux (plus multi-OS CLI) with a persistent SQLite library, offline covers, interactive Lightbox spectrograms, and per-album pure-Rust PDF reports.',
   'seo.guidesLabel': 'Guides:',
 
   'results.saveAlbumDiag': 'Save Album Diagnostic JSON',
@@ -202,19 +202,19 @@ const EN = {
   'error.noFlacFiles': 'No supported audio files found. Choose a folder or .flac, .wav, .aif, .aiff, .m4a, or .wv files.',
   'error.demoLoadFailed': 'Could not load the demo tracks ({msg}). If you are offline, choose your own local FLAC files.',
   'error.dropReadFailed': 'Could not read the dropped items: {msg}. Try Choose folder.',
-  'error.simdUnsupported': 'Your browser does not support WebAssembly SIMD128, which is required by FLAC Verifier Web (v4.4.0 · Engine 18.0). Update to a modern Chrome, Edge, Firefox, or Safari release, or download the native Desktop app from GitHub Releases.',
+  'error.simdUnsupported': 'Your browser does not support WebAssembly SIMD128, which is required by FLAC Verifier Web (v4.4.1 · Engine 18.0). Update to a modern Chrome, Edge, Firefox, or Safari release, or download the native Desktop app from GitHub Releases.',
 };
 
 const ES = {
   'doc.title': 'FLAC Verifier - Detector Online Gratuito de FLAC Falsos y Verificador Lossless',
 
-  'topbar.brandVer': 'v4.4.0 · Engine 18.0 · Rust/WASM',
+  'topbar.brandVer': 'v4.4.1 · Engine 18.0 · Rust/WASM',
   'topbar.chooseFolder': 'Elegir carpeta',
   'topbar.chooseFiles': 'Elegir archivos',
   'topbar.analyze': 'Analizar',
   'topbar.stop': 'Detener',
-  'topbar.desktopLink': 'Desktop v4.4.0',
-  'topbar.desktopLinkTitle': 'Descargar la app Desktop FLAC Verifier v4.4.0 (Windows, macOS, Linux)',
+  'topbar.desktopLink': 'Desktop v4.4.1',
+  'topbar.desktopLinkTitle': 'Descargar la app Desktop FLAC Verifier v4.4.1 (Windows, macOS, Linux)',
   'topbar.langAria': 'Idioma',
   'topbar.themeAria': 'Cambiar tema',
 
@@ -234,7 +234,7 @@ const ES = {
   'rail.specAi': 'Detección de escalado por IA / neuronal',
   'rail.specHires': 'Hi-Res 96/192 kHz y LSB 24/32 bits',
   'rail.specLocal': '100% local en Rust/WASM SIMD128',
-  'rail.desktopTitle': 'Desktop Studio v4.4.0',
+  'rail.desktopTitle': 'Desktop Studio v4.4.1',
   'rail.desktopSub': 'Windows, macOS y Linux · Biblioteca SQLite, informes PDF y espectrogramas Canvas interactivos.',
   'rail.source': 'Código en GitHub',
 
@@ -242,7 +242,7 @@ const ES = {
   'drop.subheading': 'Suelta una carpeta de álbum lossless o pistas de audio sueltas para auditar su autenticidad en local desde tu navegador.',
   'drop.zoneAria': 'Suelta una carpeta de audio lossless o haz clic para elegir archivos',
   'drop.title': 'Suelta aquí una carpeta o archivos lossless',
-  'drop.sub': 'Ejecuta v4.4.0 · Engine 18.0 en local vía Rust/WASM SIMD128 · Admite FLAC, WAV, AIFF, ALAC (.m4a) y WavPack (.wv)',
+  'drop.sub': 'Ejecuta v4.4.1 · Engine 18.0 en local vía Rust/WASM SIMD128 · Admite FLAC, WAV, AIFF, ALAC (.m4a) y WavPack (.wv)',
   'drop.chooseFolder': 'Elegir carpeta',
   'drop.chooseFiles': 'Elegir archivos de audio',
   'drop.tryDemo': 'Probar un ejemplo',
@@ -258,7 +258,7 @@ const ES = {
   'seo.faq3Q': '¿Qué diferencia hay entre Integridad del flujo (MD5) y Análisis de origen?',
   'seo.faq3A': '<code>STREAMINFO MD5</code> verifica si el audio decodificado coincide con la suma de comprobación guardada al codificar el FLAC: una coincidencia demuestra que el contenedor FLAC no está corrupto, incluso si el audio procede de un MP3 o transcodificación con pérdida. El Análisis de origen inspecciona evidencia espectral y de rejillas de transformada para detectar másteres lossy o reescalados; un MD5 válido prueba integridad del flujo y no procedencia lossless, y la ausencia de artefactos no constituye prueba absoluta frente a todo máster lossy transparente.',
   'seo.faq4Q': '¿Necesitas analizar una biblioteca grande o generar informes PDF?',
-  'seo.faq4A': 'Descarga gratis y en código abierto <a href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">FLAC Verifier v4.4.0 Desktop App</a> para Windows, macOS Universal y Linux (además de CLI multi-OS) con biblioteca persistente SQLite, carátulas offline, espectrogramas interactivos en Lightbox e informes PDF por álbum generados en Rust puro.',
+  'seo.faq4A': 'Descarga gratis y en código abierto <a href="https://github.com/FraysKosher/flac-verifier/releases/latest" target="_blank" rel="noopener">FLAC Verifier v4.4.1 Desktop App</a> para Windows, macOS Universal y Linux (además de CLI multi-OS) con biblioteca persistente SQLite, carátulas offline, espectrogramas interactivos en Lightbox e informes PDF por álbum generados en Rust puro.',
   'seo.guidesLabel': 'Guías:',
 
   'results.saveAlbumDiag': 'Guardar JSON diagnóstico del álbum',
@@ -400,7 +400,7 @@ const ES = {
   'error.noFlacFiles': 'No se encontraron archivos de audio compatibles. Elige una carpeta o archivos .flac, .wav, .aif, .aiff, .m4a o .wv.',
   'error.demoLoadFailed': 'No se pudieron cargar las pistas de demostración ({msg}). Si estás sin conexión, elige tus propios archivos FLAC locales.',
   'error.dropReadFailed': 'No se pudieron leer los elementos soltados: {msg}. Prueba con Elegir carpeta.',
-  'error.simdUnsupported': 'Tu navegador no admite WebAssembly SIMD128, necesario para FLAC Verifier Web (v4.4.0 · Engine 18.0). Actualiza a una versión moderna de Chrome, Edge, Firefox o Safari, o descarga la app Desktop nativa desde GitHub Releases.',
+  'error.simdUnsupported': 'Tu navegador no admite WebAssembly SIMD128, necesario para FLAC Verifier Web (v4.4.1 · Engine 18.0). Actualiza a una versión moderna de Chrome, Edge, Firefox o Safari, o descarga la app Desktop nativa desde GitHub Releases.',
 };
 
 export const DICTIONARIES = { en: EN, es: ES };
