@@ -1737,9 +1737,9 @@ fn build_cover_page(
 
     y = m_bottom + 8.0;
     let axes_note = if all_flac {
-        "Two verification axes: Stream Integrity (MD5) proves uncorrupted FLAC storage rather than lossless provenance; Origin Analysis checks spectral/codec evidence (no detected artifacts does not rule out every transparent lossy master)."
+        "Two verification axes: Stream Integrity (MD5) proves uncorrupted FLAC storage rather than lossless provenance; Origin Analysis checks spectral/codec evidence (no detected artifacts does not rule out every transparent lossy master). Dynamic Range reports a windowed mono peak-to-RMS crest factor (loudest 20% of 3 s blocks; informational, differs from TT-DR / EBU R128 LRA)."
     } else {
-        "Two verification axes: Stream Integrity (MD5, where supported) proves uncorrupted container storage rather than lossless provenance; Origin Analysis checks spectral/codec evidence (no detected artifacts does not rule out every transparent lossy master)."
+        "Two verification axes: Stream Integrity (MD5, where supported) proves uncorrupted container storage rather than lossless provenance; Origin Analysis checks spectral/codec evidence (no detected artifacts does not rule out every transparent lossy master). Dynamic Range reports a windowed mono peak-to-RMS crest factor (loudest 20% of 3 s blocks; informational, differs from TT-DR / EBU R128 LRA)."
     };
     for line in wrap_text(axes_note, Font::Regular, 7.6, CONTENT_W) {
         if y + 10.4 > footer_limit {
@@ -2138,7 +2138,7 @@ fn build_track_pages(
         "-".to_string()
     };
     pairs.push(("CLIPPING", clip_str));
-    pairs.push(("DYNAMIC RANGE", fmt_num(res.get("dr"), " dB (est.)", 1)));
+    pairs.push(("DYNAMIC RANGE", fmt_num(res.get("dr"), " dB (peak/RMS)", 1)));
 
     let lsb_str = if bdi.filter(|v| v.is_object()).is_none() {
         "not evaluated".to_string()
@@ -2212,6 +2212,14 @@ fn build_track_pages(
         pairs.push(("HIGH-BAND VAR.", fmt_num(esp.and_then(|e| e.get("var_alta_db")), " dB²", 1)));
         pairs.push(("L-R SEPARATION", fmt_num(esp.and_then(|e| e.get("separacion_stereo")), "", 4)));
         pairs.push(("NYQUIST", fmt_num(esp.and_then(|e| e.get("nyquist")), " Hz", 0)));
+    }
+    if let Some(vendor) = meta
+        .and_then(|m| m.get("vendor"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        pairs.push(("ENCODER", vendor.to_string()));
     }
 
     let col_gap = 22.0;
