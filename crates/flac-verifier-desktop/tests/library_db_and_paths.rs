@@ -1847,3 +1847,230 @@ fn album_issue_percentage_metrics_sorting_filters_and_settings_validation() {
     settings.merge_json(json!({ "albums_sort": "not_a_real_sort" }).as_object().unwrap());
     assert_eq!(settings.albums_sort, "issue_pct", "unknown albums_sort values must be ignored");
 }
+
+#[test]
+fn corrupt_decode_errors_wrapper_view_vendor_and_backfill_contract() {
+    let dir = TempTestDir::new("libdb_v441_views");
+    let db_path = dir.path().join("library.db");
+    let alb_dir = dir.path().join("AuditAlbum");
+    fs::create_dir_all(&alb_dir).unwrap();
+
+    let db = LibraryDb::open(Some(&db_path.to_string_lossy())).unwrap();
+    let results = vec![
+        // 1. STREAMINFO MD5 mismatch -> included in corrupt_md5
+        json!({
+            "archivo": "01_md5_bad.flac",
+            "ruta": alb_dir.join("01_md5_bad.flac").to_string_lossy(),
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16, "vendor": "reference libFLAC 1.4.3"},
+            "md5": {"estado": "mismatch"},
+            "error": "STREAMINFO MD5 does not match the decoded audio - file corrupt or modified",
+        }),
+        // 2. Frame CRC-16 corruption (mid-stream bit-flip) -> included in corrupt_md5
+        json!({
+            "archivo": "02_crc_bad.flac",
+            "ruta": alb_dir.join("02_crc_bad.flac").to_string_lossy(),
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+            "error": "Could not decode the audio: corrupt FLAC bitstream: frame CRC-16 mismatch; audio stream contains damaged frames or CRC mismatches",
+        }),
+        // 3. Truncated FLAC stream -> included in corrupt_md5
+        json!({
+            "archivo": "03_trunc.flac",
+            "ruta": alb_dir.join("03_trunc.flac").to_string_lossy(),
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+            "error": "Could not decode the audio: truncated FLAC stream: file ended before completing declared audio frames",
+        }),
+        // 4. --no-md5 absent -> NOT corrupt
+        json!({
+            "archivo": "04_nomd5.flac",
+            "ruta": alb_dir.join("04_nomd5.flac").to_string_lossy(),
+            "veredicto": "GENUINE LOSSLESS",
+            "score": 1.0,
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16, "vendor": "reference libFLAC 1.4.3"},
+            "md5": {"estado": "absent"},
+            "esp": {"techo_hz": 22050.0},
+            "problemas": [],
+            "notes": [],
+        }),
+        // 5. ID3-wrapped FLAC -> GENUINE LOSSLESS, NOT in Needs Review, YES in nonstandard_wrapper
+        json!({
+            "archivo": "05_id3_wrapped.flac",
+            "ruta": alb_dir.join("05_id3_wrapped.flac").to_string_lossy(),
+            "veredicto": "GENUINE LOSSLESS",
+            "score": 1.0,
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16, "vendor": "CUETools 2.2.6"},
+            "md5": {"estado": "match"},
+            "esp": {"techo_hz": 22050.0},
+            "problemas": [],
+            "notes": ["Non-standard FLAC wrapper detected (ID3v2 header 128 bytes): metadata wrapper skipped, audio stream analyzed without penalty."],
+        }),
+        // 6-9. All 4 non-corrupt container rejections -> NOT in corrupt_md5
+        json!({
+            "archivo": "06_aac.m4a",
+            "ruta": alb_dir.join("06_aac.m4a").to_string_lossy(),
+            "error": flac_verifier_core::alac_io::ERR_AAC_IN_M4A,
+        }),
+        json!({
+            "archivo": "07_wv_hybrid.wv",
+            "ruta": alb_dir.join("07_wv_hybrid.wv").to_string_lossy(),
+            "error": flac_verifier_core::wavpack_io::ERR_WAVPACK_HYBRID_NO_WVC,
+        }),
+        json!({
+            "archivo": "08_other_m4a.m4a",
+            "ruta": alb_dir.join("08_other_m4a.m4a").to_string_lossy(),
+            "error": "Unsupported non-ALAC codec inside .m4a container (detected 'ac-3')",
+        }),
+        json!({
+            "archivo": "09_wv_dsd.wv",
+            "ruta": alb_dir.join("09_wv_dsd.wv").to_string_lossy(),
+            "error": "WavPack DSD streams are not supported (PCM only)",
+        }),
+        // 10. Cancelled -> NOT in corrupt_md5
+        json!({
+            "archivo": "10_cancelled.flac",
+            "ruta": alb_dir.join("10_cancelled.flac").to_string_lossy(),
+            "cancelled": true,
+            "error": "Analysis cancelled",
+        }),
+    ];
+
+    db.upsert_album_results(&alb_dir.to_string_lossy(), &results, "18.0", None, None, true, true)
+        .unwrap();
+
+    let counts = db.get_sidebar_counts();
+    assert_eq!(counts["corrupt_md5"], 3, "only MD5 mismatch, CRC error, and truncated FLAC belong in corrupt_md5");
+    assert_eq!(counts["nonstandard_wrapper"], 1, "ID3-wrapped FLAC must appear in nonstandard_wrapper");
+
+    let corrupt_rows = db.query_tracks(&TrackQuery {
+        view: "corrupt_md5".into(),
+        ..Default::default()
+    });
+    let corrupt_names: Vec<&str> = corrupt_rows
+        .iter()
+        .map(|t| t["filename"].as_str().unwrap())
+        .collect();
+    assert_eq!(corrupt_names, vec!["01_md5_bad.flac", "02_crc_bad.flac", "03_trunc.flac"]);
+
+    let wrapper_rows = db.query_tracks(&TrackQuery {
+        view: "nonstandard_wrapper".into(),
+        ..Default::default()
+    });
+    assert_eq!(wrapper_rows.len(), 1);
+    assert_eq!(wrapper_rows[0]["filename"], "05_id3_wrapped.flac");
+    assert_eq!(wrapper_rows[0]["verdict"], "GENUINE LOSSLESS");
+
+    // Verify Needs Review does NOT include the clean ID3-wrapped FLAC
+    let review_rows = db.query_tracks(&TrackQuery {
+        view: "needs_review".into(),
+        ..Default::default()
+    });
+    assert!(
+        !review_rows.iter().any(|t| t["filename"] == "05_id3_wrapped.flac"),
+        "ID3-wrapped FLAC must stay out of Needs Review"
+    );
+
+    // Verify vendor extraction on get_track(id, false) and get_track(id, true)
+    let id_wrapped = wrapper_rows[0]["id"].as_i64().unwrap();
+    let tr_no_raw = db.get_track(id_wrapped, false).unwrap();
+    let tr_with_raw = db.get_track(id_wrapped, true).unwrap();
+    assert_eq!(tr_no_raw["vendor"], "CUETools 2.2.6");
+    assert_eq!(tr_with_raw["vendor"], "CUETools 2.2.6");
+
+    // Verify one-time startup backfill restores smart tags on a simulated pre-v4.4.1 DB
+    drop(db);
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute("UPDATE tracks SET smart_tags_json = '[]'", [])
+            .unwrap();
+        raw_conn
+            .execute("DELETE FROM schema_meta WHERE key = 'smart_tags_v441_backfill'", [])
+            .unwrap();
+    }
+    let reopened = LibraryDb::open(Some(&db_path.to_string_lossy())).unwrap();
+    let backfilled = reopened.get_sidebar_counts();
+    assert_eq!(backfilled["corrupt_md5"], 3, "backfill must restore corrupt_md5 tags on existing DBs");
+    assert_eq!(backfilled["nonstandard_wrapper"], 1, "backfill must restore nonstandard_wrapper tags on existing DBs");
+}
+
+#[test]
+fn standalone_quick_drop_missing_reconciliation_marks_restores_and_respects_offline_mount() {
+    let dir = TempTestDir::new("libdb_standalone_missing");
+    let db = Arc::new(
+        LibraryDb::open(Some(&dir.path().join("library.db").to_string_lossy())).unwrap(),
+    );
+    let alb_dir = dir.path().join("StandaloneAlbum");
+    let sig = gen_clean_stereo_program(44100, 0.2, 919);
+    let flac_bytes = encode_flac_f64(&sig, &FlacEncodeOptions::new(44100, 2, 16));
+    let flac_path = dir.write_file("StandaloneAlbum/01.flac", &flac_bytes);
+
+    db.upsert_album_results(
+        &alb_dir.to_string_lossy(),
+        &[json!({
+            "archivo": "01.flac",
+            "ruta": flac_path.to_string_lossy(),
+            "veredicto": "GENUINE LOSSLESS",
+            "score": 1.0,
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+            "md5": {"estado": "match"},
+            "esp": {"techo_hz": 22050.0},
+            "problemas": [],
+            "notes": [],
+        })],
+        "18.0",
+        None,
+        None,
+        true,
+        true,
+    )
+    .unwrap();
+
+    // Also insert a standalone album pointing to a guaranteed-offline volume
+    #[cfg(windows)]
+    let offline_dir = r"Q:\UnpluggedUSB\MissingAlbum";
+    #[cfg(not(windows))]
+    let offline_dir = "/Volumes/FV_NonExistent_USB_99999/MissingAlbum";
+    db.upsert_album_results(
+        offline_dir,
+        &[json!({
+            "archivo": "01.flac",
+            "ruta": format!("{offline_dir}/01.flac"),
+            "veredicto": "GENUINE LOSSLESS",
+            "score": 1.0,
+            "meta": {"sample_rate": 44100, "bits_per_sample": 16},
+            "md5": {"estado": "match"},
+            "esp": {"techo_hz": 22050.0},
+            "problemas": [],
+            "notes": [],
+        })],
+        "18.0",
+        None,
+        None,
+        true,
+        true,
+    )
+    .unwrap();
+
+    let mgr = ScanManager::new(
+        Arc::clone(&db),
+        "18.0",
+        dir.path().join("covers").to_string_lossy().into_owned(),
+        dir.path().join("specs").to_string_lossy().into_owned(),
+        Arc::new(|_| {}),
+    );
+
+    // 1. Delete local standalone folder on online drive -> Rescan marks it Missing, leaves offline drive untouched
+    fs::remove_dir_all(&alb_dir).unwrap();
+    let res1 = mgr.enqueue_all_roots_scan(false, 1, false, false, "album", None);
+    assert_eq!(res1["missing_marked"], 1);
+    assert_eq!(res1["restored"], 0);
+    assert_eq!(db.get_sidebar_counts()["missing_albums"], 1);
+
+    // 2. Restore local standalone folder -> Rescan clears is_missing
+    dir.write_file("StandaloneAlbum/01.flac", &flac_bytes);
+    let res2 = mgr.enqueue_all_roots_scan(false, 1, false, false, "album", None);
+    assert_eq!(res2["missing_marked"], 0);
+    assert_eq!(res2["restored"], 1);
+    assert_eq!(db.get_sidebar_counts()["missing_albums"], 0);
+
+    mgr.shutdown();
+}
