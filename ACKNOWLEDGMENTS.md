@@ -26,6 +26,8 @@ Every single name below directly shaped a cleaner, more accurate, or more usable
 | [`u/NicholasLabbri`](https://www.reddit.com/user/NicholasLabbri/) (Reddit) | Cross-tool comparison against cutoff-only web analyzers and multi-axis verdict clarity feedback | Added concise *Forensic Evidence* micro-help explaining multi-signal verification (MD5, bit-depth, spectral, and codec lattices) across Desktop and Web (`v4.3.0`) |
 | [`u/PvXig`](https://www.reddit.com/user/PvXig/) (Reddit) | Debian 13 blank/black window report on Linux WebKitGTK 2.42+ and exact `WEBKIT_DISABLE_DMABUF_RENDERER=1` workaround | Drove defaulting `WEBKIT_DISABLE_DMABUF_RENDERER=1` at Linux desktop startup while preserving explicit user overrides (`v4.3.2`) |
 | `@rccarguy` (Community forum) | Active library scan scroll-to-top jump report in Desktop Studio | Drove live-scan scroll preservation across Albums Grid/List, All Tracks, Needs Review, Album Detail, and Quick Drop during background indexing (`v4.4.0`) |
+| `@simbun` (WiiM community forum) | Mid-stream bit-flip CRC corruption test, FLAC ID3 wrapper workflow feedback, and sanitized AccurateRip vintage/pre-emphasis diagnostics | Drove expanding `Corrupt MD5` to `Corrupt / Decode Errors`, adding the dedicated `ID3 Wrapper (FLAC)` container-hygiene view (`v4.4.1`), and building real-world regression fixtures for `Engine 18.1` calibration |
+| `@dtc` (WiiM community forum) | Dynamic Range methodology feedback comparing EBU R128, TT-DR, and Crest Factor | Drove explicit `DR (peak/RMS)` windowed mono crest factor labeling and tooltips across Desktop Studio, Web App, and PDF reports (`v4.4.1`) |
 
 ---
 

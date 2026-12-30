@@ -5,6 +5,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.4.1] - 2026-12-29
+
+### Added
+
+- **Container-Hygiene Smart View `ID3 Wrapper (FLAC)` (`crates/flac-verifier-desktop`, thanks to `@simbun`):**
+  - Added a dedicated `"nonstandard_wrapper"` smart tag and sidebar Forensic View (`ID3 Wrapper (FLAC)` in EN / `Etiquetas ID3 (FLAC)` in ES) surfacing FLAC tracks wrapped in legacy ID3v2/ID3v1 tags so WiiM / DLNA collectors can locate and clean them up while keeping their authenticity verdicts (`GENUINE LOSSLESS`) intact and out of `Needs Review`.
+  - Includes a one-time idempotent startup SQLite backfill (`smart_tags_v441_backfill`) so existing libraries populate immediately on upgrade without rescanning.
+- **Informative `Encoder` (`meta.vendor`) Field across Desktop, Web, PDF, and Diagnostic JSON:**
+  - Exposed sanitized `meta.vendor` (scrubbed for local paths and control characters, capped at 128 chars, strictly informational and never used in scoring) in `diagnostic.rs`, per-track PDF telemetry (`ENCODER` row in `report_pdf.rs`), Desktop Track Inspector (`library_db.rs::get_track`, `ui_v3/app.js`, `ui_v3/i18n.js`), and Web Track Inspector (`web/app.js`, `web/i18n.js`).
+- **Standalone Quick Drop `Missing` Reconciliation on `Rescan` (`crates/flac-verifier-desktop/src/library_db.rs`, `scan_manager.rs`):**
+  - Extended `enqueue_all_roots_scan()` to reconcile standalone albums promoted from Quick Drop (`root_id IS NULL`) when their parent drive/mount is verified online (`standalone_parent_mount_online`), marking deleted/emptied folders `is_missing = 1` and restoring `is_missing = 0` when they reappear without false alerts on unplugged USB drives or offline NAS shares.
+
+### Changed
+
+- **Expanded `Forensic Views > Corrupt MD5` to `Corrupt / Decode Errors` (`crates/flac-verifier-desktop`, thanks to `@simbun`):**
+  - Broadened the `corrupt_md5` smart view (renamed `Corrupt / Decode Errors` in EN / `Corruptos / Errores` in ES) to include both `STREAMINFO` / WavPack MD5 mismatches AND mid-stream frame CRC-8/CRC-16 corruption or truncated-stream decode errors via `smart_tags_json` (preserving the `idx_tracks_sidebar_cover` index-only scan and auto-backfilling existing DBs), while strictly excluding `--no-md5` (`absent`), digital silence, `cancelled`, and all four non-corrupt container rejections (`Lossy AAC (.m4a)`, `WavPack hybrid (no .wvc)`, unsupported non-ALAC `.m4a`, and WavPack DSD).
+- **Explicit Dynamic Range Method Labeling (`DR (peak/RMS)`) across Desktop, Web, and PDF (`crates/flac-verifier-core/src/report_pdf.rs`, `ui_v3/`, `web/`, thanks to `@dtc`):**
+  - Clarified DR labels, tooltips, and the PDF cover methodology note to state explicitly that the informational DR value measures a **windowed mono peak-to-RMS crest factor (loudest 20% of 3 s blocks; differs from TT-DR / EBU R128 LRA)** without changing the underlying calculation.
+
+### Verification
+
+- **Engine & Schema Freeze (`ENGINE_VERSION = "18.0"`, `SCHEMA_VERSION = 3` unchanged):** verified `0` bytes changed in core DSP modules (`spectral.rs`, `hires.rs`, `lattice.rs`, `pillars.rs`, `fft.rs`, `bits.rs`, `verdict.rs`), requiring zero library rescans for existing users.
+- **Expanded Test Suite:** **279 native Rust tests** on Windows (`278` on Unix; `225` core tests with `--features lab-telemetry`), strict zero-warning Clippy (`-D warnings`), rebuilt `wasm32 +simd128` release binary (`web/flac_verifier_wasm.wasm`), and **64 passing Web Node/WASM tests** (`58` core/WASM/scheduler/UI/i18n + `6` bilingual SEO/guide checks, plus `1` optional skipped corpus parity test).
+
 ## [4.4.0] - 2026-12-27
 
 ### Added
